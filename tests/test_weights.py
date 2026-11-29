@@ -387,7 +387,7 @@ class TestGGUF(_TempDir):
             ("double", (1,), 28, struct.pack("<d", 0.1)),
             ("q8", (64,), 8, q8),
             ("q4", (32, 2), 2, q4),
-            ("k", (256,), 12, b"\x00" * 144),
+            ("k", (256,), 23, b"\x00" * 136),
         ]
         return self.write("model.gguf", gguf_bytes(self.metadata(), tensors, **options))
 
@@ -450,9 +450,9 @@ class TestGGUF(_TempDir):
 
     def test_other_quantized_types_are_raw_only(self):
         tensor = self.open(GGUFReader(self.sample())).tensor("k")
-        self.assertEqual((tensor.dtype, tensor.nbytes), ("Q4_K", 144))
+        self.assertEqual((tensor.dtype, tensor.nbytes), ("IQ4_XS", 136))
         with tensor.raw() as view:
-            self.assertEqual(len(view), 144)
+            self.assertEqual(len(view), 136)
         with self.assertRaises(NotImplementedError):
             tensor.values()
 

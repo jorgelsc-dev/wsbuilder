@@ -2,9 +2,11 @@
  * Native kernels of wsbuilder.accel, compiled on demand with the system C
  * compiler (see accel.py) and loaded with ctypes. Plain C99, libm only.
  *
- * Weights stay in their file layout (little-endian): F32, F64, F16, BF16 and
- * the ggml blocks Q8_0 and Q4_0. Every weight is first turned into its exact
- * float value (the same value wsbuilder's Python decoders produce) and then
+ * Weights stay in their file layout (little-endian): F32, F64, F16, BF16, the
+ * ggml blocks Q8_0, Q4_0, Q4_1, Q5_0 and Q5_1 and the K-quants Q2_K, Q3_K,
+ * Q4_K, Q5_K and Q6_K. Every weight is first turned into its exact float value
+ * (ggml's dequantize_row_* computed with the same float operations, which is
+ * also the value wsbuilder's Python decoders produce) and then
  * multiplied by the double input, accumulating in double, so the results stay
  * within rounding of the pure Python backend. Built without -ffast-math and
  * with -ffp-contract=off (no fused multiply-add), so the order and rounding of
@@ -20,8 +22,16 @@
 #define WSB_BF16 3
 #define WSB_Q8_0 4
 #define WSB_Q4_0 5
+#define WSB_Q4_1 6
+#define WSB_Q5_0 7
+#define WSB_Q5_1 8
+#define WSB_Q2_K 9
+#define WSB_Q3_K 10
+#define WSB_Q4_K 11
+#define WSB_Q5_K 12
+#define WSB_Q6_K 13
 
-#define WSB_ABI_VERSION 1
+#define WSB_ABI_VERSION 2
 
 static float f16_table[65536];
 static int f16_ready = 0;
@@ -170,6 +180,241 @@ static double dot_q4_0(const unsigned char *w, const double *x, int64_t cols)
     return sum8(acc);
 }
 
+/* The other block types: decode one block into floats exactly like ggml
+ * (dequantize_row_*), then accumulate like the kernels above. */
+
+static void block_q4_1(const unsigned char *data, float *w)
+{
+    float d = f16_table[read_u16(data)];
+    float m = f16_table[read_u16(data + 2)];
+    int k;
+    for (k = 0; k < 16; k++) {
+        w[k] = (float)(data[4 + k] & 0x0f) * d + m;
+        w[k + 16] = (float)(data[4 + k] >> 4) * d + m;
+    }
+}
+
+static uint32_t read_u32(const unsigned char *bytes)
+{
+    return (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) | ((uint32_t)bytes[2] << 16)
+        | ((uint32_t)bytes[3] << 24);
+}
+
+static void block_q5_0(const unsigned char *data, float *w)
+{
+    float d = f16_table[read_u16(data)];
+    uint32_t qh = read_u32(data + 2);
+    int k;
+    for (k = 0; k < 16; k++) {
+        int x0 = ((data[6 + k] & 0x0f) | (((qh >> k) << 4) & 0x10)) - 16;
+        int x1 = ((data[6 + k] >> 4) | ((qh >> (k + 12)) & 0x10)) - 16;
+        w[k] = (float)x0 * d;
+        w[k + 16] = (float)x1 * d;
+    }
+}
+
+static void block_q5_1(const unsigned char *data, float *w)
+{
+    float d = f16_table[read_u16(data)];
+    float m = f16_table[read_u16(data + 2)];
+    uint32_t qh = read_u32(data + 4);
+    int k;
+    for (k = 0; k < 16; k++) {
+        int x0 = (data[8 + k] & 0x0f) | (((qh >> k) << 4) & 0x10);
+        int x1 = (data[8 + k] >> 4) | ((qh >> (k + 12)) & 0x10);
+        w[k] = (float)x0 * d + m;
+        w[k + 16] = (float)x1 * d + m;
+    }
+}
+
+static void block_q2_k(const unsigned char *data, float *w)
+{
+    const unsigned char *scales = data;
+    const unsigned char *q = data + 16;
+    float d = f16_table[read_u16(data + 80)];
+    float dmin = f16_table[read_u16(data + 82)];
+    int n, j, l, is = 0;
+    for (n = 0; n < 2; n++) {
+        int shift = 0;
+        for (j = 0; j < 4; j++) {
+            int sc = scales[is++];
+            float dl = d * (float)(sc & 0x0f), ml = dmin * (float)(sc >> 4);
+            for (l = 0; l < 16; l++)
+                *w++ = dl * (float)((q[l] >> shift) & 3) - ml;
+            sc = scales[is++];
+            dl = d * (float)(sc & 0x0f);
+            ml = dmin * (float)(sc >> 4);
+            for (l = 0; l < 16; l++)
+                *w++ = dl * (float)((q[l + 16] >> shift) & 3) - ml;
+            shift += 2;
+        }
+        q += 32;
+    }
+}
+
+static void block_q3_k(const unsigned char *data, float *w)
+{
+    const unsigned char *hm = data;
+    const unsigned char *q = data + 32;
+    const unsigned char *packed = data + 96;
+    float d = f16_table[read_u16(data + 108)];
+    int scales[16];
+    int n, j, l, k, is = 0;
+    unsigned int bit = 1;
+    for (k = 0; k < 4; k++) {
+        scales[k] = ((packed[k] & 0x0f) | (((packed[8 + k] >> 0) & 3) << 4)) - 32;
+        scales[4 + k] = ((packed[4 + k] & 0x0f) | (((packed[8 + k] >> 2) & 3) << 4)) - 32;
+        scales[8 + k] = ((packed[k] >> 4) | (((packed[8 + k] >> 4) & 3) << 4)) - 32;
+        scales[12 + k] = ((packed[4 + k] >> 4) | (((packed[8 + k] >> 6) & 3) << 4)) - 32;
+    }
+    for (n = 0; n < 2; n++) {
+        int shift = 0;
+        for (j = 0; j < 4; j++) {
+            float dl = d * (float)scales[is++];
+            for (l = 0; l < 16; l++)
+                *w++ = dl * (float)(((q[l] >> shift) & 3) - ((hm[l] & bit) ? 0 : 4));
+            dl = d * (float)scales[is++];
+            for (l = 0; l < 16; l++)
+                *w++ = dl * (float)(((q[l + 16] >> shift) & 3) - ((hm[l + 16] & bit) ? 0 : 4));
+            shift += 2;
+            bit <<= 1;
+        }
+        q += 32;
+    }
+}
+
+/* ggml get_scale_min_k4: the 6-bit scale and min of group j of a Q4_K/Q5_K block. */
+static void scale_min_k4(int j, const unsigned char *q, int *scale, int *min)
+{
+    if (j < 4) {
+        *scale = q[j] & 63;
+        *min = q[j + 4] & 63;
+    } else {
+        *scale = (q[j + 4] & 0x0f) | ((q[j - 4] >> 6) << 4);
+        *min = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+    }
+}
+
+static void block_q4_k(const unsigned char *data, float *w)
+{
+    float d = f16_table[read_u16(data)];
+    float dmin = f16_table[read_u16(data + 2)];
+    const unsigned char *packed = data + 4;
+    const unsigned char *q = data + 16;
+    int chunk, l, sc, m;
+    for (chunk = 0; chunk < 4; chunk++) {
+        float d1, m1, d2, m2;
+        scale_min_k4(2 * chunk, packed, &sc, &m);
+        d1 = d * (float)sc;
+        m1 = dmin * (float)m;
+        scale_min_k4(2 * chunk + 1, packed, &sc, &m);
+        d2 = d * (float)sc;
+        m2 = dmin * (float)m;
+        for (l = 0; l < 32; l++)
+            *w++ = d1 * (float)(q[l] & 0x0f) - m1;
+        for (l = 0; l < 32; l++)
+            *w++ = d2 * (float)(q[l] >> 4) - m2;
+        q += 32;
+    }
+}
+
+static void block_q5_k(const unsigned char *data, float *w)
+{
+    float d = f16_table[read_u16(data)];
+    float dmin = f16_table[read_u16(data + 2)];
+    const unsigned char *packed = data + 4;
+    const unsigned char *qh = data + 16;
+    const unsigned char *q = data + 48;
+    unsigned int u1 = 1, u2 = 2;
+    int chunk, l, sc, m;
+    for (chunk = 0; chunk < 4; chunk++) {
+        float d1, m1, d2, m2;
+        scale_min_k4(2 * chunk, packed, &sc, &m);
+        d1 = d * (float)sc;
+        m1 = dmin * (float)m;
+        scale_min_k4(2 * chunk + 1, packed, &sc, &m);
+        d2 = d * (float)sc;
+        m2 = dmin * (float)m;
+        for (l = 0; l < 32; l++)
+            *w++ = d1 * (float)((q[l] & 0x0f) + ((qh[l] & u1) ? 16 : 0)) - m1;
+        for (l = 0; l < 32; l++)
+            *w++ = d2 * (float)((q[l] >> 4) + ((qh[l] & u2) ? 16 : 0)) - m2;
+        q += 32;
+        u1 <<= 2;
+        u2 <<= 2;
+    }
+}
+
+static void block_q6_k(const unsigned char *data, float *w)
+{
+    const unsigned char *ql = data;
+    const unsigned char *qh = data + 128;
+    const signed char *sc = (const signed char *)(data + 192);
+    float d = f16_table[read_u16(data + 208)];
+    int n, l;
+    for (n = 0; n < 2; n++) {
+        for (l = 0; l < 32; l++) {
+            int is = l / 16;
+            int q1 = ((ql[l] & 0x0f) | (((qh[l] >> 0) & 3) << 4)) - 32;
+            int q2 = ((ql[l + 32] & 0x0f) | (((qh[l] >> 2) & 3) << 4)) - 32;
+            int q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+            int q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+            w[l] = d * (float)sc[is] * (float)q1;
+            w[l + 32] = d * (float)sc[is + 2] * (float)q2;
+            w[l + 64] = d * (float)sc[is + 4] * (float)q3;
+            w[l + 96] = d * (float)sc[is + 6] * (float)q4;
+        }
+        w += 128;
+        ql += 64;
+        qh += 32;
+        sc += 8;
+    }
+}
+
+typedef void (*block_decoder)(const unsigned char *, float *);
+
+static double dot_blocks(const unsigned char *w, const double *x, int64_t cols, int64_t size,
+                         int64_t bytes, block_decoder decode)
+{
+    double acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float values[256];
+    int64_t block, k;
+    for (block = 0; block < cols / size; block++) {
+        const double *xs = x + size * block;
+        decode(w + bytes * block, values);
+        for (k = 0; k < size; k++)
+            acc[k & 7] += (double)values[k] * xs[k];
+    }
+    return sum8(acc);
+}
+
+/* Values and bytes per block of the block types (0 for the plain types). */
+static int64_t block_size(int dtype)
+{
+    switch (dtype) {
+    case WSB_Q8_0: case WSB_Q4_0: case WSB_Q4_1: case WSB_Q5_0: case WSB_Q5_1: return 32;
+    case WSB_Q2_K: case WSB_Q3_K: case WSB_Q4_K: case WSB_Q5_K: case WSB_Q6_K: return 256;
+    default: return 0;
+    }
+}
+
+static int64_t block_bytes(int dtype)
+{
+    switch (dtype) {
+    case WSB_Q8_0: return 34;
+    case WSB_Q4_0: return 18;
+    case WSB_Q4_1: return 20;
+    case WSB_Q5_0: return 22;
+    case WSB_Q5_1: return 24;
+    case WSB_Q2_K: return 84;
+    case WSB_Q3_K: return 110;
+    case WSB_Q4_K: return 144;
+    case WSB_Q5_K: return 176;
+    case WSB_Q6_K: return 210;
+    default: return 0;
+    }
+}
+
 static int64_t row_bytes(int dtype, int64_t cols)
 {
     switch (dtype) {
@@ -177,9 +422,10 @@ static int64_t row_bytes(int dtype, int64_t cols)
     case WSB_F64: return 8 * cols;
     case WSB_F16:
     case WSB_BF16: return 2 * cols;
-    case WSB_Q8_0: return 34 * (cols / 32);
-    case WSB_Q4_0: return 18 * (cols / 32);
-    default: return -1;
+    default:
+        if (block_size(dtype) == 0)
+            return -1;
+        return block_bytes(dtype) * (cols / block_size(dtype));
     }
 }
 
@@ -196,7 +442,7 @@ int wsb_matvec(int dtype, const void *weights, const double *x, const double *bi
     if (stride < 0 || row_start < 0 || row_end > rows || row_start > row_end || !f16_ready
         || !weights || !x || !out)
         return -1;
-    if ((dtype == WSB_Q8_0 || dtype == WSB_Q4_0) && cols % 32)
+    if (block_size(dtype) && cols % block_size(dtype))
         return -1;
     for (r = row_start; r < row_end; r++) {
         const unsigned char *row = base + stride * r;
@@ -207,7 +453,15 @@ int wsb_matvec(int dtype, const void *weights, const double *x, const double *bi
         case WSB_F16: value = dot_f16(row, x, cols); break;
         case WSB_BF16: value = dot_bf16(row, x, cols); break;
         case WSB_Q8_0: value = dot_q8_0(row, x, cols); break;
-        default: value = dot_q4_0(row, x, cols); break;
+        case WSB_Q4_0: value = dot_q4_0(row, x, cols); break;
+        case WSB_Q4_1: value = dot_blocks(row, x, cols, 32, 20, block_q4_1); break;
+        case WSB_Q5_0: value = dot_blocks(row, x, cols, 32, 22, block_q5_0); break;
+        case WSB_Q5_1: value = dot_blocks(row, x, cols, 32, 24, block_q5_1); break;
+        case WSB_Q2_K: value = dot_blocks(row, x, cols, 256, 84, block_q2_k); break;
+        case WSB_Q3_K: value = dot_blocks(row, x, cols, 256, 110, block_q3_k); break;
+        case WSB_Q4_K: value = dot_blocks(row, x, cols, 256, 144, block_q4_k); break;
+        case WSB_Q5_K: value = dot_blocks(row, x, cols, 256, 176, block_q5_k); break;
+        default: value = dot_blocks(row, x, cols, 256, 210, block_q6_k); break;
         }
         out[r] = bias ? value + bias[r] : value;
     }

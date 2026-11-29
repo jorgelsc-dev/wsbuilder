@@ -15,8 +15,11 @@ NDJSON is JSON with one object per line. A model file has:
 
 Supported dtypes: ``F64`` (exact), ``F32``, ``F16`` and ``BF16`` (values
 rounded to that precision when written), ``I32`` and ``I64``, plus the ggml
-blocks ``Q8_0`` and ``Q4_0`` (base64 only; 32 values per block, the last
-dimension must be a multiple of 32). JSON has no NaN or infinity, so those
+blocks ``Q8_0``, ``Q4_0``, ``Q4_1``, ``Q5_0`` and ``Q5_1`` (32 values per
+block) and the K-quants ``Q2_K``, ``Q3_K``, ``Q4_K``, ``Q5_K`` and ``Q6_K``
+(256 values per block), stored byte for byte as in GGUF files (base64 only;
+the last dimension must be a multiple of the block). A reader older than
+this version refuses the newer block types with an "unknown dtype" error. JSON has no NaN or infinity, so those
 float values are written as the strings ``"NaN"``, ``"Infinity"`` and
 ``"-Infinity"`` and read back as floats. A file that uses only JSON lists
 and the dtypes of version 1 is still written as version 1.
@@ -41,7 +44,7 @@ import struct
 import threading
 import uuid
 
-from .weights import _convert
+from .weights import DEQUANTIZED_TYPES, _convert
 
 __all__ = [
     "MODEL_FORMAT",
@@ -58,14 +61,15 @@ __all__ = [
 
 MODEL_FORMAT = "wsbuilder-model"
 MODEL_FORMAT_VERSION = 2
-MODEL_DTYPES = ("F64", "F32", "F16", "BF16", "I32", "I64", "Q8_0", "Q4_0")
+#: ggml block dtypes: (values per block, bytes per block). Base64 only.
+_BLOCK_DTYPES = {name: DEQUANTIZED_TYPES[name] for name in (
+    "Q8_0", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K")}
+MODEL_DTYPES = ("F64", "F32", "F16", "BF16", "I32", "I64", *_BLOCK_DTYPES)
 MODEL_ENCODINGS = ("json", "base64")
 _FLOAT_DTYPES = ("F64", "F32", "F16", "BF16")
 _V1_DTYPES = ("F64", "F32", "F16", "I32", "I64")
 _ITEM_SIZES = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2, "I32": 4, "I64": 8}
 _PACK_CODES = {"F64": "d", "F32": "f", "F16": "e", "I32": "i", "I64": "q"}
-#: ggml block dtypes: (values per block, bytes per block). Base64 only.
-_BLOCK_DTYPES = {"Q8_0": (32, 34), "Q4_0": (32, 18)}
 _B64_ALPHABET = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 _DATA_KEY = b'"data":"'
 _CHECK_CHUNK = 1 << 20
@@ -326,7 +330,7 @@ class ModelTensor:
         return _encode_bytes(self.values(), self.dtype)
 
     def to_array(self):
-        """The values as an ``array.array``: ``"f"`` for F32/F16/BF16/Q8_0/Q4_0,
+        """The values as an ``array.array``: ``"f"`` for F32/F16/BF16 and block types,
         ``"d"`` for F64 and an integer typecode for I32/I64."""
         if self.encoding == "base64":
             return _convert(self.dtype, memoryview(self.raw()), self.element_count)
@@ -648,9 +652,9 @@ class ModelWriter:
     ``add_metadata`` stores any JSON value; ``add_tensor`` takes a flat
     sequence of numbers (or a list of rows for 2-D data) and its shape, and
     ``encoding="base64"`` stores them as compact bytes; ``add_tensor_bytes``
-    takes the little-endian bytes directly (any dtype, including ``Q8_0`` and
-    ``Q4_0``). :meth:`write` writes the file atomically; :meth:`to_bytes`
-    returns it.
+    takes the little-endian bytes directly (any dtype, including the ggml block
+    types such as ``Q8_0`` and ``Q4_K``). :meth:`write` writes the file
+    atomically; :meth:`to_bytes` returns it.
     """
 
     def __init__(self, *, architecture=None, name=None):

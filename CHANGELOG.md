@@ -74,6 +74,22 @@ next pull request moves those entries under the new version heading.
   `verify` checks every file and `export` copies the directory. The LLM HTTP
   API gains `POST convert` and `download` with `"convert": true`;
   `huggingface_files` also returns each file's git `oid`.
+- Ollama GGUF models: `weights` dequantizes `Q4_1`, `Q5_0`, `Q5_1` and the
+  K-quants `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K` bit for bit like
+  ggml. The NDJSON format, `convert_to_graph` and the native kernels keep
+  `Q4_1`, `Q5_0`, `Q5_1` and `Q2_K` to `Q6_K` matrices as they are (a 7B
+  `Q4_K_M` no longer grows 8x as F32); kernel ABI 2.
+- `SentencePieceTokenizer` (`wsbuilder.spm`): llama.cpp's SPM tokenizer for
+  GGUF files with `tokenizer.ggml.model == "llama"`; graph models accept
+  `{"type": "sentencepiece"}` tokenizers.
+- `convert_to_graph` converts GGUF files of Gemma, Gemma 2, Gemma 3 and Phi-3
+  (vision tensors of multimodal files are left out), and YaRN RoPE scaling
+  from GGUF and Hugging Face. Graph ops take `"layers"` to run only in some
+  blocks; `rope` gains `scaling: {"type": "yarn", ...}` and `mscale`; new
+  chat templates `gemma` and `phi3`.
+- `ollama_gguf_path(name, models_dir=None, layers=False)` finds the GGUF blob
+  (and optionally the template and params layers) of a model pulled with
+  Ollama.
 
 ### Changed
 

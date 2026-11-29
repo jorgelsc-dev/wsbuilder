@@ -61,7 +61,7 @@ src/wsbuilder/          paquete (layout src; setuptools package-dir "" = "src")
   quic/                 address, client, connection, crypto, frames, packet, recovery, tls, varint
   rpc.py codec.py       RPC entre servicios (App.rpc, RpcClient) y codec CBOR (RFC 8949)
   ndjson_model.py llm.py formato único de modelos (NDJSON); LLM: ModelStore, descargas, backends, install_llm
-  weights.py            lectores safetensors/GGUF con mmap (solo lectura, stdlib)
+  weights.py            lectores safetensors/GGUF con mmap (solo lectura, stdlib) y descuantización ggml (Q4_0..Q8_K)
   ia_lm.py              motor de lenguaje nativo (ByteLanguageModel, NativeBackend)
   server.py             HTTPServer (TCP, TLS/ALPN, límites, keep-alive, apagado)
   ws.py                 WebSocket, frames, handshake, errores WebSocket*
@@ -79,6 +79,8 @@ src/wsbuilder/          paquete (layout src; setuptools package-dir "" = "src")
   ia.py predicts.py     redes neuronales y predicción
   ia_text.py ia_audio.py tokens UTF-8, vectores de texto y audio WAV PCM
   bpe.py                tokenizador BPE byte-level (Qwen2/Qwen3, Llama 3, GPT-2) y plantilla de chat Qwen3
+  spm.py                tokenizador SentencePiece de GGUF (Gemma, Phi-3, Llama 2, Mistral), como llama.cpp
+  ollama.py             ollama_gguf_path: blob GGUF de un modelo de `ollama pull` (manifiesto + blobs)
   graph.py graph_convert.py  motor genérico de modelos (model.json + weights.ndjson) y conversores HF/GGUF
   accel.py _accel_kernels.c  aceleración del motor de grafo (python, native en C propio, process)
 tests/                  suite unittest ejecutada con pytest (test_*.py)
@@ -110,7 +112,7 @@ tests, a `tests/`; los de docs, a `docs/`.
 | HTTP/3 y WebSocket sobre HTTP/3 | `http3.py`, `http3_server.py`, `http3_websocket.py`, `qpack.py` | `test_http3.py`, `test_http3_server.py`, `test_http3_streaming.py`, `test_http3_streaming_udp.py` | `http-versions.md` |
 | Transporte QUIC | `quic/` | `test_quic_protocol.py`, `test_quic_crypto.py`, `test_quic_tls.py`, `test_quic_recovery.py`, `test_quic_address.py` | `http-versions.md` |
 | Cliente QUIC/HTTP/3 y mTLS en QUIC | `quic/client.py`, `quic/tls.py`, `http3_client.py` | `test_quic_client.py` | `rpc.md` |
-| Modelos de lenguaje, motor nativo y de grafo, aceleración, formato NDJSON, lectores de pesos y tokenizador BPE | `llm.py`, `ia_lm.py`, `graph.py`, `graph_convert.py`, `accel.py`, `_accel_kernels.c`, `ndjson_model.py`, `weights.py`, `bpe.py`, `ia.py` (`NeuralNetwork.save`/`load`) | `test_llm.py`, `test_ia_lm.py`, `test_graph.py`, `test_accel.py`, `test_ndjson_model.py`, `test_weights.py`, `test_bpe.py` | `llm.md`, `ia.md` |
+| Modelos de lenguaje, motor nativo y de grafo, aceleración, formato NDJSON, lectores de pesos y tokenizador BPE | `llm.py`, `ia_lm.py`, `graph.py`, `graph_convert.py`, `accel.py`, `_accel_kernels.c`, `ndjson_model.py`, `weights.py`, `bpe.py`, `spm.py`, `ollama.py`, `ia.py` (`NeuralNetwork.save`/`load`) | `test_llm.py`, `test_ia_lm.py`, `test_graph.py`, `test_graph_gguf.py`, `test_accel.py`, `test_ndjson_model.py`, `test_weights.py`, `test_quants.py`, `test_bpe.py`, `test_ollama.py` | `llm.md`, `ia.md` |
 | RPC entre servicios y codec CBOR | `rpc.py`, `codec.py`, `app.py` (`App.rpc`) | `test_rpc.py`, `test_codec.py`, `test_optional_extras.py` | `rpc.md` |
 | WebSocket y frames | `ws.py` | `test_ws.py`, `test_server.py` | `websocket.md` |
 | SQLite, ORM y réplicas | `orm.py`, `db_replicas.py` | `test_orm.py`, `test_orm_replicas.py` | `data-orm.md`, `persistence.md` |
@@ -408,7 +410,10 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   `..`), `GGUFReader` (v2/v3 little-endian, `.metadata`, `.architecture`; `shape`
   en orden fila-mayor, al revés que `ne` de GGUF), `WeightTensor` (`raw()`
   memoryview sin copia, `to_array()`, `values()`, `rows()`), `WeightsFormatError`.
-  Convierte F32/F16/BF16/F64/Q8_0/Q4_0; otros tipos cuantizados solo `raw()`.
+  Convierte F32/F16/BF16/F64 y descuantiza Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 y
+  Q2_K..Q6_K/Q8_K (`DEQUANTIZED_TYPES`) bit a bit como ggml (columnas de bytes
+  con `translate` y enteros grandes, sin bucle por valor); IQ*/TQ*/MXFP4 solo
+  `raw()`.
   `summary()` usa las claves de `ModelReader.summary()` y resume arrays largos.
   Es la base para ejecutar arquitecturas externas (Qwen3) en fases siguientes.
 - Tokenizador (`bpe.py`): `BPETokenizer` byte-level desde `tokenizer.json`
@@ -423,23 +428,38 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   `encode_chat` es la vía segura para texto no confiable: los marcadores salen
   solo de la plantilla y el contenido se codifica con `split_added_tokens=False`
   (`encode` conserva el defecto de HF, que convierte tokens de control del texto).
+- Tokenizador SentencePiece (`spm.py`): `SentencePieceTokenizer` desde metadatos
+  GGUF con model `llama` (tokens, scores, token_type); codifica como
+  `llm_tokenizer_spm` de llama.cpp (prefijo de espacio tras cada especial si
+  `add_space_prefix`, unión por mayor score, fallback `<0xXX>`); `to_json`
+  propio (`wsbuilder-sentencepiece`). Misma interfaz que `BPETokenizer` para el
+  grafo (`encode(split_added_tokens=)`, `special_tokens`, `stream_decoder`).
+- Ollama (`ollama.py`): `ollama_gguf_path(name, models_dir=None, layers=False)`
+  lee `manifests/<registro>/<espacio>/<modelo>/<tag>` y devuelve
+  `blobs/sha256-<hex>` de la capa `application/vnd.ollama.image.model`
+  (valida nombre, digest y tamaño); no ejecuta Ollama.
 - Modelos de grafo (`graph.py`, `graph_convert.py`): `model.json`
   (`"format": "wsbuilder-graph"`, `config`, `weights` y `tokenizer` relativos sin
-  `..`, `chat_template` `qwen3`/`chatml`/`llama3`, `graph` con `embed`,
+  `..`, `tokenizer.type` `bpe`/`sentencepiece` (`load_tokenizer`),
+  `chat_template` `qwen3`/`chatml`/`llama3`/`gemma`/`phi3`, `graph` con `embed`,
   `blocks` {`count`, `ops`} con nombres `blk.{i}.*` y `head`) más
   `weights.ndjson`. `GraphModel.load` valida el grafo (op, atributo, clave,
   tensor, forma o valor desconocidos → `GraphFormatError`) y ejecuta por token
   con caché KV (`GraphCache`, `array("d")`); el runtime no tiene código por
   arquitectura. Ops v1 en `GRAPH_OPS` (rms_norm, layer_norm, linear, add, mul,
   scale, silu, gelu, gelu_tanh, relu, split, head_rms_norm, rope neox/interleaved
-  con `freq_factors`, attention con GQA/sliding_window/softcap, softcap).
+  con `freq_factors`, `scaling` linear/yarn y `mscale`, attention con
+  GQA/sliding_window/softcap, softcap); `"layers": [...]` limita una op de bloque
+  a esos bloques (SWA alterna de Gemma 2/3).
   `generate`/`stream`/`chat`/`stream_chat`/`encode_chat` (sin inyección de
   control), `GraphBackend` (interfaz de `NativeBackend`) y
   `LanguageModel.from_graph`. `convert_to_graph(source, out_dir, dtype=None)`
-  convierte un directorio HF o un GGUF de qwen3, qwen2, llama o mistral
-  (`ARCHITECTURES`); un tensor que el grafo no usaría lanza
-  `NotImplementedError`. Llama en GGUF usa RoPE `interleaved` (Q/K permutados por
-  llama.cpp); Qwen, `neox`. `ModelStore` los guarda y carga (formato `graph`).
+  convierte un directorio HF o un GGUF de qwen3, qwen2, llama o mistral, y GGUF
+  de gemma/gemma2/gemma3/phi3 (`ARCHITECTURES`, `_GGUF_ONLY`); un tensor que el
+  grafo no usaría lanza `NotImplementedError` (MoE aún no), salvo los de visión
+  (`v.`, `mm.`). Conserva sin descuantizar los tipos de bloque del runtime.
+  Llama en GGUF usa RoPE `interleaved` (Q/K permutados por llama.cpp); Qwen,
+  Gemma y Phi-3, `neox`. Gemma en GGUF ya trae el +1 en las normas. `ModelStore` los guarda y carga (formato `graph`).
 - Aceleración (`accel.py`): `linear` y `attention` del grafo usan un backend
   (`prepare_matrix`, `matvec`, `attend`), genérico para cualquier modelo de
   grafo. `GraphModel.load(path, accel=None)` o `$WSBUILDER_ACCEL`
@@ -461,7 +481,9 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   tensor `{"tensor", "shape", "dtype", "data"}` (lista plana, orden por filas).
   dtypes `F64`/`F32`/`F16` (redondeo al escribir) e `I32`/`I64`; NaN/infinito
   como cadenas. Versión 2: tensores con `"encoding": "base64"` (bytes
-  little-endian, `data` al final) y dtypes `BF16`/`Q8_0`/`Q4_0`; un archivo sin
+  little-endian, `data` al final) y dtypes `BF16` y bloques ggml
+  `Q8_0`/`Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`Q2_K`..`Q6_K` (`_BLOCK_DTYPES`, bytes de
+  GGUF; el kernel C `native` los multiplica sin descuantizar); un archivo sin
   ellos se sigue escribiendo como versión 1. `to_array`, `row_arrays` (bloques
   de ~1 MiB) y `ModelWriter.add_tensor_bytes`. `ModelReader` valida todas las líneas al abrir, indexa offsets
   y lee cada tensor bajo demanda; `ModelWriter` escribe de forma atómica.
