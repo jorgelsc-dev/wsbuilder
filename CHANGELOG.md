@@ -87,6 +87,9 @@ next pull request moves those entries under the new version heading.
   from GGUF and Hugging Face. Graph ops take `"layers"` to run only in some
   blocks; `rope` gains `scaling: {"type": "yarn", ...}` and `mscale`; new
   chat templates `gemma` and `phi3`.
+- `BPETokenizer.from_gguf_metadata` follows llama.cpp for Llama 3
+  vocabularies: BOS on when the file has no `tokenizer.ggml.add_bos_token`
+  (Ollama's `llama3.2`), and `ignore_merges`.
 - `ollama_gguf_path(name, models_dir=None, layers=False)` finds the GGUF blob
   (and optionally the template and params layers) of a model pulled with
   Ollama.

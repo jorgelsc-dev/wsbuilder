@@ -141,6 +141,17 @@ class TestBPETokenizer(unittest.TestCase):
         self.assertEqual(from_gguf.pad_token_id, base)
         self.assertEqual(from_gguf.special_tokens, self.tok.special_tokens)
 
+    def test_llama3_gguf_defaults_follow_llama_cpp(self):
+        metadata = _gguf_metadata()
+        metadata["tokenizer.ggml.pre"] = "llama-bpe"
+        metadata.pop("tokenizer.ggml.add_bos_token", None)
+        tok = BPETokenizer.from_gguf_metadata(metadata)
+        self.assertTrue(tok.add_bos_token)
+        self.assertTrue(tok.ignore_merges)
+        metadata["tokenizer.ggml.add_bos_token"] = False
+        self.assertFalse(BPETokenizer.from_gguf_metadata(metadata).add_bos_token)
+        self.assertFalse(BPETokenizer.from_gguf_metadata(_gguf_metadata()).ignore_merges)
+
     def test_special_tokens(self):
         base = len(self.vocab)
         text = "<|im_start|>hi<|im_end|>"

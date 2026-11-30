@@ -506,5 +506,19 @@ class TestChatTemplates(_Case):
         self.assertIn(model.tokenizer.token_to_id("<|end|>"), model._stop_ids)
 
 
+@unittest.skipUnless(os.environ.get("WSBUILDER_OLLAMA_MODELS"), "set WSBUILDER_OLLAMA_MODELS to "
+                     "an Ollama models directory with qwen3:0.6b")
+class TestRealOllamaModel(_Case):
+    def test_convert_and_generate_greedily(self):
+        from wsbuilder import ollama_gguf_path
+
+        blob = ollama_gguf_path("qwen3:0.6b", os.environ["WSBUILDER_OLLAMA_MODELS"])
+        model = self.convert(blob, max_context=64)
+        with ModelReader(self.path("out", "weights.ndjson")) as reader:
+            self.assertIn("Q4_K", {reader.tensor(name).dtype for name in reader.names()})
+        text = model.generate("The capital of France is", max_tokens=3, temperature=0)
+        self.assertIn("Paris", text)
+
+
 if __name__ == "__main__":
     unittest.main()

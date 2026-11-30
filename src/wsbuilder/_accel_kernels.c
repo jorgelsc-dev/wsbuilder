@@ -351,23 +351,27 @@ static void block_q6_k(const unsigned char *data, float *w)
     const unsigned char *qh = data + 128;
     const signed char *sc = (const signed char *)(data + 192);
     float d = f16_table[read_u16(data + 208)];
-    int n, l;
+    float ds[16];
+    int n, l, k;
+    /* ggml computes d * sc * q as (d * sc) * q: the group scales are exact. */
+    for (k = 0; k < 16; k++)
+        ds[k] = d * (float)sc[k];
     for (n = 0; n < 2; n++) {
+        const float *s = ds + 8 * n;
         for (l = 0; l < 32; l++) {
             int is = l / 16;
             int q1 = ((ql[l] & 0x0f) | (((qh[l] >> 0) & 3) << 4)) - 32;
             int q2 = ((ql[l + 32] & 0x0f) | (((qh[l] >> 2) & 3) << 4)) - 32;
             int q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
             int q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
-            w[l] = d * (float)sc[is] * (float)q1;
-            w[l + 32] = d * (float)sc[is + 2] * (float)q2;
-            w[l + 64] = d * (float)sc[is + 4] * (float)q3;
-            w[l + 96] = d * (float)sc[is + 6] * (float)q4;
+            w[l] = s[is] * (float)q1;
+            w[l + 32] = s[is + 2] * (float)q2;
+            w[l + 64] = s[is + 4] * (float)q3;
+            w[l + 96] = s[is + 6] * (float)q4;
         }
         w += 128;
         ql += 64;
         qh += 32;
-        sc += 8;
     }
 }
 
