@@ -113,7 +113,7 @@ def safetensors_bytes(tensors):
 
 GGUF_UINT32, GGUF_INT32, GGUF_FLOAT32 = 4, 5, 6
 GGUF_STRING, GGUF_ARRAY = 8, 9
-_GGUF_CODES = {4: "I", 5: "i", 6: "f"}
+_GGUF_CODES = {4: "I", 5: "i", 6: "f", 7: "B"}
 
 
 def _gguf_string(text):
@@ -603,7 +603,7 @@ class TestConvertedModels(_TempDir):
             self.assertEqual(reader.tensor("blk.1.ffn_down.weight").shape, (16, 32))
 
     def test_unsupported_sources(self):
-        cfg = dict(QWEN3, architecture="gemma")
+        cfg = dict(QWEN3, architecture="falcon")
         with self.assertRaises(NotImplementedError) as caught:
             convert_to_graph(write_hf_dir(self.path("hf"), cfg, random_weights(QWEN3)),
                              self.path("out"))
@@ -906,6 +906,30 @@ class TestGraphValidation(_Model):
         self.assertRefused(lambda s: s["config"].update(add_bos_token="yes"), "add_bos_token")
         self.edit_spec(lambda s: s["config"].update(add_bos_token=False))
         self.assertRefused(lambda s: s.update(generation={"temperature": "hot"}), "number")
+
+    def test_layers_restrict_block_ops(self):
+        self.assertRefused(lambda s: s["graph"]["head"]["ops"][0].update(layers=[0]),
+                           "only valid in blocks")
+        self.edit_spec(lambda s: s["graph"]["head"]["ops"][0].pop("layers"))
+        self.assertRefused(lambda s: self.ops(s)[0].update(layers="all"), "block numbers")
+        self.edit_spec(lambda s: self.ops(s)[0].pop("layers"))
+        # A softcap in block 1 only changes block 1.
+        self.edit_spec(lambda s: self.ops(s).append(
+            {"op": "softcap", "in": ["x"], "out": "x", "cap": 0.5, "layers": [1]}))
+        model = self.load(self.model_path)
+        self.assertEqual([len(ops) for ops in model._blocks],
+                         [len(self.ops(model.spec)) - 1, len(self.ops(model.spec))])
+
+    def test_rope_scalings(self):
+        def ropes(spec):
+            return [op for op in self.ops(spec) if op["op"] == "rope"]
+        self.assertRefused(lambda s: ropes(s)[0].update(scaling={"type": "ntk"}), "scaling")
+        self.assertRefused(lambda s: ropes(s)[0].update(scaling={"type": "yarn", "factor": 4}),
+                           "original_context")
+        self.assertRefused(lambda s: ropes(s)[0].update(
+            scaling={"type": "yarn", "factor": 4, "original_context": 8, "beta": 1}),
+            "unknown key(s) beta")
+        self.assertRefused(lambda s: ropes(s)[0].update(scaling=None, mscale=-1), "mscale")
 
     def test_tensor_templates_are_not_format_strings(self):
         self.assertRefused(lambda s: self.ops(s)[0].update(weight="{0.__class__}"),

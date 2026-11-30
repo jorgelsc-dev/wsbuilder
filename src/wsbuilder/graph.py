@@ -5,7 +5,9 @@ A **graph model** is a directory with three files:
 * ``model.json``: what the model computes, as data (format below).
 * ``weights.ndjson``: the tensors, in the wsbuilder NDJSON format
   (:mod:`wsbuilder.ndjson_model`, usually base64 tensors).
-* ``tokenizer.json``: a byte-level BPE tokenizer (:class:`~wsbuilder.bpe.BPETokenizer`).
+* ``tokenizer.json``: a byte-level BPE tokenizer (:class:`~wsbuilder.bpe.BPETokenizer`,
+  ``{"type": "bpe"}``) or a SentencePiece one
+  (:class:`~wsbuilder.spm.SentencePieceTokenizer`, ``{"type": "sentencepiece"}``).
 
 ``model.json``::
 
@@ -13,7 +15,7 @@ A **graph model** is a directory with three files:
      "architecture": "qwen3",              # informative only
      "weights": "weights.ndjson",          # relative to model.json
      "tokenizer": {"type": "bpe", "file": "tokenizer.json"},   # or null
-     "chat_template": "qwen3",             # "qwen3", "chatml", "llama3" or null
+     "chat_template": "qwen3",             # one of CHAT_TEMPLATES or null
      "config": {"context_length": 40960, "bos_token_id": null,
                 "add_bos_token": false, "eos_token_ids": [151645]},
      "generation": {"temperature": 0.6, "top_k": 20, "top_p": 0.95},
@@ -27,7 +29,9 @@ token's row (optionally multiplied by ``scale``) into the value ``x``; the
 replaced by the block number, and must leave the residual stream in ``x``;
 the ``head`` ops start from ``x`` and must produce ``logits``. Each op is
 ``{"op": ..., "in": [value names], "out": name, ...attributes}`` and works
-on vectors (lists of floats); the ops of version 1 are listed in
+on vectors (lists of floats). A block op with ``"layers": [block numbers]``
+runs only in those blocks (Gemma's alternating sliding-window layers); the
+ops of version 1 are listed in
 :data:`GRAPH_OPS` and documented in ``docs/llm.md``. Unknown ops, missing
 tensors, wrong shapes, undefined values and paths outside the model
 directory raise :class:`GraphFormatError` when the model is loaded, before
@@ -62,12 +66,15 @@ __all__ = [
     "GraphCache",
     "GraphFormatError",
     "GraphModel",
+    "TOKENIZER_TYPES",
+    "load_tokenizer",
     "read_graph_spec",
 ]
 
 GRAPH_FORMAT = "wsbuilder-graph"
 GRAPH_FORMAT_VERSION = 1
-CHAT_TEMPLATES = ("qwen3", "chatml", "llama3")
+CHAT_TEMPLATES = ("qwen3", "chatml", "llama3", "gemma", "phi3")
+TOKENIZER_TYPES = ("bpe", "sentencepiece")
 DEFAULT_MAX_CONTEXT = 4096
 DEFAULT_GENERATION = {"max_tokens": 256, "temperature": 0.8, "top_k": None, "top_p": None,
                       "repeat_penalty": None}
@@ -140,8 +147,9 @@ def read_graph_spec(path):
     _safe_path(base_dir, spec.get("weights"), "weights")
     tokenizer = spec.get("tokenizer")
     if tokenizer is not None:
-        if not isinstance(tokenizer, dict) or tokenizer.get("type") != "bpe":
-            raise GraphFormatError('tokenizer must be null or {"type": "bpe", "file": ...}')
+        if not isinstance(tokenizer, dict) or tokenizer.get("type") not in TOKENIZER_TYPES:
+            raise GraphFormatError('tokenizer must be null or {"type": "bpe" or '
+                                   '"sentencepiece", "file": ...}')
         _check_keys(tokenizer, ("type", "file"), "tokenizer")
         _safe_path(base_dir, tokenizer.get("file"), "tokenizer.file")
     template = spec.get("chat_template")
@@ -176,6 +184,19 @@ def read_graph_spec(path):
         if isinstance(graph.get(key), dict):
             _check_keys(graph[key], allowed, f"graph.{key}")
     return spec
+
+
+def load_tokenizer(kind, path):
+    """The tokenizer of a graph model: ``kind`` is ``"bpe"`` or ``"sentencepiece"``."""
+    if kind == "bpe":
+        from .bpe import BPETokenizer
+
+        return BPETokenizer.from_file(path)
+    if kind == "sentencepiece":
+        from .spm import SentencePieceTokenizer
+
+        return SentencePieceTokenizer.from_file(path)
+    raise GraphFormatError(f"unknown tokenizer type {kind!r}; use one of {TOKENIZER_TYPES}")
 
 
 # -- compiling the graph ---------------------------------------------------
@@ -234,22 +255,69 @@ class _Weights:
 
 
 class _Rope:
-    """Rotation angles of one rope configuration, cached per position."""
+    """Rotation angles of one rope configuration, cached per position.
 
-    def __init__(self, theta, rotary_dim, factor, freq_factors):
-        half = rotary_dim // 2
-        self.inv_freq = [theta ** (-2.0 * index / rotary_dim) / factor for index in range(half)]
-        if freq_factors is not None:
-            self.inv_freq = [inv / scale for inv, scale in zip(self.inv_freq, freq_factors)]
+    ``inv_freq`` holds the angle per position of each rotated pair; ``mscale``
+    multiplies the cosines and sines (YaRN's attention factor).
+    """
+
+    def __init__(self, inv_freq, mscale=1.0):
+        self.inv_freq = list(inv_freq)
+        self.mscale = mscale
         self._table = {}
 
     def angles(self, position):
         cached = self._table.get(position)
         if cached is None:
-            cached = ([math.cos(position * inv) for inv in self.inv_freq],
-                      [math.sin(position * inv) for inv in self.inv_freq])
+            m = self.mscale
+            cached = ([math.cos(position * inv) * m for inv in self.inv_freq],
+                      [math.sin(position * inv) * m for inv in self.inv_freq])
             self._table[position] = cached
         return cached
+
+
+def _yarn_corr_dim(rotary_dim, original, rotations, theta):
+    return rotary_dim * math.log(original / (rotations * 2 * math.pi)) / (2 * math.log(theta))
+
+
+def _rope_frequencies(theta, rotary_dim, scaling, freq_factors, where):
+    """``(inv_freq, mscale)`` of a rope op (llama.cpp ``rope_yarn`` for YaRN)."""
+    half = rotary_dim // 2
+    inv = [theta ** (-2.0 * index / rotary_dim) for index in range(half)]
+    if freq_factors is not None:
+        inv = [value / scale for value, scale in zip(inv, freq_factors)]
+    mscale = 1.0
+    if scaling is None:
+        return inv, mscale
+    if not isinstance(scaling, dict) or scaling.get("type") not in ("linear", "yarn"):
+        raise GraphFormatError(f"{where}: scaling must be null or a 'linear' or 'yarn' scaling")
+    kind = scaling["type"]
+    allowed = {"type", "factor"} | ({"original_context", "beta_fast", "beta_slow",
+                                     "ext_factor", "attn_factor"} if kind == "yarn" else set())
+    _check_keys(scaling, allowed, f"{where} scaling")
+    factor = _number(scaling.get("factor"), where, "scaling.factor", positive=True)
+    if kind == "linear":
+        return [value / factor for value in inv], mscale
+    original = _integer(scaling.get("original_context"), where, "scaling.original_context")
+    beta_fast = _number(scaling.get("beta_fast", 32.0), where, "scaling.beta_fast",
+                        positive=True)
+    beta_slow = _number(scaling.get("beta_slow", 1.0), where, "scaling.beta_slow",
+                        positive=True)
+    ext_factor = _number(scaling.get("ext_factor", 1.0), where, "scaling.ext_factor")
+    mscale = _number(scaling.get("attn_factor", 1.0), where, "scaling.attn_factor",
+                     positive=True)
+    freq_scale = 1.0 / factor
+    low = max(0.0, math.floor(_yarn_corr_dim(rotary_dim, original, beta_fast, theta)))
+    high = min(rotary_dim - 1.0, math.ceil(_yarn_corr_dim(rotary_dim, original, beta_slow,
+                                                           theta)))
+    result = []
+    for index, extrapolated in enumerate(inv):
+        ramp = 1.0 - min(1.0, max(0.0, (index - low) / max(0.001, high - low)))
+        mix = ramp * ext_factor
+        result.append(extrapolated * freq_scale * (1.0 - mix) + extrapolated * mix)
+    if ext_factor != 0.0:
+        mscale *= 1.0 + 0.1 * math.log(factor)
+    return result, mscale
 
 
 class GraphCache:
@@ -369,6 +437,15 @@ class _Compiler:
                 raise GraphFormatError(
                     f"{where} {kind}: unknown attribute(s) {', '.join(sorted(map(str, unknown)))}"
                 )
+            if "layers" in op:
+                layers = op["layers"]
+                if block is None:
+                    raise GraphFormatError(f"{where} {kind}: 'layers' is only valid in blocks")
+                if not isinstance(layers, list) or not all(
+                        type(layer) is int and layer >= 0 for layer in layers):
+                    raise GraphFormatError(f"{where} {kind}: 'layers' must list block numbers")
+                if block not in layers:
+                    continue
             compiled.append(builder(self, op, f"{where} {kind}", sizes, block))
         return compiled
 
@@ -538,18 +615,15 @@ class _Compiler:
             raise GraphFormatError(f"{where}: style must be 'neox' or 'interleaved'")
         theta = _number(self._attr(op, "theta", where, 10000.0), where, "theta", positive=True)
         scaling = self._attr(op, "scaling", where, None)
-        factor = 1.0
-        if scaling is not None:
-            if not isinstance(scaling, dict) or scaling.get("type") != "linear":
-                raise GraphFormatError(f"{where}: scaling must be null or a 'linear' scaling")
-            factor = _number(scaling.get("factor"), where, "scaling.factor", positive=True)
+        mscale = _number(self._attr(op, "mscale", where, 1.0), where, "mscale", positive=True)
         factors_name = self._tensor_name(op, "freq_factors", where, block, None)
         factors = (None if factors_name is None
                    else self.weights.vector(factors_name, where, rotary_dim // 2))
-        key = (theta, rotary_dim, factor, factors_name)
+        key = (theta, rotary_dim, json.dumps(scaling, sort_keys=True), mscale, factors_name)
         rope = self._ropes.get(key)
         if rope is None:
-            rope = self._ropes[key] = _Rope(theta, rotary_dim, factor, factors)
+            inv_freq, scale = _rope_frequencies(theta, rotary_dim, scaling, factors, where)
+            rope = self._ropes[key] = _Rope(inv_freq, scale * mscale)
         sizes[out] = size
         half = rotary_dim // 2
         if style == "neox":
@@ -639,7 +713,7 @@ _OP_BUILDERS = {
 }
 #: The ops of graph version 1.
 GRAPH_OPS = tuple(_OP_BUILDERS)
-_COMMON_KEYS = frozenset(("op", "in", "out"))
+_COMMON_KEYS = frozenset(("op", "in", "out", "layers"))
 _OP_ATTRIBUTES = {
     "rms_norm": {"weight", "eps", "add_unit_offset"},
     "head_rms_norm": {"weight", "eps", "head_dim", "add_unit_offset"},
@@ -650,7 +724,7 @@ _OP_ATTRIBUTES = {
     "scale": {"value"},
     "softcap": {"cap"},
     "split": {"sizes"},
-    "rope": {"head_dim", "rotary_dim", "style", "theta", "scaling", "freq_factors"},
+    "rope": {"head_dim", "rotary_dim", "style", "theta", "scaling", "freq_factors", "mscale"},
     "attention": {"heads", "kv_heads", "head_dim", "scale", "sliding_window", "logit_softcap"},
 }
 _SPEC_KEYS = frozenset(("format", "version", "name", "architecture", "weights", "tokenizer",
@@ -730,9 +804,45 @@ def _encode_llama3(tokenizer, messages, system, bos_token_id):
     return _encode_template(tokenizer, segments + [start, "assistant", end, "\n\n"])
 
 
+def _encode_gemma(tokenizer, messages, system, bos_token_id):
+    """Gemma: ``<start_of_turn>user\n...<end_of_turn>\n``, the assistant is ``model``.
+
+    Gemma has no system turn: like the Gemma 3 template, system text opens the
+    first user turn, followed by a blank line.
+    """
+    start = _control_id(tokenizer, "<start_of_turn>")
+    end = _control_id(tokenizer, "<end_of_turn>")
+    items = _chat_messages(messages, system)
+    prefix = "\n\n".join(content.strip() for role, content in items if role == "system")
+    segments = [] if bos_token_id is None else [bos_token_id]
+    for role, content in items:
+        if role == "system":
+            continue
+        text = content.strip()
+        if prefix and role == "user":
+            text, prefix = f"{prefix}\n\n{text}", ""
+        segments += [start, f"{'model' if role == 'assistant' else 'user'}\n{text}", end, "\n"]
+    if prefix:
+        segments += [start, f"user\n{prefix}", end, "\n"]
+    return _encode_template(tokenizer, segments + [start, "model\n"])
+
+
+def _encode_phi3(tokenizer, messages, system):
+    """Phi-3: ``<|user|>\n...<|end|>\n`` per message, then ``<|assistant|>\n``."""
+    controls = {role: _control_id(tokenizer, f"<|{role}|>")
+                for role in ("system", "user", "assistant")}
+    end = _control_id(tokenizer, "<|end|>")
+    segments = []
+    for role, content in _chat_messages(messages, system):
+        segments += [controls[role], f"\n{content}", end, "\n"]
+    return _encode_template(tokenizer, segments + [controls["assistant"], "\n"])
+
+
 _TEMPLATE_END_TOKENS = {"qwen3": ("<|im_end|>", "<|endoftext|>"),
                         "chatml": ("<|im_end|>", "<|endoftext|>"),
-                        "llama3": ("<|eot_id|>", "<|eom_id|>", "<|end_of_text|>")}
+                        "llama3": ("<|eot_id|>", "<|eom_id|>", "<|end_of_text|>"),
+                        "gemma": ("<end_of_turn>", "<eos>"),
+                        "phi3": ("<|end|>", "<|endoftext|>")}
 
 
 # -- the model -------------------------------------------------------------
@@ -800,7 +910,6 @@ class GraphModel:
 
         See the class docstring for ``max_context`` and ``accel``.
         """
-        from .bpe import BPETokenizer
         from .ndjson_model import ModelReader
 
         path = os.fspath(path)
@@ -810,8 +919,8 @@ class GraphModel:
         base_dir = os.path.dirname(os.path.abspath(path))
         tokenizer = None
         if spec.get("tokenizer") is not None:
-            tokenizer = BPETokenizer.from_file(
-                _safe_path(base_dir, spec["tokenizer"]["file"], "tokenizer.file"))
+            tokenizer = load_tokenizer(spec["tokenizer"]["type"], _safe_path(
+                base_dir, spec["tokenizer"]["file"], "tokenizer.file"))
             bos = spec["config"].get("bos_token_id")
             eos = spec["config"].get("eos_token_ids") or []
             for token_id in ([] if bos is None else [bos]) + eos:
@@ -978,6 +1087,11 @@ class GraphModel:
                                              system=system)
         elif template == "chatml":
             ids = _encode_chatml(self.tokenizer, messages, system)
+        elif template == "phi3":
+            ids = _encode_phi3(self.tokenizer, messages, system)
+        elif template == "gemma":
+            return _encode_gemma(self.tokenizer, messages, system,
+                                 self.bos_token_id if self.add_bos_token else None)
         else:
             return _encode_llama3(self.tokenizer, messages, system, self.bos_token_id)
         if self.add_bos_token and self.bos_token_id is not None:

@@ -8,8 +8,9 @@ this repository and using only the standard library:
 * ``native``: ``_accel_kernels.c`` (shipped with the package) compiled on
   demand with the system C compiler (``$CC``, the compiler Python was built
   with, ``cc``, ``gcc`` or ``clang``) and called through :mod:`ctypes`. The
-  matrices keep their file dtype (F32, F64, F16, BF16, Q8_0 or Q4_0) in one
-  contiguous buffer, products accumulate in double and large matrices are
+  matrices keep their file dtype (F32, F64, F16, BF16, the ggml blocks Q8_0,
+  Q4_0, Q4_1, Q5_0, Q5_1 or the K-quants Q2_K to Q6_K) in one contiguous
+  buffer, products accumulate in double and large matrices are
   split by rows over a thread pool (ctypes releases the GIL). Attention runs
   in C too.
 * ``process``: no compiler needed. Large matrices live in
@@ -62,7 +63,7 @@ try:
     import fcntl
 except ImportError:  # not POSIX: the native backend is unavailable
     fcntl = None
-from .weights import _convert
+from .weights import DEQUANTIZED_TYPES, _convert
 
 __all__ = [
     "ACCEL_BACKENDS",
@@ -90,8 +91,10 @@ NATIVE_CHUNK_MACS = 1 << 18
 #: Matrices with fewer multiply-adds stay in the parent process.
 PROCESS_MIN_MACS = 1 << 18
 MAX_THREADS = 32
-_ABI_VERSION = 1
-_DTYPE_CODES = {"F32": 0, "F64": 1, "F16": 2, "BF16": 3, "Q8_0": 4, "Q4_0": 5}
+_ABI_VERSION = 2
+_DTYPE_CODES = {"F32": 0, "F64": 1, "F16": 2, "BF16": 3, "Q8_0": 4, "Q4_0": 5, "Q4_1": 6,
+                "Q5_0": 7, "Q5_1": 8, "Q2_K": 9, "Q3_K": 10, "Q4_K": 11, "Q5_K": 12,
+                "Q6_K": 13}
 _MAX_SIDECAR_BYTES = 4096
 _LITTLE = sys.byteorder == "little"
 _mul = operator.mul
@@ -201,10 +204,11 @@ class _NativeMatrix:
         self.address = self.buffer.buffer_info()[0]
 
     def _from_raw(self, tensor, dtype):
-        if dtype in ("Q8_0", "Q4_0"):
-            if self.cols % 32:
-                raise ValueError(f"{dtype} rows must hold a multiple of 32 values")
-            row_bytes = self.cols // 32 * (34 if dtype == "Q8_0" else 18)
+        if dtype in DEQUANTIZED_TYPES:
+            block, block_bytes = DEQUANTIZED_TYPES[dtype]
+            if self.cols % block:
+                raise ValueError(f"{dtype} rows must hold a multiple of {block} values")
+            row_bytes = self.cols // block * block_bytes
         else:
             row_bytes = self.cols * (8 if dtype == "F64" else 4 if dtype == "F32" else 2)
         total = row_bytes * self.rows

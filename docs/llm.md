@@ -21,7 +21,8 @@ motor externo.
 | `LanguageModel` + `NativeBackend` | Conversar con un modelo nativo (`chat`, `generate`, streaming) | Ninguna |
 | `ModelWriter` / `ModelReader` | Escribir y leer el formato de modelos de wsbuilder: un unico archivo NDJSON con el modelo y sus pesos | Ninguna |
 | `open_weights` | Leer pesos en safetensors o GGUF (mmap, sin copiar) | Ninguna |
-| `convert_to_graph` + `GraphModel` | Convertir Qwen3, Qwen2, Llama o Mistral (Hugging Face o GGUF) a `model.json` + pesos NDJSON y ejecutarlos | Ninguna |
+| `convert_to_graph` + `GraphModel` | Convertir Qwen3, Qwen2, Llama o Mistral (Hugging Face o GGUF) y Gemma 1/2/3 o Phi-3 (GGUF) a `model.json` + pesos NDJSON y ejecutarlos | Ninguna |
+| `ollama_gguf_path` | Encontrar el GGUF de un modelo descargado con `ollama pull` | Ninguna |
 | `ModelStore` | Directorio de modelos: importar, descargar, convertir a grafo, ejecutar, exportar, verificar y borrar | Ninguna |
 | `download_file`, `huggingface_files` | Descargas reanudables y verificadas con SHA-256 | Ninguna |
 | `LanguageModel` + `OpenAICompatibleBackend` | Opcional: usar un modelo que ya sirve otro programa por HTTP (API de OpenAI) | Ninguna |
@@ -126,8 +127,12 @@ with ModelReader("demo.ndjson") as model:
 ```
 
 - **Tipos.** `F64` (exacto), `F32`, `F16` y `BF16` (los valores se redondean a
-  esa precision al escribir), `I32` e `I64`, y los bloques ggml `Q8_0` y `Q4_0`
-  (solo en base64; la ultima dimension debe ser multiplo de 32). NaN e
+  esa precision al escribir), `I32` e `I64`, y los bloques ggml `Q8_0`,
+  `Q4_0`, `Q4_1`, `Q5_0` y `Q5_1` (32 valores por bloque) y las
+  cuantizaciones K `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K` y `Q6_K` (256 valores por
+  bloque), con los mismos bytes que en GGUF (solo en base64; la ultima
+  dimension debe ser multiplo del bloque). Un lector anterior rechaza los
+  tipos nuevos con "unknown dtype". NaN e
   infinito, que JSON no admite, se escriben como `"NaN"`, `"Infinity"` y
   `"-Infinity"`.
 - **Tensores compactos (version 2).** Escribir numeros como texto es inviable
@@ -161,13 +166,16 @@ arquitectura. Es un directorio con tres archivos:
 - `weights.ndjson`: los tensores en el [formato NDJSON](#el-formato-de-modelos-ndjson)
   (normalmente base64, con los nombres de GGUF: `token_embd.weight`,
   `blk.0.attn_q.weight`...).
-- `tokenizer.json`: el tokenizador BPE (formato de Hugging Face).
+- `tokenizer.json`: el tokenizador BPE (formato de Hugging Face) o, para los
+  GGUF con vocabulario SentencePiece (Gemma, Phi-3, Llama 2, Mistral), el de
+  [`SentencePieceTokenizer`](#tokenizador-sentencepiece-gguf).
 
 ```python
-from wsbuilder import GraphModel, LanguageModel, convert_to_graph
+from wsbuilder import GraphModel, LanguageModel, convert_to_graph, ollama_gguf_path
 
 path = convert_to_graph("Qwen3-0.6B", "qwen3-graph")      # directorio de Hugging Face
 # path = convert_to_graph("qwen3-0.6b-q8_0.gguf", "qwen3-graph")
+# path = convert_to_graph(ollama_gguf_path("qwen3:0.6b"), "qwen3-graph")  # blob de Ollama
 model = GraphModel.load(path, max_context=2048)
 print(model.chat("Hola", enable_thinking=False, max_tokens=32, temperature=0))
 
@@ -181,25 +189,49 @@ llm.chat_completion([{"role": "user", "content": "Hola"}])        # usage con to
 directorio de Hugging Face (`config.json`, `model.safetensors` o
 `model.safetensors.index.json`, `tokenizer.json`, `tokenizer_config.json` y,
 si existe, `generation_config.json`) o un archivo GGUF, y escribe los tres
-archivos. Arquitecturas soportadas: `qwen3`, `qwen2`, `llama` y `mistral`; con
+archivos. Arquitecturas soportadas: `qwen3`, `qwen2`, `llama` y `mistral`
+(Hugging Face o GGUF) y `gemma`, `gemma2`, `gemma3` y `phi3` (solo GGUF); con
 otra lanza `NotImplementedError` con la lista. Cada arquitectura es solo una
 funcion que construye el JSON del grafo. Tambien se rechaza
 (`NotImplementedError`) un modelo con tensores que el grafo no usaria (por
-ejemplo biases del MLP) o con un escalado de RoPE no soportado (YaRN,
-dinamico): mejor un error que logits incorrectos.
+ejemplo biases del MLP o los expertos de un MoE como `mixtral` o `qwen3moe`,
+que necesitarian un op de enrutado) o con un escalado de RoPE no soportado
+(dinamico): mejor un error que logits incorrectos. Los tensores de vision de
+un GGUF multimodal (prefijos `v.` y `mm.`, como el Gemma 3 de Ollama) se
+omiten: el grafo solo genera texto.
 
 - Las matrices conservan su tipo si el motor lo lee (`F32`, `F16`, `BF16`,
-  `Q8_0`, `Q4_0`, copiadas byte a byte) y pasan a `F32` en otro caso;
-  `dtype="F32"|"F16"|"BF16"` las convierte. Normas y biases van siempre en
-  `F32`. Los tensores se copian de uno en uno.
-- El tokenizador de un GGUF se genera desde sus metadatos con
-  `BPETokenizer.to_json()`.
+  `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1` y `Q2_K` a `Q6_K`, copiadas byte a
+  byte): un 7B en `Q4_K_M` ocupa unos 4 GB en GGUF y unos 5,4 GB en NDJSON
+  (base64), en lugar de 28 GB en `F32`. `Q8_K` pasa a `F32`; los tipos `IQ*`,
+  `TQ*` y `MXFP4` lanzan `NotImplementedError`. `dtype="F32"|"F16"|"BF16"`
+  convierte las matrices. Normas y biases van siempre en `F32`. Los tensores
+  se copian de uno en uno.
+- El tokenizador de un GGUF se genera desde sus metadatos:
+  `tokenizer.ggml.model == "gpt2"` con `BPETokenizer` (`{"type": "bpe"}`) y
+  `"llama"` con `SentencePieceTokenizer` (`{"type": "sentencepiece"}`).
+- Gemma: los conversores de llama.cpp y de Ollama guardan las normas con el
+  `+1` ya sumado, asi que los grafos no usan `add_unit_offset`; los embeddings
+  se multiplican por `sqrt(hidden)` (`embed.scale`), el MLP usa `gelu_tanh` y
+  la escala de atencion es la de llama.cpp (`1/sqrt(head_dim)`, o
+  `1/sqrt(hidden/heads)` en los 27B). Gemma 2 anade normas tras la atencion y
+  el MLP, `logit_softcap` en la atencion y `softcap` en los logits finales, y
+  ventana deslizante en las capas pares; Gemma 3 normaliza Q y K por cabeza,
+  desliza cinco de cada seis capas (`attention.sliding_window_pattern`) y les
+  da su propia base de RoPE (`rope.freq_base_swa` o `rope.local.freq_base`,
+  10000 por defecto), con el escalado lineal solo en las capas globales.
+- Phi-3: Q/K/V y gate/up fusionados (`split`), RoPE `neox`; los factores
+  LongRoPE cortos (`rope_factors_short.weight`) se usan como `freq_factors` y
+  `rope.scaling.attn_factor` como `mscale`. Como llama.cpp, no aplica la
+  ventana deslizante de Phi-3.
 - RoPE: los checkpoints de Hugging Face rotan los pares `(i, i + d/2)` (estilo
   `neox`). El conversor de llama.cpp permuta las filas de Q y K (y sus biases)
   de los modelos **llama** para rotar pares vecinos `(2i, 2i + 1)`: esos grafos
   usan el estilo `interleaved` con los pesos permutados. Qwen2/Qwen3 en GGUF no
   se permutan y usan `neox`. El escalado `llama3` de Llama 3.1 se guarda como
   `rope_freqs.weight` (divisores por frecuencia, en F32 como en llama.cpp).
+  YaRN (`rope.scaling.type = "yarn"` en GGUF, `rope_type: "yarn"` en Hugging
+  Face) se guarda como `scaling: {"type": "yarn", ...}`.
 - `generation_config.json` aporta los valores por defecto (`temperature`,
   `top_k`, `top_p`, `repetition_penalty`) y los ids de fin de secuencia.
 
@@ -228,13 +260,16 @@ dinamico): mejor un error que logits incorrectos.
 
 - `weights` y `tokenizer.file` son rutas relativas a `model.json`; una ruta
   absoluta o con `..` (o un enlace que salga del directorio) se rechaza.
+- `tokenizer.type`: `"bpe"` o `"sentencepiece"`.
 - `chat_template`: `"qwen3"` (con `enable_thinking`), `"chatml"` (Qwen2),
-  `"llama3"` o `null` (solo `generate`). El texto de los mensajes nunca se
+  `"llama3"`, `"gemma"` (`<start_of_turn>user`/`model`; el mensaje de sistema
+  abre el primer turno de usuario, como en Gemma 3), `"phi3"`
+  (`<|user|>`/`<|assistant|>`/`<|end|>`) o `null` (solo `generate`). El texto de los mensajes nunca se
   convierte en tokens de control. Las plantillas son las basicas: no anaden el
   mensaje de sistema por defecto de Qwen2.5 ni la fecha de corte de Llama 3.1.
-- `config.eos_token_ids`, junto con `<|im_end|>`/`<|endoftext|>` (Qwen) o
-  `<|eot_id|>`/`<|eom_id|>`/`<|end_of_text|>` (Llama 3), detiene la
-  generacion. `add_bos_token` antepone `bos_token_id` al prompt.
+- `config.eos_token_ids`, junto con `<|im_end|>`/`<|endoftext|>` (Qwen),
+  `<|eot_id|>`/`<|eom_id|>`/`<|end_of_text|>` (Llama 3), `<end_of_turn>`/`<eos>`
+  (Gemma) o `<|end|>`/`<|endoftext|>` (Phi-3), detiene la generacion. `add_bos_token` antepone `bos_token_id` al prompt.
 - `generation` fija las opciones por defecto (`max_tokens`, `temperature`,
   `top_k`, `top_p`, `repeat_penalty`).
 - El grafo se ejecuta una vez por token con cache de claves y valores. `embed`
@@ -242,7 +277,9 @@ dinamico): mejor un error que logits incorrectos.
   `x`; las `ops` de `blocks` se ejecutan `count` veces con `{i}` sustituido en
   los nombres de tensor por el numero de bloque (sustitucion literal, no
   `str.format`) y deben dejar el flujo residual en `x`; las de `head` parten de
-  `x` y deben producir `logits`.
+  `x` y deben producir `logits`. Una op de bloque con `"layers": [numeros de
+  bloque]` solo se ejecuta en esos bloques (las capas con ventana deslizante
+  de Gemma 2/3 y su RoPE local); fuera de `blocks` se rechaza.
 - Al cargar se valida todo antes de ejecutar: op o atributo desconocido,
   tensor ausente, forma que no encaja, valor usado antes de definirse, tamanos
   incompatibles o claves desconocidas lanzan `GraphFormatError`.
@@ -260,13 +297,46 @@ Ops de la version 1 (`GRAPH_OPS`); cada una es
 | `silu`, `gelu`, `gelu_tanh`, `relu` | 1 | | Activaciones |
 | `split` | 1 | `sizes`; `out` es una lista | Parte un vector (QKV o gate/up fusionados, Phi-3) |
 | `head_rms_norm` | 1 | `weight` `[head_dim]`, `head_dim`, `eps`, `add_unit_offset` | RMSNorm por cabeza (Q/K de Qwen3) |
-| `rope` | 1 | `head_dim`, `style` (`neox`/`interleaved`), `theta`, `rotary_dim` (parcial), `scaling` (`null` o `{"type": "linear", "factor"}`), `freq_factors` (tensor) | Rotary embeddings en la posicion del token |
+| `rope` | 1 | `head_dim`, `style` (`neox`/`interleaved`), `theta`, `rotary_dim` (parcial), `scaling` (`null`, `{"type": "linear", "factor"}` o `{"type": "yarn", "factor", "original_context", "beta_fast" (32), "beta_slow" (1), "ext_factor" (1), "attn_factor" (1)}` como `rope_yarn` de llama.cpp), `freq_factors` (tensor), `mscale` (multiplica cosenos y senos) | Rotary embeddings en la posicion del token |
 | `attention` | 3 (q, k, v) | `heads`, `kv_heads` (GQA), `head_dim`, `scale` (`1/sqrt(head_dim)`), `sliding_window`, `logit_softcap` | Atencion causal con la cache KV |
 | `softcap` | 1 | `cap` | `tanh(x / cap) * cap` (logits finales de Gemma 2) |
 
 Cualquier arquitectura expresable con estas ops funciona sin tocar el motor;
 otras (mezcla de expertos, atencion con estado, normas distintas) necesitan
 ops nuevas y una nueva version del formato.
+
+### Modelos de Ollama
+
+Ollama guarda cada modelo como un manifiesto
+(`$OLLAMA_MODELS/manifests/registry.ollama.ai/library/<modelo>/<etiqueta>`,
+por defecto bajo `~/.ollama/models`) que apunta a blobs
+(`blobs/sha256-<digest>`); la capa `application/vnd.ollama.image.model` es un
+GGUF normal. `ollama_gguf_path(nombre, models_dir=None, layers=False)` lee el
+manifiesto y devuelve la ruta del blob, sin ejecutar ni contactar a Ollama:
+
+```python
+from wsbuilder import GraphModel, convert_to_graph, ollama_gguf_path
+
+blob = ollama_gguf_path("qwen3:0.6b")                  # o "llama3.2:1b", "usuario/modelo:tag"
+model = GraphModel.load(convert_to_graph(blob, "qwen3-graph"))
+print(model.generate("El cielo es", max_tokens=16, temperature=0))
+ollama_gguf_path("qwen3:0.6b", layers=True)            # {"model": ..., "template": ..., "params": ...}
+```
+
+- El nombre sigue a `ollama pull`: `[registro/][espacio/]modelo[:etiqueta]`
+  (`registry.ollama.ai`, `library` y `latest` por defecto). Sin `models_dir` se
+  busca en `$OLLAMA_MODELS` o `~/.ollama/models` y en los directorios del
+  servicio de Linux (`/usr/share/ollama/.ollama/models`).
+- `layers=True` devuelve la ruta de cada capa presente: `model`, `template`,
+  `params` (JSON con las opciones por defecto), `system`, `license`,
+  `projector`, `adapter`. Falta el modelo o su blob: `FileNotFoundError`;
+  nombre o digest invalido, o un blob con un tamano distinto del manifiesto
+  (descarga interrumpida): `ValueError`.
+- Las cuantizaciones por defecto de Ollama (`Q4_K_M`: `Q4_K` y `Q6_K`, a veces
+  `Q5_0`/`Q8_0`) se ejecutan sin descuantizar. Con temperatura 0 el resultado
+  coincide con el calculo exacto de los pesos; llama.cpp cuantiza ademas las
+  activaciones (`Q8_K`) en sus productos, asi que sus logits difieren un poco y,
+  cuando dos tokens estan casi empatados, la eleccion greedy puede diferir.
 
 ### Ejecutar
 
@@ -338,8 +408,9 @@ model = GraphModel.load("qwen3-graph", accel=backend)  # el llamador cierra back
   por fila): los logits difieren en el redondeo (~1e-14 relativo en las
   pruebas), y la generacion greedy de las pruebas coincide.
 - **Memoria**: `native` guarda cada matriz en un unico buffer con el dtype del
-  archivo (F32, F64, F16, BF16, Q8_0 o Q4_0) y la multiplica directamente:
-  Q8_0 ocupa ~1,06 bytes por parametro y BF16/F16 2, en lugar de los 4 bytes
+  archivo (F32, F64, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1 o Q2_K a Q6_K)
+  y la multiplica directamente: Q4_K ocupa ~0,56 bytes por parametro, Q6_K
+  ~0,82, Q8_0 ~1,06 y BF16/F16 2, en lugar de los 4 bytes
   de float32 de `python` y `process`. La cache KV es un `array("d")` contiguo
   por cabeza KV.
 - `GraphModel.close()` libera matrices, hilos, procesos y memoria compartida
@@ -435,8 +506,11 @@ with open_weights("qwen3-0.6b-q8_0.gguf") as weights:   # o .safetensors / .inde
   `values()` y `rows()`.
 - **Tipos.** Se convierten `F64`, `F32`, `F16`, `BF16` y los enteros (`I8` a
   `I64`, `U8` a `U64`, `BOOL`); de los tipos cuantizados de GGUF se
-  descuantizan `Q8_0` y `Q4_0`. El resto (`Q4_K`, `Q6_K`, `F8_*`...) solo da
-  sus bytes con `raw()`; `to_array()` lanza `NotImplementedError`.
+  descuantizan `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0` y `Q2_K`, `Q3_K`,
+  `Q4_K`, `Q5_K`, `Q6_K` y `Q8_K` (`DEQUANTIZED_TYPES`), cada valor igual bit
+  a bit al float32 de `dequantize_row_*` de ggml. El resto (`IQ*`, `TQ*`,
+  `MXFP4`, `F8_*`...) solo da sus bytes con `raw()`; `to_array()` lanza
+  `NotImplementedError`.
 - **Entrada no confiable.** Antes de devolver el lector se comprueban
   cabeceras, conteos (`max_tensors`, `max_kv`), longitudes de cadenas
   (`max_string_bytes`), formas, tamanos, alineacion, limites y solapes; un
@@ -717,6 +791,38 @@ pieces = [stream.push(token_id) for token_id in ids]
   `<|im_start|>`/`<|im_end|>` como tokens especiales. `system=` anade un
   primer mensaje de sistema (`ValueError` si los mensajes ya empiezan por uno). Los roles `tool` y las llamadas a
   herramientas aun no estan soportados.
+
+## Tokenizador SentencePiece (GGUF)
+
+Los GGUF de Gemma, Phi-3, Llama 2 y Mistral traen un vocabulario
+SentencePiece (`tokenizer.ggml.model == "llama"`): una cadena, una puntuacion y
+un tipo por token. `SentencePieceTokenizer` codifica como `llm_tokenizer_spm`
+de llama.cpp, sin la libreria `sentencepiece`:
+
+```python
+from wsbuilder import GGUFReader, SentencePieceTokenizer
+
+with GGUFReader("gemma-2b.gguf") as reader:
+    tok = SentencePieceTokenizer.from_gguf_metadata(reader.metadata)
+ids = tok.encode("Hola mundo", add_special_tokens=True)   # BOS si add_bos_token
+tok.decode(ids)
+copy = SentencePieceTokenizer.from_json(tok.to_json())    # el tokenizer.json del grafo
+```
+
+- Separa primero los tokens especiales (tipos control, definido por el
+  usuario y desconocido; con `allow_special=False` solo los definidos por el
+  usuario, como llama.cpp sin `parse_special`, y con
+  `split_added_tokens=False` ninguno). Cada trozo de texto recibe un espacio
+  inicial si `add_space_prefix` (por defecto, salvo que el GGUF diga lo
+  contrario, como Gemma), los espacios pasan a `▁` y se unen los pares de
+  simbolos vecinos cuya union es un token, siempre el de mayor puntuacion
+  primero (a igualdad, el de la izquierda). Un simbolo que no es token se
+  emite como sus bytes UTF-8 (`<0xXX>`).
+- `decode` devuelve `▁` como espacio y los tokens de byte como sus bytes; no
+  quita el espacio inicial (la salida en streaming de llama.cpp tampoco). Los
+  tokens sin uso (tipo 5) no producen texto.
+- `to_json()` escribe un documento propio (`"format":
+  "wsbuilder-sentencepiece"`) con tokens, puntuaciones, tipos e ids especiales.
 
 ## Redes propias
 

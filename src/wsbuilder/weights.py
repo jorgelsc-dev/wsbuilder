@@ -22,9 +22,12 @@ Both formats keep the raw tensor bytes in one file next to a small header, so
 interface (``tensor(name)``, ``names()``, ``metadata``, ``summary()``...) and
 returns :class:`WeightTensor` objects: ``raw()`` is a read-only view of the
 mapped bytes (no copy) and ``to_array()``/``values()`` convert them. Plain
-float and integer types convert; of the quantized GGUF types only ``Q8_0`` and
-``Q4_0`` are dequantized, the others raise ``NotImplementedError`` (their raw
-bytes are still available).
+float and integer types convert, and so do the GGUF block types ``Q4_0``,
+``Q4_1``, ``Q5_0``, ``Q5_1``, ``Q8_0`` and the K-quants ``Q2_K``, ``Q3_K``,
+``Q4_K``, ``Q5_K``, ``Q6_K`` and ``Q8_K`` (:data:`DEQUANTIZED_TYPES`): each
+value is the float32 that ggml's ``dequantize_row_*`` computes, bit for bit.
+The other types (``IQ*``, ``TQ*``, ``MXFP4``...) raise ``NotImplementedError``;
+their raw bytes are still available.
 
 Readers validate the header before returning: counts, string lengths, shapes,
 offsets and sizes are checked against the file, so a truncated or hostile file
@@ -37,6 +40,7 @@ access through a closed reader raises ``ValueError``.
 """
 
 import array
+import functools
 import json
 import math
 import mmap
@@ -44,9 +48,10 @@ import operator
 import os
 import struct
 import sys
-from itertools import repeat
+from itertools import chain, repeat
 
 __all__ = [
+    "DEQUANTIZED_TYPES",
     "GGML_TYPES",
     "GGUFReader",
     "SAFETENSORS_DTYPES",
@@ -189,6 +194,90 @@ def _scaled(quants, scales, block):
     return array.array("f", map(operator.mul, quants, factors))
 
 
+def _f32_scales(data, block_bytes, blocks):
+    """The float32 numbers at the start of each block of ``data``."""
+    scale = bytearray(4 * blocks)
+    for index in range(4):
+        scale[index::4] = data[index::block_bytes]
+    return struct.unpack(f"<{blocks}f", scale)
+
+
+def _halves(data, block_bytes, blocks, offset):
+    """The f16 number at ``offset`` in each block, as floats."""
+    scale = bytearray(2 * blocks)
+    scale[0::2] = data[offset::block_bytes]
+    scale[1::2] = data[offset + 1::block_bytes]
+    return struct.unpack(f"<{blocks}e", scale)
+
+
+@functools.cache
+def _table(shift, mask, lshift=0, add=0):
+    """A ``bytes.translate`` table: ``byte -> (((byte >> shift) & mask) << lshift) + add``."""
+    return bytes(((((byte >> shift) & mask) << lshift) + add) & 0xFF for byte in range(256))
+
+
+class _Blocks:
+    """Byte columns of ggml blocks: ``column(i)`` holds byte ``i`` of every block."""
+
+    def __init__(self, data, block_bytes, blocks):
+        self.data = data
+        self.block_bytes = block_bytes
+        self.blocks = blocks
+        self._columns = {}
+
+    def column(self, index):
+        column = self._columns.get(index)
+        if column is None:
+            column = self._columns[index] = self.data[index::self.block_bytes]
+        return column
+
+    def bits(self, index, shift, mask, lshift=0):
+        return self.column(index).translate(_table(shift, mask, lshift))
+
+
+def _or(*columns):
+    """Bytewise OR of equal-length byte strings (C speed through big integers)."""
+    total = 0
+    for column in columns:
+        total |= int.from_bytes(column, "little")
+    return total.to_bytes(len(columns[0]), "little")
+
+
+def _interleave(columns):
+    """``out[i::len(columns)] = columns[i]``: per-block columns back to block order."""
+    width = len(columns)
+    out = bytearray(width * len(columns[0]))
+    for index, column in enumerate(columns):
+        out[index::width] = column
+    return out
+
+
+def _signed(values, offset):
+    """Unsigned bytes minus ``offset`` as an ``array("b")``."""
+    return array.array("b", bytes(values).translate(_table(0, 0xFF, 0, -offset)))
+
+
+def _each(values, times):
+    """Every item of ``values`` repeated ``times`` times, lazily."""
+    return chain.from_iterable(map(repeat, values, repeat(times)))
+
+
+def _affine(quants, scales, group, offsets=None, subtract=False):
+    """float32 ``q * scale (+|-) offset``, ``scale``/``offset`` per group of values.
+
+    Each product is exact in double and the result is rounded once to float32,
+    which is what the ggml C code computes with its float operations.
+    """
+    values = map(operator.mul, quants, _each(scales, group))
+    if offsets is not None:
+        values = map(operator.sub if subtract else operator.add, values, _each(offsets, group))
+    return array.array("f", values)
+
+
+def _products(first, second):
+    return list(map(operator.mul, first, second))
+
+
 # Q4_0 nibbles stored as unsigned 4-bit values; the weight is (nibble - 8) * d.
 _LOW_NIBBLE = bytes(((byte & 0x0F) - 8) & 0xFF for byte in range(256))
 _HIGH_NIBBLE = bytes(((byte >> 4) - 8) & 0xFF for byte in range(256))
@@ -216,7 +305,162 @@ def _dequantize_q4_0(data, count):
     return _scaled(array.array("b", bytes(quants)), _f16_scales(data, 18, blocks), 32)
 
 
-_DEQUANTIZERS = {"Q8_0": _dequantize_q8_0, "Q4_0": _dequantize_q4_0}
+def _nibbles_32(blocks, start, high_bits=None):
+    """The 32 values of a Q4_1/Q5_0/Q5_1 block: low nibbles of 16 bytes, then high ones,
+    plus bit 4 from the 32-bit ``qh`` word at ``high_bits``."""
+    columns = []
+    for index in range(32):
+        byte = start + index % 16
+        column = blocks.bits(byte, 4 if index >= 16 else 0, 0x0F)
+        if high_bits is not None:
+            column = _or(column, blocks.bits(high_bits + index // 8, index % 8, 1, 4))
+        columns.append(column)
+    return _interleave(columns)
+
+
+def _dequantize_q4_1(data, count):
+    blocks = _Blocks(data, 20, count // 32)
+    quants = _nibbles_32(blocks, 4)
+    return _affine(quants, _halves(data, 20, blocks.blocks, 0), 32,
+                   _halves(data, 20, blocks.blocks, 2))
+
+
+def _dequantize_q5_0(data, count):
+    blocks = _Blocks(data, 22, count // 32)
+    quants = _signed(_nibbles_32(blocks, 6, high_bits=2), 16)
+    return _affine(quants, _halves(data, 22, blocks.blocks, 0), 32)
+
+
+def _dequantize_q5_1(data, count):
+    blocks = _Blocks(data, 24, count // 32)
+    quants = _nibbles_32(blocks, 8, high_bits=4)
+    return _affine(quants, _halves(data, 24, blocks.blocks, 0), 32,
+                   _halves(data, 24, blocks.blocks, 2))
+
+
+def _k4_scales(blocks, start):
+    """The 8 (scale, min) 6-bit pairs of a Q4_K/Q5_K block (ggml get_scale_min_k4),
+    as two byte strings in group order."""
+    scales, mins = [], []
+    for j in range(8):
+        if j < 4:
+            scales.append(blocks.bits(start + j, 0, 63))
+            mins.append(blocks.bits(start + j + 4, 0, 63))
+        else:
+            scales.append(_or(blocks.bits(start + j + 4, 0, 0x0F),
+                              blocks.bits(start + j - 4, 6, 3, 4)))
+            mins.append(_or(blocks.bits(start + j + 4, 4, 0x0F),
+                            blocks.bits(start + j, 6, 3, 4)))
+    return _interleave(scales), _interleave(mins)
+
+
+def _group_factors(halves, small_ints, groups):
+    """``half * int`` for each group: ``halves`` per block, ``small_ints`` per group."""
+    return _products(_each(halves, groups), small_ints)
+
+
+def _dequantize_q4_k(data, count):
+    blocks = _Blocks(data, 144, count // 256)
+    columns = []
+    for index in range(256):
+        chunk, within = divmod(index, 64)
+        columns.append(blocks.bits(16 + 32 * chunk + within % 32, 4 if within >= 32 else 0,
+                                   0x0F))
+    scales, mins = _k4_scales(blocks, 4)
+    d = _halves(data, 144, blocks.blocks, 0)
+    dmin = _halves(data, 144, blocks.blocks, 2)
+    return _affine(_interleave(columns), _group_factors(d, scales, 8), 32,
+                   _group_factors(dmin, mins, 8), subtract=True)
+
+
+def _dequantize_q5_k(data, count):
+    blocks = _Blocks(data, 176, count // 256)
+    columns = []
+    for index in range(256):
+        chunk, within = divmod(index, 64)
+        high = within >= 32
+        low = blocks.bits(48 + 32 * chunk + within % 32, 4 if high else 0, 0x0F)
+        columns.append(_or(low, blocks.bits(16 + within % 32, 2 * chunk + high, 1, 4)))
+    scales, mins = _k4_scales(blocks, 4)
+    d = _halves(data, 176, blocks.blocks, 0)
+    dmin = _halves(data, 176, blocks.blocks, 2)
+    return _affine(_interleave(columns), _group_factors(d, scales, 8), 32,
+                   _group_factors(dmin, mins, 8), subtract=True)
+
+
+def _dequantize_q6_k(data, count):
+    blocks = _Blocks(data, 210, count // 256)
+    columns = []
+    for index in range(256):
+        half, rest = divmod(index, 128)
+        part, lane = divmod(rest, 32)
+        low = blocks.bits(64 * half + 32 * (part % 2) + lane, 4 if part >= 2 else 0, 0x0F)
+        columns.append(_or(low, blocks.bits(128 + 32 * half + lane, 2 * part, 3, 4)))
+    quants = _signed(_interleave(columns), 32)
+    scales = array.array("b", _interleave([blocks.column(192 + index) for index in range(16)]))
+    d = _halves(data, 210, blocks.blocks, 208)
+    return _affine(quants, _group_factors(d, scales, 16), 16)
+
+
+def _dequantize_q3_k(data, count):
+    blocks = _Blocks(data, 110, count // 256)
+    columns = []
+    for index in range(256):
+        half, rest = divmod(index, 128)
+        shift, lane = divmod(rest, 32)
+        low = blocks.bits(32 + 32 * half + lane, 2 * shift, 3)
+        # The weight is low - 4 unless the hmask bit is set: store low + 4 * bit.
+        high = blocks.bits(lane, 4 * half + shift, 1, 2)
+        columns.append(_or(low, high))
+    quants = _signed(_interleave(columns), 4)
+    scales = []
+    for index in range(16):
+        part, k = divmod(index, 4)
+        byte = 96 + (4 if part % 2 else 0) + k
+        low = blocks.bits(byte, 4 if part >= 2 else 0, 0x0F)
+        scales.append(_or(low, blocks.bits(104 + k, 2 * part, 3, 4)))
+    scales = _signed(_interleave(scales), 32)
+    d = _halves(data, 110, blocks.blocks, 108)
+    return _affine(quants, _group_factors(d, scales, 16), 16)
+
+
+def _dequantize_q2_k(data, count):
+    blocks = _Blocks(data, 84, count // 256)
+    columns = []
+    for index in range(256):
+        half, rest = divmod(index, 128)
+        shift, lane = divmod(rest, 32)
+        columns.append(blocks.bits(16 + 32 * half + lane, 2 * shift, 3))
+    packed = _interleave([blocks.column(index) for index in range(16)])
+    d = _halves(data, 84, blocks.blocks, 80)
+    dmin = _halves(data, 84, blocks.blocks, 82)
+    return _affine(_interleave(columns), _group_factors(d, packed.translate(_table(0, 0x0F)), 16),
+                   16, _group_factors(dmin, packed.translate(_table(4, 0x0F)), 16),
+                   subtract=True)
+
+
+def _dequantize_q8_k(data, count):
+    blocks = _Blocks(data, 292, count // 256)
+    quants = array.array("b", _interleave([blocks.column(4 + index) for index in range(256)]))
+    return _affine(quants, _f32_scales(data, 292, blocks.blocks), 256)
+
+
+_DEQUANTIZERS = {
+    "Q8_0": _dequantize_q8_0,
+    "Q4_0": _dequantize_q4_0,
+    "Q4_1": _dequantize_q4_1,
+    "Q5_0": _dequantize_q5_0,
+    "Q5_1": _dequantize_q5_1,
+    "Q2_K": _dequantize_q2_k,
+    "Q3_K": _dequantize_q3_k,
+    "Q4_K": _dequantize_q4_k,
+    "Q5_K": _dequantize_q5_k,
+    "Q6_K": _dequantize_q6_k,
+    "Q8_K": _dequantize_q8_k,
+}
+#: ggml block types :func:`_convert` dequantizes: name -> (values, bytes) per block.
+DEQUANTIZED_TYPES = {name: (block, size) for name, block, size in GGML_TYPES.values()
+                     if name in _DEQUANTIZERS}
 
 
 def _convert(dtype, view, count):

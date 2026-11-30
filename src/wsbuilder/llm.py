@@ -196,8 +196,7 @@ def _summarize_graph(directory):
     every tensor record), checks that the graph's tensors exist and that the
     tokenizer loads. Returns ``(summary, size, sha256 of model.json)``.
     """
-    from .bpe import BPETokenizer
-    from .graph import read_graph_spec
+    from .graph import load_tokenizer, read_graph_spec
     from .graph_convert import _graph_tensors
 
     spec_path = os.path.join(directory, _GRAPH_SPEC)
@@ -226,7 +225,7 @@ def _summarize_graph(directory):
         raise ValueError(f"the weights have no tensor {missing[0]!r} used by the graph")
     if len(references) > 1:
         try:
-            BPETokenizer.from_file(_inside(directory, references[1]))
+            load_tokenizer(spec["tokenizer"]["type"], _inside(directory, references[1]))
         except (ValueError, KeyError, TypeError) as exc:
             raise ValueError(f"the tokenizer {references[1]!r} is malformed: {exc}") from exc
     files = {}

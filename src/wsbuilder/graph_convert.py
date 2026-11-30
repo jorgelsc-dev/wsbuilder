@@ -10,6 +10,10 @@ few hyperparameters (:data:`ARCHITECTURES`); tensors are renamed to the GGUF
 names (``token_embd.weight``, ``blk.{i}.attn_q.weight``...) whatever the
 source, and copied byte for byte when the dtype does not change.
 
+GGUF files (llama.cpp's and Ollama's blobs) also bring Gemma 1/2/3 and Phi-3,
+SentencePiece tokenizers (:class:`~wsbuilder.spm.SentencePieceTokenizer`) and
+every ggml block type the runtime reads (K-quants included), copied as they are.
+
 Rotary embeddings: Hugging Face checkpoints rotate pairs ``(i, i + d/2)``
 (``rotate_half``, style ``neox``). llama.cpp's converter permutes the Q and
 K rows of **llama** models so that GGUF files rotate neighbouring pairs
@@ -27,11 +31,16 @@ import sys
 import uuid
 
 from .graph import GRAPH_FORMAT, GRAPH_FORMAT_VERSION
+from .ndjson_model import _BLOCK_DTYPES
 
 __all__ = ["ARCHITECTURES", "convert_to_graph"]
 
 _TARGET_DTYPES = ("F32", "F16", "BF16")
-_KEPT_DTYPES = ("F32", "F16", "BF16", "Q8_0", "Q4_0")
+#: Dtypes the graph runtime reads as they are (:mod:`wsbuilder.ndjson_model`, :mod:`wsbuilder.accel`).
+_KEPT_DTYPES = ("F32", "F16", "BF16", *_BLOCK_DTYPES)
+#: Tensor name prefixes of the vision parts of multimodal GGUF files (Ollama's
+#: Gemma 3 and others): text generation does not use them.
+_VISION_PREFIXES = ("v.", "mm.")
 _LITTLE = sys.byteorder == "little"
 
 # Hugging Face name -> GGUF name ({i} is the block number).
@@ -73,59 +82,123 @@ def _hf_to_gguf_name(name):
 # -- architectures ---------------------------------------------------------
 
 
-def _decoder_graph(p):
-    """The graph of a pre-norm decoder with GQA attention, RoPE and a SwiGLU MLP.
-
-    ``p`` holds the hyperparameters and the flags of the architecture:
-    ``bias`` (Q/K/V biases), ``out_bias`` (output projection bias), ``head_norm`` (Qwen3 Q/K RMSNorm per head),
-    ``rope_style``, ``freq_factors``, ``rope_scaling``, ``sliding_window`` and
-    ``tied``.
-    """
-    eps, hd = p["eps"], p["head_dim"]
+def _rope_ops(p, layers=None):
+    """The rope ops of Q and K; ``p["rope_swa"]`` gives other settings to sliding layers."""
+    hd = p["head_dim"]
     rope = {"head_dim": hd, "style": p["rope_style"], "theta": p["theta"]}
     if p.get("rotary_dim") and p["rotary_dim"] != hd:
         rope["rotary_dim"] = p["rotary_dim"]
     if p.get("rope_scaling"):
         rope["scaling"] = p["rope_scaling"]
     if p.get("freq_factors"):
-        rope["freq_factors"] = "rope_freqs.weight"
+        rope["freq_factors"] = p.get("freq_factors_tensor", "rope_freqs.weight")
+    if p.get("mscale", 1.0) != 1.0:
+        rope["mscale"] = p["mscale"]
+    swa = p.get("rope_swa")
+    if swa is None or not p.get("swa_layers"):
+        return [{"op": "rope", "in": [name], "out": name, **rope} for name in ("q", "k")]
+    sliding = p["swa_layers"]
+    full = [index for index in range(p["layers"]) if index not in sliding]
+    local = dict(rope, theta=swa["theta"])
+    local.pop("scaling", None)
+    if swa.get("scaling"):
+        local["scaling"] = swa["scaling"]
+    ops = []
+    for settings, where in ((local, sliding), (rope, full)):
+        if where:
+            ops += [{"op": "rope", "in": [name], "out": name, "layers": where, **settings}
+                    for name in ("q", "k")]
+    return ops
+
+
+def _decoder_graph(p):
+    """The graph of a pre-norm decoder with GQA attention, RoPE and a gated MLP.
+
+    ``p`` holds the hyperparameters and the flags of the architecture:
+    ``bias`` (Q/K/V biases), ``out_bias`` (output projection bias),
+    ``head_norm`` (Q/K RMSNorm per head), ``qkv_fused``/``ffn_fused`` (one
+    matrix for Q/K/V or gate/up, split after the product), ``act`` (``silu``
+    or ``gelu_tanh``), ``post_norms`` (Gemma 2/3 norms after attention and
+    MLP), ``embed_scale``, ``attn_scale``, ``attn_softcap``,
+    ``final_softcap``, ``rope_style``, ``freq_factors``, ``rope_scaling``,
+    ``mscale``, ``sliding_window`` (all layers, or only ``swa_layers``),
+    ``rope_swa`` (theta and scaling of the sliding layers) and ``tied``.
+    """
+    eps, hd = p["eps"], p["head_dim"]
+    q_size, kv_size = p["heads"] * hd, p["kv_heads"] * hd
     ops = [{"op": "rms_norm", "in": ["x"], "out": "h", "weight": "blk.{i}.attn_norm.weight",
             "eps": eps}]
-    for name in ("q", "k", "v"):
-        op = {"op": "linear", "in": ["h"], "out": name, "weight": f"blk.{{i}}.attn_{name}.weight"}
-        if p.get("bias"):
-            op["bias"] = f"blk.{{i}}.attn_{name}.bias"
-        ops.append(op)
+    if p.get("qkv_fused"):
+        ops += [{"op": "linear", "in": ["h"], "out": "qkv", "weight": "blk.{i}.attn_qkv.weight"},
+                {"op": "split", "in": ["qkv"], "out": ["q", "k", "v"],
+                 "sizes": [q_size, kv_size, kv_size]}]
+    else:
+        for name in ("q", "k", "v"):
+            op = {"op": "linear", "in": ["h"], "out": name,
+                  "weight": f"blk.{{i}}.attn_{name}.weight"}
+            if p.get("bias"):
+                op["bias"] = f"blk.{{i}}.attn_{name}.bias"
+            ops.append(op)
     if p.get("head_norm"):
         for name in ("q", "k"):
             ops.append({"op": "head_rms_norm", "in": [name], "out": name, "head_dim": hd,
                         "weight": f"blk.{{i}}.attn_{name}_norm.weight", "eps": eps})
-    for name in ("q", "k"):
-        ops.append({"op": "rope", "in": [name], "out": name, **rope})
+    ops += _rope_ops(p)
     attention = {"op": "attention", "in": ["q", "k", "v"], "out": "a", "heads": p["heads"],
                  "kv_heads": p["kv_heads"], "head_dim": hd}
-    if p.get("sliding_window"):
+    if p.get("attn_scale") is not None:
+        attention["scale"] = p["attn_scale"]
+    if p.get("attn_softcap"):
+        attention["logit_softcap"] = p["attn_softcap"]
+    if p.get("sliding_window") and p.get("swa_layers") is None:
         attention["sliding_window"] = p["sliding_window"]
+    if p.get("sliding_window") and p.get("swa_layers"):
+        sliding = p["swa_layers"]
+        full = [index for index in range(p["layers"]) if index not in sliding]
+        ops.append(dict(attention, sliding_window=p["sliding_window"], layers=sliding))
+        if full:
+            ops.append(dict(attention, layers=full))
+    else:
+        ops.append(attention)
+    ops.append(dict({"op": "linear", "in": ["a"], "out": "a",
+                     "weight": "blk.{i}.attn_output.weight"},
+                    **({"bias": "blk.{i}.attn_output.bias"} if p.get("out_bias") else {})))
+    if p.get("post_norms"):
+        ops.append({"op": "rms_norm", "in": ["a"], "out": "a",
+                    "weight": "blk.{i}.post_attention_norm.weight", "eps": eps})
     ops += [
-        attention,
-        dict({"op": "linear", "in": ["a"], "out": "a", "weight": "blk.{i}.attn_output.weight"},
-             **({"bias": "blk.{i}.attn_output.bias"} if p.get("out_bias") else {})),
         {"op": "add", "in": ["x", "a"], "out": "x"},
         {"op": "rms_norm", "in": ["x"], "out": "h", "weight": "blk.{i}.ffn_norm.weight",
          "eps": eps},
-        {"op": "linear", "in": ["h"], "out": "g", "weight": "blk.{i}.ffn_gate.weight"},
-        {"op": "linear", "in": ["h"], "out": "u", "weight": "blk.{i}.ffn_up.weight"},
-        {"op": "silu", "in": ["g"], "out": "g"},
+    ]
+    if p.get("ffn_fused"):
+        ops += [{"op": "linear", "in": ["h"], "out": "gu", "weight": "blk.{i}.ffn_up.weight"},
+                {"op": "split", "in": ["gu"], "out": ["g", "u"],
+                 "sizes": [p["inter"], p["inter"]]}]
+    else:
+        ops += [{"op": "linear", "in": ["h"], "out": "g", "weight": "blk.{i}.ffn_gate.weight"},
+                {"op": "linear", "in": ["h"], "out": "u", "weight": "blk.{i}.ffn_up.weight"}]
+    ops += [
+        {"op": p.get("act", "silu"), "in": ["g"], "out": "g"},
         {"op": "mul", "in": ["g", "u"], "out": "g"},
         {"op": "linear", "in": ["g"], "out": "m", "weight": "blk.{i}.ffn_down.weight"},
-        {"op": "add", "in": ["x", "m"], "out": "x"},
     ]
+    if p.get("post_norms"):
+        ops.append({"op": "rms_norm", "in": ["m"], "out": "m",
+                    "weight": "blk.{i}.post_ffw_norm.weight", "eps": eps})
+    ops.append({"op": "add", "in": ["x", "m"], "out": "x"})
     head = [
         {"op": "rms_norm", "in": ["x"], "out": "x", "weight": "output_norm.weight", "eps": eps},
         {"op": "linear", "in": ["x"], "out": "logits",
          "weight": "token_embd.weight" if p["tied"] else "output.weight"},
     ]
-    return {"embed": {"weight": "token_embd.weight"},
+    if p.get("final_softcap"):
+        head.append({"op": "softcap", "in": ["logits"], "out": "logits",
+                     "cap": p["final_softcap"]})
+    embed = {"weight": "token_embd.weight"}
+    if p.get("embed_scale"):
+        embed["scale"] = p["embed_scale"]
+    return {"embed": embed,
             "blocks": {"count": p["layers"], "ops": ops},
             "head": {"ops": head}}
 
@@ -145,13 +218,35 @@ def _qwen3(p):
     return _decoder_graph(dict(p, bias=False, head_norm=True))
 
 
+def _gemma(p):
+    """Gemma 1/2/3: GELU (tanh) MLP, embeddings scaled by sqrt(hidden), tied head.
+
+    GGUF converters store Gemma's RMSNorm weights with the +1 already added.
+    Gemma 2 and 3 add norms after attention and MLP; Gemma 2 caps the
+    attention and final logits; Gemma 3 normalizes Q and K per head and gives
+    its sliding layers their own RoPE base.
+    """
+    return _decoder_graph(dict(p, act="gelu_tanh"))
+
+
+def _phi3(p):
+    """Phi-3: fused Q/K/V and gate/up matrices, NEOX RoPE (LongRoPE factors)."""
+    return _decoder_graph(p)
+
+
 #: architecture -> (graph builder, chat template, RoPE style in GGUF files)
 ARCHITECTURES = {
     "llama": (_llama, None, "interleaved"),
     "mistral": (_llama, None, "interleaved"),
     "qwen2": (_qwen2, "chatml", "neox"),
     "qwen3": (_qwen3, "qwen3", "neox"),
+    "gemma": (_gemma, "gemma", "neox"),
+    "gemma2": (_gemma, "gemma", "neox"),
+    "gemma3": (_gemma, "gemma", "neox"),
+    "phi3": (_phi3, "phi3", "neox"),
 }
+#: Architectures converted from GGUF files only (not from Hugging Face directories).
+_GGUF_ONLY = frozenset(("gemma", "gemma2", "gemma3", "phi3"))
 
 
 def _unsupported(architecture):
@@ -205,6 +300,8 @@ def _hf_params(config):
     architecture = config.get("model_type")
     if architecture not in ARCHITECTURES:
         raise _unsupported(architecture)
+    if architecture in _GGUF_ONLY:
+        raise NotImplementedError(f"{architecture} models convert from GGUF files only")
     if config.get("hidden_act", "silu") != "silu":
         raise NotImplementedError(f"hidden_act {config.get('hidden_act')!r} is not supported")
     if config.get("mlp_bias"):
@@ -239,6 +336,13 @@ def _hf_params(config):
                                                            "rope_scaling.factor")}
         elif kind == "llama3":
             p["freq_factors"] = _llama3_freq_factors(scaling, p["theta"], p["rotary_dim"])
+        elif kind == "yarn":
+            p["rope_scaling"] = _yarn_scaling(
+                scaling.get("factor"),
+                scaling.get("original_max_position_embeddings")
+                or config.get("max_position_embeddings"),
+                beta_fast=scaling.get("beta_fast", 32.0), beta_slow=scaling.get("beta_slow", 1.0),
+                attn_factor=scaling.get("attention_factor"))
         elif kind not in (None, "default"):
             raise NotImplementedError(f"RoPE scaling {kind!r} is not supported")
     if architecture == "mistral" and config.get("sliding_window"):
@@ -248,6 +352,41 @@ def _hf_params(config):
     if architecture == "llama" and config.get("attention_bias"):
         p["bias"] = True
     return p
+
+
+def _yarn_scaling(factor, original, *, beta_fast=32.0, beta_slow=1.0, ext_factor=1.0,
+                  attn_factor=None):
+    """The graph's ``yarn`` rope scaling (llama.cpp ``rope_yarn``, Hugging Face ``yarn``).
+
+    Hugging Face's ``attention_factor`` replaces the whole ``0.1 * ln(factor) + 1``
+    multiplier; llama.cpp's ``attn_factor`` multiplies it. Both arrive here as
+    the llama.cpp value.
+    """
+    scaling = {"type": "yarn", "factor": _positive_float(factor, "rope_scaling.factor"),
+               "original_context": _positive_int(original, "rope_scaling.original_context")}
+    for key, value in (("beta_fast", beta_fast), ("beta_slow", beta_slow)):
+        if value != (32.0 if key == "beta_fast" else 1.0):
+            scaling[key] = _positive_float(value, f"rope_scaling.{key}")
+    if ext_factor != 1.0:
+        scaling["ext_factor"] = float(ext_factor)
+    if attn_factor is not None:
+        default = 1.0 + 0.1 * math.log(scaling["factor"])
+        value = _positive_float(attn_factor, "rope_scaling.attention_factor") / default
+        if value != 1.0:
+            scaling["attn_factor"] = value
+    return scaling
+
+
+def _swa_layers(pattern, layers, default_period):
+    """Sliding layers of a GGUF ``attention.sliding_window_pattern`` (period or flags)."""
+    if isinstance(pattern, list):
+        if len(pattern) != layers or not all(isinstance(flag, bool) for flag in pattern):
+            raise ValueError("attention.sliding_window_pattern must give one flag per layer")
+        return [index for index, flag in enumerate(pattern) if flag]
+    period = default_period if pattern is None else _positive_int(
+        pattern, "attention.sliding_window_pattern")
+    # llama.cpp set_swa_pattern: layer i slides when i % period < period - 1.
+    return [index for index in range(layers) if index % period < period - 1]
 
 
 def _gguf_params(metadata, reader):
@@ -261,14 +400,19 @@ def _gguf_params(metadata, reader):
             raise ValueError(f"GGUF metadata needs {architecture}.{name}")
         return value
 
+    def optional(name):
+        return metadata.get(f"{architecture}.{name}")
+
     hidden = _positive_int(key("embedding_length"), "embedding_length")
     heads = _positive_int(key("attention.head_count"), "attention.head_count")
     head_dim = _positive_int(key("attention.key_length", hidden // heads),
                              "attention.key_length")
+    layers = _positive_int(key("block_count"), "block_count")
+    theta = optional("rope.freq_base") or optional("rope.global.freq_base") or 10000.0
     p = {
         "architecture": architecture,
         "hidden": hidden,
-        "layers": _positive_int(key("block_count"), "block_count"),
+        "layers": layers,
         "heads": heads,
         "kv_heads": _positive_int(key("attention.head_count_kv", heads),
                                   "attention.head_count_kv"),
@@ -277,7 +421,7 @@ def _gguf_params(metadata, reader):
                                     "rope.dimension_count"),
         "eps": _positive_float(key("attention.layer_norm_rms_epsilon", 1e-6),
                                "attention.layer_norm_rms_epsilon"),
-        "theta": _positive_float(key("rope.freq_base", 10000.0), "rope.freq_base"),
+        "theta": _positive_float(theta, "rope.freq_base"),
         "tied": "output.weight" not in reader,
         "context": metadata.get(f"{architecture}.context_length"),
         "rope_style": ARCHITECTURES[architecture][2],
@@ -285,16 +429,76 @@ def _gguf_params(metadata, reader):
         "out_bias": "blk.0.attn_output.bias" in reader,
         "freq_factors": "rope_freqs.weight" in reader,
     }
-    kind = metadata.get(f"{architecture}.rope.scaling.type")
+    kind = optional("rope.scaling.type")
     if kind == "linear":
         p["rope_scaling"] = {"type": "linear", "factor": _positive_float(
             key("rope.scaling.factor"), "rope.scaling.factor")}
+    elif kind == "yarn":
+        p["rope_scaling"] = _yarn_scaling(
+            key("rope.scaling.factor"),
+            optional("rope.scaling.original_context_length") or p["context"],
+            beta_fast=optional("rope.scaling.yarn_beta_fast") or 32.0,
+            beta_slow=optional("rope.scaling.yarn_beta_slow") or 1.0,
+            ext_factor=(1.0 if optional("rope.scaling.yarn_ext_factor") is None
+                        else optional("rope.scaling.yarn_ext_factor")))
+        attn_factor = optional("rope.scaling.yarn_attn_factor")
+        if attn_factor is not None and attn_factor != 1.0:
+            p["rope_scaling"]["attn_factor"] = _positive_float(
+                attn_factor, "rope.scaling.yarn_attn_factor")
+    elif kind == "longrope":
+        pass  # Phi-3: per-frequency factors in rope_factors_*.weight (below)
     elif kind not in (None, "none"):
         raise NotImplementedError(f"RoPE scaling {kind!r} is not supported")
-    window = metadata.get(f"{architecture}.attention.sliding_window")
-    if window:
+    window = optional("attention.sliding_window")
+    if window and architecture not in ("phi3",):
         p["sliding_window"] = _positive_int(window, "attention.sliding_window")
+    if architecture.startswith("gemma"):
+        _gemma_params(p, architecture, optional, reader)
+    elif architecture == "phi3":
+        _phi3_params(p, metadata, optional, reader)
     return p
+
+
+def _gemma_params(p, architecture, optional, reader):
+    """Gemma specifics, as llama.cpp's gemma/gemma2/gemma3 graphs compute them."""
+    p["embed_scale"] = math.sqrt(p["hidden"])
+    # llama.cpp's f_attention_scale: the 27B models scale by hidden / heads.
+    big = (architecture, p["layers"]) in (("gemma2", 46), ("gemma3", 62))
+    p["attn_scale"] = 1.0 / math.sqrt(p["hidden"] // p["heads"] if big else p["head_dim"])
+    if architecture == "gemma":
+        p.pop("sliding_window", None)
+        return
+    p["post_norms"] = True
+    if architecture == "gemma2":
+        p["attn_softcap"] = optional("attn_logit_softcapping")
+        p["final_softcap"] = optional("final_logit_softcapping")
+        if p.get("sliding_window"):
+            p["swa_layers"] = _swa_layers(optional("attention.sliding_window_pattern"),
+                                          p["layers"], 2)
+        return
+    p["head_norm"] = True
+    p["final_softcap"] = optional("final_logit_softcapping")
+    if p.get("sliding_window"):
+        p["swa_layers"] = _swa_layers(optional("attention.sliding_window_pattern"),
+                                      p["layers"], 6)
+        theta = (optional("rope.freq_base_swa") or optional("rope.local.freq_base")
+                 or 10000.0)
+        p["rope_swa"] = {"theta": _positive_float(theta, "rope.freq_base_swa")}
+
+
+def _phi3_params(p, metadata, optional, reader):
+    p["qkv_fused"] = "blk.0.attn_qkv.weight" in reader
+    p["ffn_fused"] = "blk.0.ffn_gate.weight" not in reader
+    if p["ffn_fused"]:
+        p["inter"] = reader.tensor("blk.0.ffn_up.weight").shape[0] // 2
+    # LongRoPE: llama.cpp uses the short factors up to the original context.
+    if "rope_factors_short.weight" in reader:
+        p["freq_factors"] = True
+        p["freq_factors_tensor"] = "rope_factors_short.weight"
+        p["ignored_tensors"] = ["rope_factors_long.weight"]
+    attn_factor = optional("rope.scaling.attn_factor")
+    if attn_factor is not None and attn_factor != 1.0:
+        p["mscale"] = _positive_float(attn_factor, "rope.scaling.attn_factor")
 
 
 # -- tensors ---------------------------------------------------------------
@@ -306,6 +510,8 @@ def _graph_tensors(graph):
     keys = ("weight", "bias", "freq_factors")
     for block in range(graph["blocks"]["count"]):
         for op in graph["blocks"]["ops"]:
+            if "layers" in op and block not in op["layers"]:
+                continue
             names += [op[key].replace("{i}", str(block)) for key in keys if op.get(key)]
     for op in graph["head"]["ops"]:
         names += [op[key] for key in keys if op.get(key)]
@@ -449,37 +655,56 @@ def _from_hf_dir(source):
             defaults[target] = generation[key]
     return {
         "params": params, "reader": reader, "tensors": tensors, "tokenizer": tokenizer,
-        "tokenizer_json": tokenizer_data, "eos": eos, "add_bos": add_bos, "generation": defaults,
+        "tokenizer_type": "bpe", "tokenizer_json": tokenizer_data, "eos": eos, "add_bos": add_bos, "generation": defaults,
         "name": os.path.basename(os.path.normpath(source)),
     }
 
 
-def _from_gguf(source):
+def _gguf_tokenizer(metadata):
+    """``(tokenizer, graph tokenizer type)`` of GGUF metadata."""
     from .bpe import BPETokenizer
+    from .spm import SentencePieceTokenizer
+
+    model = metadata.get("tokenizer.ggml.model")
+    if model == "llama":
+        return SentencePieceTokenizer.from_gguf_metadata(metadata), "sentencepiece"
+    if model == "gpt2":
+        return BPETokenizer.from_gguf_metadata(metadata), "bpe"
+    raise NotImplementedError(f"GGUF tokenizer model {model!r} is not supported; supported: "
+                              "'gpt2' (byte-level BPE) and 'llama' (SentencePiece)")
+
+
+def _from_gguf(source):
     from .weights import GGUFReader
 
     reader = GGUFReader(source)
     try:
         params = _gguf_params(reader.metadata, reader)
-        tokenizer = BPETokenizer.from_gguf_metadata(reader.metadata)
+        tokenizer, kind = _gguf_tokenizer(reader.metadata)
     except BaseException:
         reader.close()
         raise
     metadata = reader.metadata
     eos = _ids(tokenizer.eos_token_id) + _ids(metadata.get("tokenizer.ggml.eot_token_id"))
+    tensors = {name: name for name in reader.names() if not name.startswith(_VISION_PREFIXES)}
     return {
-        "params": params, "reader": reader, "tensors": {name: name for name in reader.names()},
+        "params": params, "reader": reader, "tensors": tensors, "tokenizer_type": kind,
         "tokenizer": tokenizer, "tokenizer_json": tokenizer.to_json(), "eos": eos,
         "add_bos": tokenizer.add_bos_token and tokenizer.bos_token_id is not None,
         "generation": {}, "name": reader.name or os.path.splitext(os.path.basename(source))[0],
     }
 
 
+_TEMPLATE_TOKENS = {"qwen3": "<|im_start|>", "chatml": "<|im_start|>",
+                    "gemma": "<start_of_turn>", "phi3": "<|assistant|>"}
+
+
 def _chat_template(architecture, tokenizer):
     template = ARCHITECTURES[architecture][1]
     if template is None and tokenizer.token_to_id("<|start_header_id|>") is not None:
         template = "llama3"
-    if template in ("qwen3", "chatml") and tokenizer.token_to_id("<|im_start|>") is None:
+    needed = _TEMPLATE_TOKENS.get(template)
+    if needed is not None and tokenizer.token_to_id(needed) is None:
         template = None
     return template
 
@@ -500,12 +725,15 @@ def _write_json(path, data):
 def convert_to_graph(source, out_dir, *, dtype=None, name=None):
     """Convert a model to ``out_dir/model.json`` (plus weights and tokenizer); returns its path.
 
-    ``source`` is a Hugging Face model directory or a ``.gguf`` file of a
-    supported architecture (:data:`ARCHITECTURES`; others raise
-    ``NotImplementedError``). ``dtype`` (``"F32"``, ``"F16"`` or ``"BF16"``)
-    converts the matrices; by default they keep their dtype when the runtime
-    can read it (F32, F16, BF16, Q8_0, Q4_0) and become F32 otherwise. Norm
-    and bias vectors are always F32. Tensors are copied one at a time.
+    ``source`` is a Hugging Face model directory or a GGUF file (a ``.gguf``
+    or an Ollama blob, see :func:`wsbuilder.ollama_gguf_path`) of a supported
+    architecture (:data:`ARCHITECTURES`; others raise ``NotImplementedError``).
+    ``dtype`` (``"F32"``, ``"F16"`` or ``"BF16"``) converts the matrices; by
+    default they keep their dtype when the runtime can read it (F32, F16,
+    BF16, the ggml blocks Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and the K-quants Q2_K
+    to Q6_K) and become F32 otherwise (Q8_K does; IQ and other types raise
+    ``NotImplementedError``). Norm and bias vectors are always F32. Tensors
+    are copied one at a time.
     """
     from .ndjson_model import ModelWriter
 
@@ -523,6 +751,7 @@ def convert_to_graph(source, out_dir, *, dtype=None, name=None):
         # A source tensor the graph does not use means a feature it lacks: refuse
         # instead of computing wrong logits.
         ignored = set(used) | ({"output.weight"} if params["tied"] else set())
+        ignored |= set(params.get("ignored_tensors", ()))
         unused = sorted(set(loaded["tensors"]) - ignored)
         if unused:
             raise NotImplementedError(
@@ -561,7 +790,7 @@ def convert_to_graph(source, out_dir, *, dtype=None, name=None):
             "name": writer.name,
             "architecture": architecture,
             "weights": "weights.ndjson",
-            "tokenizer": {"type": "bpe", "file": "tokenizer.json"},
+            "tokenizer": {"type": loaded["tokenizer_type"], "file": "tokenizer.json"},
             "chat_template": _chat_template(architecture, tokenizer),
             "config": config,
             "generation": loaded["generation"],

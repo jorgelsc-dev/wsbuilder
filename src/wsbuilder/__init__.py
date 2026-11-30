@@ -118,6 +118,7 @@ from .ndjson_model import (
     is_model_file,
     read_model_header,
 )
+from .ollama import ollama_gguf_path
 from .orm import (
     SQL,
     BlobField,
@@ -140,6 +141,7 @@ from .orm import (
 from .predicts import Predictor
 from .rpc import RpcClient, RpcCodec, RpcError, RpcTransportError, rpc_endpoint
 from .security import ACLRule, SecurityDecision, SecurityPolicy, install_security
+from .spm import SentencePieceTokenizer
 from .weights import (
     GGUFReader,
     SafetensorsReader,
@@ -369,6 +371,8 @@ __all__ = [
     "GraphFormatError",
     "GraphModel",
     "convert_to_graph",
+    "ollama_gguf_path",
+    "SentencePieceTokenizer",
     "ModelRecord",
     "ModelStore",
     "OpenAICompatibleBackend",

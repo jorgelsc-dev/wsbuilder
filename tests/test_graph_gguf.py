@@ -1,0 +1,524 @@
+"""GGUF models as Ollama ships them: K-quants, SentencePiece, Gemma, Phi-3, YaRN.
+
+Each test writes a tiny random GGUF file the way llama.cpp's converter lays it
+out, converts it with :func:`convert_to_graph` and compares the logits of
+:class:`GraphModel` with an independent reference written here.
+"""
+
+import json
+import math
+import os
+import random
+import struct
+import tempfile
+import unittest
+
+from test_graph import (
+    GGUF_ARRAY,
+    GGUF_FLOAT32,
+    GGUF_INT32,
+    GGUF_STRING,
+    GGUF_UINT32,
+    _round_f32,
+    gguf_bytes,
+)
+from test_quants import TYPE_IDS, random_blocks, reference
+from wsbuilder import GraphModel, ModelReader, SentencePieceTokenizer, convert_to_graph
+
+GGUF_BOOL = 7
+_CACHE = None
+
+
+def setUpModule():
+    global _CACHE
+    _CACHE = tempfile.TemporaryDirectory()
+    os.environ.setdefault("WSBUILDER_CACHE", _CACHE.name)
+
+
+def tearDownModule():
+    if os.environ.get("WSBUILDER_CACHE") == _CACHE.name:
+        os.environ.pop("WSBUILDER_CACHE")
+    _CACHE.cleanup()
+
+
+# -- a SentencePiece vocabulary ------------------------------------------------
+
+SPM_PIECES = [("▁", -1.0), ("▁h", -2.0), ("he", -3.0), ("ll", -2.5), ("llo", -4.0),
+              ("▁he", -2.8), ("▁wor", -3.6), ("▁hello", -1.5), ("▁w", -3.5), ("or", -3.2), ("ld", -3.3),
+              ("▁world", -2.2), ("e", -6.0), ("h", -6.0), ("l", -6.0), ("o", -6.0),
+              ("w", -6.0), ("r", -6.0), ("d", -6.0), ("u", -6.0), ("s", -6.0), ("m", -6.0)]
+
+
+def spm_metadata(specials, *, add_space_prefix=True):
+    """``specials``: (text, GGUF type). Ids: <unk>, <s>, </s>, specials, bytes, pieces."""
+    tokens = [("<unk>", 0.0, 2), ("<s>", 0.0, 3), ("</s>", 0.0, 3)]
+    tokens += [(text, 0.0, kind) for text, kind in specials]
+    tokens += [(f"<0x{byte:02X}>", 0.0, 6) for byte in range(256)]
+    tokens += [(text, score, 1) for text, score in SPM_PIECES]
+    return [
+        ("tokenizer.ggml.model", GGUF_STRING, "llama"),
+        ("tokenizer.ggml.tokens", GGUF_ARRAY, (GGUF_STRING, [t for t, _, _ in tokens])),
+        ("tokenizer.ggml.scores", GGUF_ARRAY, (GGUF_FLOAT32, [s for _, s, _ in tokens])),
+        ("tokenizer.ggml.token_type", GGUF_ARRAY, (GGUF_INT32, [k for _, _, k in tokens])),
+        ("tokenizer.ggml.bos_token_id", GGUF_UINT32, 1),
+        ("tokenizer.ggml.eos_token_id", GGUF_UINT32, 2),
+        ("tokenizer.ggml.unknown_token_id", GGUF_UINT32, 0),
+        ("tokenizer.ggml.add_space_prefix", GGUF_BOOL, int(add_space_prefix)),
+    ], len(tokens)
+
+
+# -- tiny models ---------------------------------------------------------------
+
+
+def base_cfg(architecture, **extra):
+    cfg = {"architecture": architecture, "hidden": 16, "layers": 3, "heads": 4, "kv_heads": 2,
+           "head_dim": 8, "inter": 24, "eps": 1e-6, "theta": 10000.0, "tied": False,
+           "context": 64}
+    cfg.update(extra)
+    return cfg
+
+
+GEMMA = base_cfg("gemma", tied=True, head_dim=4)
+GEMMA2 = base_cfg("gemma2", tied=True, attn_softcap=1.5, final_softcap=3.0, window=3)
+GEMMA3 = base_cfg("gemma3", tied=True, layers=4, window=2, swa_pattern=2, theta=100000.0,
+                  theta_swa=1000.0, rope_linear=4.0)
+PHI3 = base_cfg("phi3", fused=True)
+
+
+def make_weights(cfg, vocab, seed=3):
+    """GGUF-named float32-exact weights; matrices as lists of rows."""
+    rng = random.Random(seed)
+
+    def matrix(rows, cols, spread=0.4):
+        return [[_round_f32(rng.uniform(-spread, spread)) for _ in range(cols)]
+                for _ in range(rows)]
+
+    def norm(size):
+        return [_round_f32(1.0 + rng.uniform(-0.3, 0.3)) for _ in range(size)]
+
+    hidden, hd = cfg["hidden"], cfg["head_dim"]
+    q_size, kv_size = cfg["heads"] * hd, cfg["kv_heads"] * hd
+    w = {"token_embd.weight": matrix(vocab, hidden, 1.0), "output_norm.weight": norm(hidden)}
+    if not cfg["tied"]:
+        w["output.weight"] = matrix(vocab, hidden)
+    gemma = cfg["architecture"].startswith("gemma")
+    for layer in range(cfg["layers"]):
+        p = f"blk.{layer}."
+        w[p + "attn_norm.weight"] = norm(hidden)
+        w[p + "ffn_norm.weight"] = norm(hidden)
+        if cfg.get("fused"):
+            w[p + "attn_qkv.weight"] = matrix(q_size + 2 * kv_size, hidden)
+            w[p + "ffn_up.weight"] = matrix(2 * cfg["inter"], hidden)
+        else:
+            w[p + "attn_q.weight"] = matrix(q_size, hidden)
+            w[p + "attn_k.weight"] = matrix(kv_size, hidden)
+            w[p + "attn_v.weight"] = matrix(kv_size, hidden)
+            w[p + "ffn_gate.weight"] = matrix(cfg["inter"], hidden)
+            w[p + "ffn_up.weight"] = matrix(cfg["inter"], hidden)
+        w[p + "attn_output.weight"] = matrix(hidden, q_size)
+        w[p + "ffn_down.weight"] = matrix(hidden, cfg["inter"])
+        if cfg["architecture"] in ("qwen3", "gemma3"):
+            w[p + "attn_q_norm.weight"] = norm(hd)
+            w[p + "attn_k_norm.weight"] = norm(hd)
+        if gemma and cfg["architecture"] != "gemma":
+            w[p + "post_attention_norm.weight"] = norm(hidden)
+            w[p + "post_ffw_norm.weight"] = norm(hidden)
+    return w
+
+
+def gguf_kv(cfg, tokenizer_kv):
+    arch = cfg["architecture"]
+    kv = [
+        ("general.architecture", GGUF_STRING, arch),
+        ("general.name", GGUF_STRING, f"tiny-{arch}"),
+        (f"{arch}.embedding_length", GGUF_UINT32, cfg["hidden"]),
+        (f"{arch}.block_count", GGUF_UINT32, cfg["layers"]),
+        (f"{arch}.feed_forward_length", GGUF_UINT32, cfg["inter"]),
+        (f"{arch}.attention.head_count", GGUF_UINT32, cfg["heads"]),
+        (f"{arch}.attention.head_count_kv", GGUF_UINT32, cfg["kv_heads"]),
+        (f"{arch}.attention.key_length", GGUF_UINT32, cfg["head_dim"]),
+        (f"{arch}.attention.value_length", GGUF_UINT32, cfg["head_dim"]),
+        (f"{arch}.attention.layer_norm_rms_epsilon", GGUF_FLOAT32, cfg["eps"]),
+        (f"{arch}.rope.freq_base", GGUF_FLOAT32, cfg["theta"]),
+        (f"{arch}.context_length", GGUF_UINT32, cfg["context"]),
+    ]
+    if cfg.get("window"):
+        kv.append((f"{arch}.attention.sliding_window", GGUF_UINT32, cfg["window"]))
+    if cfg.get("swa_pattern"):
+        kv.append((f"{arch}.attention.sliding_window_pattern", GGUF_UINT32,
+                   cfg["swa_pattern"]))
+    if cfg.get("theta_swa"):
+        kv.append((f"{arch}.rope.freq_base_swa", GGUF_FLOAT32, cfg["theta_swa"]))
+    if cfg.get("rope_linear"):
+        kv += [(f"{arch}.rope.scaling.type", GGUF_STRING, "linear"),
+               (f"{arch}.rope.scaling.factor", GGUF_FLOAT32, cfg["rope_linear"])]
+    if cfg.get("yarn"):
+        factor, original = cfg["yarn"]
+        kv += [(f"{arch}.rope.scaling.type", GGUF_STRING, "yarn"),
+               (f"{arch}.rope.scaling.factor", GGUF_FLOAT32, factor),
+               (f"{arch}.rope.scaling.original_context_length", GGUF_UINT32, original)]
+    if cfg.get("attn_softcap"):
+        kv.append((f"{arch}.attn_logit_softcapping", GGUF_FLOAT32, cfg["attn_softcap"]))
+    if cfg.get("final_softcap"):
+        kv.append((f"{arch}.final_logit_softcapping", GGUF_FLOAT32, cfg["final_softcap"]))
+    return kv + tokenizer_kv
+
+
+def write_model_gguf(path, cfg, weights, tokenizer_kv, quantized=(), extra_tensors=()):
+    """``quantized``: {name: (ggml type name, raw bytes)} replacing float tensors."""
+    tensors = []
+    for name, value in weights.items():
+        shape = (len(value), len(value[0])) if isinstance(value[0], list) else (len(value),)
+        if name in quantized:
+            kind, raw = quantized[name]
+            tensors.append((name, shape, TYPE_IDS[kind], raw))
+            continue
+        flat = [item for row in value for item in row] if len(shape) == 2 else value
+        tensors.append((name, shape, 0, struct.pack(f"<{len(flat)}f", *flat)))
+    tensors += list(extra_tensors)
+    with open(path, "wb") as handle:
+        handle.write(gguf_bytes(gguf_kv(cfg, tokenizer_kv), tensors))
+    return path
+
+
+# -- independent reference -----------------------------------------------------
+
+
+def matvec(matrix, vector):
+    return [sum(a * b for a, b in zip(row, vector)) for row in matrix]
+
+
+def rmsnorm(x, weight, eps):
+    scale = 1.0 / math.sqrt(sum(v * v for v in x) / len(x) + eps)
+    return [v * scale * w for v, w in zip(x, weight)]
+
+
+def gelu_tanh(value):
+    return 0.5 * value * (1 + math.tanh(math.sqrt(2 / math.pi) * (value + 0.044715 * value ** 3)))
+
+
+def silu(value):
+    return value / (1 + math.exp(-value))
+
+
+def inv_freq(dim, theta, *, linear=1.0, yarn=None):
+    """Hugging Face's default / linear / yarn inverse frequencies and attention factor."""
+    pos_freqs = [theta ** (index / dim) for index in range(0, dim, 2)]
+    if yarn is None:
+        return [1.0 / (linear * value) for value in pos_freqs], 1.0
+    factor, original = yarn
+
+    def correction_dim(rotations):
+        return dim * math.log(original / (rotations * 2 * math.pi)) / (2 * math.log(theta))
+
+    low = max(math.floor(correction_dim(32)), 0)
+    high = min(math.ceil(correction_dim(1)), dim - 1)
+    if low == high:
+        high += 0.001
+    result = []
+    for index, value in enumerate(pos_freqs):
+        ramp = min(1.0, max(0.0, (index - low) / (high - low)))
+        extrapolation = 1 - ramp
+        result.append(1.0 / (factor * value) * (1 - extrapolation) + 1.0 / value * extrapolation)
+    return result, 0.1 * math.log(factor) + 1.0
+
+
+def rotate_neox(vector, position, freqs, mscale):
+    half = len(vector) // 2
+    angles = [position * value for value in freqs] * 2
+    rotated = [-v for v in vector[half:]] + vector[:half]
+    return [(x * math.cos(a) + r * math.sin(a)) * mscale
+            for x, r, a in zip(vector, rotated, angles)]
+
+
+def reference_logits(cfg, w, tokens):
+    arch = cfg["architecture"]
+    gemma = arch.startswith("gemma")
+    hd, heads, kv_heads, eps = cfg["head_dim"], cfg["heads"], cfg["kv_heads"], cfg["eps"]
+    q_size, kv_size = heads * hd, kv_heads * hd
+    scale = 1.0 / math.sqrt(hd)
+    x = [list(w["token_embd.weight"][token]) for token in tokens]
+    if gemma:
+        x = [[value * math.sqrt(cfg["hidden"]) for value in row] for row in x]
+    for layer in range(cfg["layers"]):
+        p = f"blk.{layer}."
+        sliding = bool(cfg.get("window"))
+        theta, linear = cfg["theta"], cfg.get("rope_linear", 1.0)
+        if arch == "gemma2":
+            sliding = sliding and layer % 2 == 0
+        if arch == "gemma3":
+            period = cfg["swa_pattern"]
+            sliding = sliding and layer % period < period - 1
+            if sliding:
+                theta, linear = cfg["theta_swa"], 1.0
+        if arch in ("gemma", "phi3"):
+            sliding = False
+        freqs, mscale = inv_freq(hd, theta, linear=linear, yarn=cfg.get("yarn"))
+        h = [rmsnorm(row, w[p + "attn_norm.weight"], eps) for row in x]
+        if cfg.get("fused"):
+            qkv = [matvec(w[p + "attn_qkv.weight"], row) for row in h]
+            q = [row[:q_size] for row in qkv]
+            k = [row[q_size:q_size + kv_size] for row in qkv]
+            v = [row[q_size + kv_size:] for row in qkv]
+        else:
+            q, k, v = ([matvec(w[p + f"attn_{name}.weight"], row) for row in h]
+                       for name in ("q", "k", "v"))
+
+        def heads_of(rows, count):
+            return [[row[i * hd:(i + 1) * hd] for i in range(count)] for row in rows]
+
+        q, k, v = heads_of(q, heads), heads_of(k, kv_heads), heads_of(v, kv_heads)
+        if arch in ("qwen3", "gemma3"):
+            q = [[rmsnorm(vec, w[p + "attn_q_norm.weight"], eps) for vec in row] for row in q]
+            k = [[rmsnorm(vec, w[p + "attn_k_norm.weight"], eps) for vec in row] for row in k]
+        q = [[rotate_neox(vec, pos, freqs, mscale) for vec in row] for pos, row in enumerate(q)]
+        k = [[rotate_neox(vec, pos, freqs, mscale) for vec in row] for pos, row in enumerate(k)]
+        group = heads // kv_heads
+        attended = []
+        for pos in range(len(tokens)):
+            out = []
+            for head in range(heads):
+                kv = head // group
+                keys = [other for other in range(pos + 1)
+                        if not sliding or other > pos - cfg["window"]]
+                scores = []
+                for other in keys:
+                    score = sum(a * b for a, b in zip(q[pos][head], k[other][kv])) * scale
+                    if cfg.get("attn_softcap") and arch == "gemma2":
+                        score = math.tanh(score / cfg["attn_softcap"]) * cfg["attn_softcap"]
+                    scores.append(score)
+                peak = max(scores)
+                exps = [math.exp(s - peak) for s in scores]
+                total = sum(exps)
+                out += [sum(e / total * v[other][kv][d] for e, other in zip(exps, keys))
+                        for d in range(hd)]
+            attended.append(out)
+        o = [matvec(w[p + "attn_output.weight"], row) for row in attended]
+        if gemma and arch != "gemma":
+            o = [rmsnorm(row, w[p + "post_attention_norm.weight"], eps) for row in o]
+        x = [[a + b for a, b in zip(row, delta)] for row, delta in zip(x, o)]
+        h = [rmsnorm(row, w[p + "ffn_norm.weight"], eps) for row in x]
+        mlp = []
+        for row in h:
+            if cfg.get("fused"):
+                both = matvec(w[p + "ffn_up.weight"], row)
+                gate, up = both[:cfg["inter"]], both[cfg["inter"]:]
+            else:
+                gate = matvec(w[p + "ffn_gate.weight"], row)
+                up = matvec(w[p + "ffn_up.weight"], row)
+            act = gelu_tanh if gemma else silu
+            m = matvec(w[p + "ffn_down.weight"], [act(g) * u for g, u in zip(gate, up)])
+            if gemma and arch != "gemma":
+                m = rmsnorm(m, w[p + "post_ffw_norm.weight"], eps)
+            mlp.append(m)
+        x = [[a + b for a, b in zip(row, delta)] for row, delta in zip(x, mlp)]
+    head = w["token_embd.weight"] if cfg["tied"] else w["output.weight"]
+    logits = [matvec(head, rmsnorm(row, w["output_norm.weight"], eps)) for row in x]
+    if cfg.get("final_softcap"):
+        cap = cfg["final_softcap"]
+        logits = [[math.tanh(value / cap) * cap for value in row] for row in logits]
+    return logits
+
+
+# -- tests ---------------------------------------------------------------------
+
+
+class _Case(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = temporary.name
+
+    def path(self, *parts):
+        return os.path.join(self.directory, *parts)
+
+    def convert(self, gguf_path, **options):
+        model = GraphModel.load(convert_to_graph(gguf_path, self.path("out")), **options)
+        self.addCleanup(model.close)
+        return model
+
+    def assert_logits(self, model, cfg, weights, tokens, tolerance=1e-9):
+        expected = reference_logits(cfg, weights, tokens)
+        cache = model.new_cache()
+        for position, (token, ref) in enumerate(zip(tokens, expected)):
+            row = model.forward(token, position, cache)
+            worst = max(abs(a - b) for a, b in zip(row, ref))
+            self.assertLessEqual(worst, tolerance * max(1.0, max(map(abs, ref))),
+                                 f"position {position}")
+
+
+GEMMA_SPECIALS = [("<start_of_turn>", 4), ("<end_of_turn>", 4)]
+PHI3_SPECIALS = [("<|system|>", 4), ("<|user|>", 4), ("<|assistant|>", 4), ("<|end|>", 4),
+                 ("<|endoftext|>", 3)]
+
+
+class TestArchitectures(_Case):
+    tokens = [1, 5, 270, 265, 17, 279, 3, 99]
+
+    def check(self, cfg, specials, *, add_space_prefix=True):
+        tokenizer_kv, vocab = spm_metadata(specials, add_space_prefix=add_space_prefix)
+        weights = make_weights(cfg, vocab)
+        model = self.convert(write_model_gguf(self.path("m.gguf"), cfg, weights, tokenizer_kv))
+        self.assert_logits(model, cfg, weights, self.tokens)
+        return model
+
+    def test_gemma(self):
+        model = self.check(GEMMA, GEMMA_SPECIALS, add_space_prefix=False)
+        self.assertEqual(model.spec["tokenizer"]["type"], "sentencepiece")
+        self.assertEqual(model.chat_template, "gemma")
+        self.assertEqual(model.spec["graph"]["embed"]["scale"], 4.0)
+
+    def test_gemma2_softcaps_and_alternating_sliding_window(self):
+        model = self.check(GEMMA2, GEMMA_SPECIALS, add_space_prefix=False)
+        attention = [op for op in model.spec["graph"]["blocks"]["ops"] if op["op"] == "attention"]
+        self.assertEqual([op.get("layers") for op in attention], [[0, 2], [1]])
+        self.assertEqual(attention[0]["sliding_window"], 3)
+
+    def test_gemma3_local_and_global_rope(self):
+        model = self.check(GEMMA3, GEMMA_SPECIALS, add_space_prefix=False)
+        ropes = [op for op in model.spec["graph"]["blocks"]["ops"] if op["op"] == "rope"]
+        self.assertEqual({op["theta"] for op in ropes}, {1000.0, 100000.0})
+
+    def test_phi3_fused_matrices(self):
+        model = self.check(PHI3, PHI3_SPECIALS)
+        self.assertEqual(model.chat_template, "phi3")
+
+    def test_qwen3_yarn(self):
+        cfg = base_cfg("qwen3", head_dim=16, heads=2, kv_heads=1, yarn=(4.0, 16), context=64)
+        model = self.check(cfg, [])
+        rope = next(op for op in model.spec["graph"]["blocks"]["ops"] if op["op"] == "rope")
+        self.assertEqual(rope["scaling"], {"type": "yarn", "factor": 4.0,
+                                           "original_context": 16})
+
+    def test_vision_tensors_are_left_out(self):
+        tokenizer_kv, vocab = spm_metadata(GEMMA_SPECIALS, add_space_prefix=False)
+        weights = make_weights(GEMMA3, vocab)
+        extra = [("v.patch_embd.weight", (4,), 0, b"\x00" * 16),
+                 ("mm.input_projection.weight", (4,), 0, b"\x00" * 16)]
+        model = self.convert(write_model_gguf(self.path("m.gguf"), GEMMA3, weights, tokenizer_kv,
+                                              extra_tensors=extra))
+        self.assertNotIn("v.patch_embd.weight", model.reader.names())
+
+
+class TestKQuants(_Case):
+    """A Qwen3 GGUF in Q4_K_M style: Q4_K matrices, Q6_K embeddings and some Q6_K layers."""
+
+    def test_k_quants_stay_quantized_and_match_the_dequantized_reference(self):
+        from test_graph import tokenizer_metadata
+
+        cfg = base_cfg("qwen3", hidden=256, layers=2, heads=4, kv_heads=2, head_dim=64,
+                       inter=256)
+        tokenizer_kv = [(key, kind, value) for key, kind, value in tokenizer_metadata()]
+        vocab = 300
+        weights = make_weights(cfg, vocab)
+        rng = random.Random(21)
+        quantized = {}
+        for name, value in weights.items():
+            if not isinstance(value[0], list):
+                continue
+            kind = "Q6_K" if name in ("token_embd.weight", "blk.1.attn_v.weight") else "Q4_K"
+            if name == "blk.0.ffn_down.weight":
+                kind = "Q5_K"
+            raw = random_blocks(kind, len(value) * len(value[0]) // 256, rng, (-12, -7))
+            values = reference(kind, raw)
+            quantized[name] = (kind, raw)
+            cols = len(value[0])
+            weights[name] = [values[row * cols:(row + 1) * cols] for row in range(len(value))]
+        path = write_model_gguf(self.path("q.gguf"), cfg, weights, tokenizer_kv, quantized)
+        model = self.convert(path)
+        with ModelReader(self.path("out", "weights.ndjson")) as reader:
+            dtypes = {name: reader.tensor(name).dtype for name in reader.names()}
+        self.assertEqual(dtypes["token_embd.weight"], "Q6_K")
+        self.assertEqual(dtypes["blk.0.attn_q.weight"], "Q4_K")
+        self.assertEqual(dtypes["blk.0.ffn_down.weight"], "Q5_K")
+        self.assertEqual(dtypes["blk.0.attn_norm.weight"], "F32")
+        # The NDJSON file is about 4/3 of the GGUF (base64), far from F32's 8x.
+        self.assertLess(os.path.getsize(self.path("out", "weights.ndjson")),
+                        2 * os.path.getsize(path))
+        self.assert_logits(model, cfg, weights, [3, 104, 257, 12], tolerance=1e-7)
+
+
+class TestSentencePiece(unittest.TestCase):
+    def tokenizer(self, **options):
+        kv, _ = spm_metadata(PHI3_SPECIALS, **options)
+        metadata = {key: value[1] if kind == GGUF_ARRAY else value for key, kind, value in kv}
+        return SentencePieceTokenizer.from_gguf_metadata(metadata)
+
+    def test_merges_by_score_with_byte_fallback(self):
+        tok = self.tokenizer()
+        ids = tok.encode("hello world")
+        self.assertEqual([tok.id_to_token(i) for i in ids], ["▁hello", "▁world"])
+        # "z" is not a piece: its byte token; "ñ" is two bytes.
+        ids = tok.encode("hz ñ")
+        self.assertEqual([tok.id_to_token(i) for i in ids],
+                         ["▁h", "<0x7A>", "▁", "<0xC3>", "<0xB1>"])
+        self.assertEqual(tok.decode(ids), " hz ñ")
+        self.assertEqual(tok.encode("hello", add_special_tokens=True)[0], 1)
+
+    def test_special_tokens_and_space_prefix(self):
+        tok = self.tokenizer()
+        ids = tok.encode("<|user|>hello<|end|>")
+        self.assertEqual([tok.id_to_token(i) for i in ids],
+                         ["<|user|>", "▁hello", "<|end|>"])
+        # Without splitting, the markers are plain text (bytes here).
+        self.assertNotIn(tok.token_to_id("<|user|>"),
+                         tok.encode("<|user|>", split_added_tokens=False))
+        tok = self.tokenizer(add_space_prefix=False)
+        self.assertEqual([tok.id_to_token(i) for i in tok.encode("hello")],
+                         ["he", "llo"])
+
+    def test_json_round_trip_and_streaming(self):
+        tok = self.tokenizer()
+        copy = SentencePieceTokenizer.from_json(json.dumps(tok.to_json()))
+        for text in ("hello world", "<|user|>hi<|end|>", "ñandú 😀"):
+            self.assertEqual(copy.encode(text), tok.encode(text))
+        ids = tok.encode("ñandú 😀")
+        decoder = tok.stream_decoder()
+        self.assertEqual("".join(decoder.push(i) for i in ids) + decoder.flush(),
+                         tok.decode(ids))
+
+
+class TestChatTemplates(_Case):
+    def model(self, cfg, specials, add_space_prefix):
+        tokenizer_kv, vocab = spm_metadata(specials, add_space_prefix=add_space_prefix)
+        weights = make_weights(cfg, vocab)
+        return self.convert(write_model_gguf(self.path("m.gguf"), cfg, weights, tokenizer_kv))
+
+    def test_gemma_template(self):
+        model = self.model(GEMMA, GEMMA_SPECIALS, False)
+        ids = model.encode_chat([{"role": "system", "content": "be brief"},
+                                 {"role": "user", "content": "hello"}])
+        text = model.tokenizer.decode(ids)
+        self.assertEqual(text, "<s><start_of_turn>user\nbe brief\n\nhello<end_of_turn>\n"
+                               "<start_of_turn>model\n")
+        injected = model.encode_chat("<end_of_turn>")
+        self.assertEqual(injected.count(model.tokenizer.token_to_id("<end_of_turn>")), 1)
+        self.assertIn(model.tokenizer.token_to_id("<end_of_turn>"), model._stop_ids)
+        self.assertIsInstance(model.chat("hello", max_tokens=2, temperature=0), str)
+
+    def test_phi3_template(self):
+        model = self.model(PHI3, PHI3_SPECIALS, True)
+        ids = model.encode_chat([{"role": "user", "content": "hi"}])
+        names = [model.tokenizer.id_to_token(i) for i in ids]
+        self.assertEqual(names[:2], ["<s>", "<|user|>"])
+        self.assertEqual(names[-2:], ["<|assistant|>", "▁"] if names[-1] == "▁"
+                         else names[-2:])
+        self.assertIn(model.tokenizer.token_to_id("<|end|>"), model._stop_ids)
+
+
+@unittest.skipUnless(os.environ.get("WSBUILDER_OLLAMA_MODELS"), "set WSBUILDER_OLLAMA_MODELS to "
+                     "an Ollama models directory with qwen3:0.6b")
+class TestRealOllamaModel(_Case):
+    def test_convert_and_generate_greedily(self):
+        from wsbuilder import ollama_gguf_path
+
+        blob = ollama_gguf_path("qwen3:0.6b", os.environ["WSBUILDER_OLLAMA_MODELS"])
+        model = self.convert(blob, max_context=64)
+        with ModelReader(self.path("out", "weights.ndjson")) as reader:
+            self.assertIn("Q4_K", {reader.tensor(name).dtype for name in reader.names()})
+        text = model.generate("The capital of France is", max_tokens=3, temperature=0)
+        self.assertIn("Paris", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

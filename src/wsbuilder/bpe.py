@@ -588,7 +588,9 @@ class BPETokenizer:
         """Build from GGUF metadata already read into a dict (``tokenizer.ggml.*``).
 
         Like llama.cpp, no normalizer is applied unless ``normalizer=`` is given
-        (Hugging Face Qwen tokenizers use ``"NFC"``). Token types 3 (control)
+        (Hugging Face Qwen tokenizers use ``"NFC"``), and Llama 3 vocabularies
+        default to ``add_bos_token`` (when the file has no
+        ``tokenizer.ggml.add_bos_token``) and ``ignore_merges``. Token types 3 (control)
         and 4 (user defined) become special and plain added tokens; type 5
         (unused, e.g. ``[PAD...]``) decodes to nothing; others are vocabulary.
         """
@@ -635,8 +637,15 @@ class BPETokenizer:
         for key, name in (("bos_token_id", "bos"), ("eos_token_id", "eos"),
                           ("pad_token_id", "padding")):
             options.setdefault(key, metadata.get(f"tokenizer.ggml.{name}_token_id"))
+        # llama.cpp's defaults for Llama 3 vocabularies when the file is silent:
+        # BOS first and whole-word tokens before merges (like tokenizer.json).
+        llama3 = pretokenizer == "llama3"
         for key in ("add_bos_token", "add_eos_token"):
-            options.setdefault(key, bool(metadata.get(f"tokenizer.ggml.{key}", False)))
+            value = metadata.get(f"tokenizer.ggml.{key}")
+            if value is None:
+                value = llama3 and key == "add_bos_token"
+            options.setdefault(key, bool(value))
+        options.setdefault("ignore_merges", llama3)
         options.setdefault("unused_token_ids", unused)
         merges = metadata.get("tokenizer.ggml.merges")
         return cls(vocab, [] if merges is None else merges, added_tokens=added,
