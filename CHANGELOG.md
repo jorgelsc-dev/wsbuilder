@@ -55,13 +55,12 @@ next pull request moves those entries under the new version heading.
   into `LanguageModel`. `convert_to_graph` converts Hugging Face directories
   and GGUF files of Qwen3, Qwen2, Llama and Mistral. Pure Python, standard
   library only.
-- `ollama_pull`, `ollama_manifest` and `ModelStore.download_ollama`: download
-  models from the Ollama registry without Ollama installed (the OCI
-  distribution API `ollama pull` uses), every blob checked by SHA-256 and
-  written in Ollama's layout; `hf.co/<owner>/<repo>:<quant>` reaches any GGUF
-  repository of Hugging Face. `download_ollama` converts to a graph with the
-  sampling defaults of the model's `params` layer; `POST /api/llm/download`
-  takes `{"ollama": "deepseek-r1:7b"}`.
+- Load a model by format and file: `LanguageModel.from_file(path, format=)`
+  (`"gguf"`, `"graph"`, `"ndjson"`), `ModelStore.import_file(..., format=)`
+  and `POST /api/llm/import` with `{"path", "format"}`. A `.gguf` file now
+  runs as it is (`GraphModel.load`, `store.load`): the graph comes from its
+  metadata and the matrices are read from the mapped file in their dtype,
+  without a conversion step.
 - Graph op `moe` (mixture of experts: softmax or sigmoid router, top-k,
   optional renormalisation, scale, router bias and shared expert) and GGUF
   conversion of `qwen2moe`, `qwen3moe` and Mixtral, with stacked experts split

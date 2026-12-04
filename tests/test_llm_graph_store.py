@@ -281,13 +281,14 @@ class TestConvert(_StoreCase):
     def test_convert_a_stored_gguf_model(self):
         path = write_gguf(self.path("tiny.gguf"), QWEN3, random_weights(QWEN3))
         gguf = self.store.import_file(path, model_id="tiny-gguf")
-        with self.assertRaises(NotImplementedError) as caught:
-            self.store.load(gguf.id)
-        self.assertIn("store.convert('tiny-gguf')", str(caught.exception))
+        # The GGUF runs as it is, and like its conversion.
+        direct = self.store.load(gguf.id, accel="python")
         record = self.store.convert(gguf.id, model_id="tiny-graph")
         self.assertEqual((record.id, record.source), ("tiny-graph", "convert:tiny-gguf"))
         model = self.store.load(record.id, accel="python")
-        self.assertIsInstance(model.generate("hello", max_tokens=3, temperature=0), str)
+        text = model.generate("hello", max_tokens=3, temperature=0)
+        self.assertIsInstance(text, str)
+        self.assertEqual(direct.generate("hello", max_tokens=3, temperature=0), text)
         with self.assertRaisesRegex(ValueError, "already a graph"):
             self.store.convert(record.id)
 

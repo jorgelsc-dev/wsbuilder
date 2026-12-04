@@ -34,7 +34,7 @@ import uuid
 from .graph import GRAPH_FORMAT, GRAPH_FORMAT_VERSION
 from .ndjson_model import _BLOCK_DTYPES
 
-__all__ = ["ARCHITECTURES", "convert_to_graph"]
+__all__ = ["ARCHITECTURES", "convert_to_graph", "open_gguf"]
 
 _TARGET_DTYPES = ("F32", "F16", "BF16")
 #: Dtypes the graph runtime reads as they are (:mod:`wsbuilder.ndjson_model`, :mod:`wsbuilder.accel`).
@@ -865,20 +865,87 @@ def _write_json(path, data):
         raise
 
 
-def convert_to_graph(source, out_dir, *, dtype=None, name=None, generation=None):
+def _plan(loaded):
+    """``(graph, used tensor names, {expert name: (stacked name, index)})`` of a source.
+
+    A source tensor the graph does not use means a feature it lacks: refuse
+    instead of computing wrong logits.
+    """
+    params = loaded["params"]
+    architecture = params["architecture"]
+    graph = ARCHITECTURES[architecture][0](params)
+    used = _graph_tensors(graph)
+    ignored = set(used) | ({"output.weight"} if params["tied"] else set())
+    ignored |= set(params.get("ignored_tensors", ()))
+    experts = {}
+    for tensor_name in used:
+        match = _EXPERT_NAME.fullmatch(tensor_name)
+        if match is not None:
+            experts[tensor_name] = (f"{match.group(1)}.weight", int(match.group(2)))
+            ignored.add(f"{match.group(1)}.weight")
+    unused = sorted(set(loaded["tensors"]) - ignored)
+    if unused:
+        raise NotImplementedError(
+            f"the {architecture} graph does not use {', '.join(unused[:5])}"
+            f"{' ...' if len(unused) > 5 else ''}; this model variant is not supported"
+        )
+    return graph, used, experts
+
+
+def _stacked(loaded, experts, tensor_name):
+    """The stacked 3-D tensor and the index of the expert ``tensor_name``."""
+    stacked, index = experts[tensor_name]
+    source_name = loaded["tensors"].get(stacked)
+    if source_name is None:
+        raise ValueError(f"the source model has no tensor {stacked!r}")
+    tensor = loaded["reader"].tensor(source_name)
+    if len(tensor.shape) != 3 or index >= tensor.shape[0]:
+        raise ValueError(f"{stacked!r} has shape {list(tensor.shape)}, expected "
+                         f"[experts, rows, cols] with more than {index} experts")
+    return tensor, index
+
+
+def _spec(loaded, graph, name):
+    params = loaded["params"]
+    architecture = params["architecture"]
+    tokenizer = loaded["tokenizer"]
+    embed = loaded["reader"].tensor(loaded["tensors"]["token_embd.weight"])
+    config = {
+        "vocab_size": embed.shape[0],
+        "hidden_size": params["hidden"],
+        "num_layers": params["layers"],
+        "context_length": params.get("context") or None,
+        "bos_token_id": tokenizer.bos_token_id,
+        "add_bos_token": bool(loaded["add_bos"]),
+        "eos_token_ids": list(dict.fromkeys(loaded["eos"])),
+    }
+    return {
+        "format": GRAPH_FORMAT,
+        "version": GRAPH_FORMAT_VERSION,
+        "name": name,
+        "architecture": architecture,
+        "weights": "weights.ndjson",
+        "tokenizer": {"type": loaded["tokenizer_type"], "file": "tokenizer.json"},
+        "chat_template": _chat_template(architecture, tokenizer),
+        "config": config,
+        "generation": loaded["generation"],
+        "graph": graph,
+    }
+
+
+def convert_to_graph(source, out_dir, *, dtype=None, name=None):
     """Convert a model to ``out_dir/model.json`` (plus weights and tokenizer); returns its path.
 
-    ``source`` is a Hugging Face model directory or a GGUF file (a ``.gguf``
-    or an Ollama blob, see :func:`wsbuilder.ollama_gguf_path`) of a supported
+    ``source`` is a Hugging Face model directory or a GGUF file of a supported
     architecture (:data:`ARCHITECTURES`; others raise ``NotImplementedError``).
+    A GGUF file does not need converting to run: :meth:`GraphModel.load`
+    opens it directly (:func:`open_gguf`).
     ``dtype`` (``"F32"``, ``"F16"`` or ``"BF16"``) converts the matrices; by
     default they keep their dtype when the runtime can read it (F32, F16,
     BF16, the ggml blocks Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and the K-quants Q2_K
     to Q6_K) and become F32 otherwise (Q8_K does; IQ and other types raise
     ``NotImplementedError``). Norm and bias vectors are always F32. Tensors
-    are copied one at a time. ``generation`` (``temperature``, ``top_k``,
-    ``top_p``, ``repeat_penalty``) overrides the sampling defaults written
-    to ``model.json``, e.g. those of an Ollama ``params`` layer.
+    are copied one at a time.
 
     Mixture-of-experts GGUF files (Qwen2-MoE, Qwen3-MoE, Mixtral) keep their
     experts quantized, one matrix per expert, run by the graph's ``moe`` op.
@@ -892,27 +959,8 @@ def convert_to_graph(source, out_dir, *, dtype=None, name=None, generation=None)
     reader = loaded["reader"]
     try:
         params = loaded["params"]
-        architecture = params["architecture"]
-        builder = ARCHITECTURES[architecture][0]
-        graph = builder(params)
-        used = _graph_tensors(graph)
-        # A source tensor the graph does not use means a feature it lacks: refuse
-        # instead of computing wrong logits.
-        ignored = set(used) | ({"output.weight"} if params["tied"] else set())
-        ignored |= set(params.get("ignored_tensors", ()))
-        experts = {}
-        for tensor_name in used:
-            match = _EXPERT_NAME.fullmatch(tensor_name)
-            if match is not None:
-                experts[tensor_name] = (f"{match.group(1)}.weight", int(match.group(2)))
-                ignored.add(f"{match.group(1)}.weight")
-        unused = sorted(set(loaded["tensors"]) - ignored)
-        if unused:
-            raise NotImplementedError(
-                f"the {architecture} graph does not use {', '.join(unused[:5])}"
-                f"{' ...' if len(unused) > 5 else ''}; this model variant is not supported"
-            )
-        writer = ModelWriter(architecture=architecture, name=name or loaded["name"])
+        graph, used, experts = _plan(loaded)
+        writer = ModelWriter(architecture=params["architecture"], name=name or loaded["name"])
         for tensor_name in used:
             if tensor_name == "rope_freqs.weight" and isinstance(params.get("freq_factors"),
                                                                   list):
@@ -921,14 +969,7 @@ def convert_to_graph(source, out_dir, *, dtype=None, name=None, generation=None)
                                         shape=(len(factors),), dtype="F32")
                 continue
             if tensor_name in experts:
-                stacked, index = experts[tensor_name]
-                source_name = loaded["tensors"].get(stacked)
-                if source_name is None:
-                    raise ValueError(f"the source model has no tensor {stacked!r}")
-                tensor = reader.tensor(source_name)
-                if len(tensor.shape) != 3 or index >= tensor.shape[0]:
-                    raise ValueError(f"{stacked!r} has shape {list(tensor.shape)}, expected "
-                                     f"[experts, rows, cols] with more than {index} experts")
+                tensor, index = _stacked(loaded, experts, tensor_name)
                 target = dtype or (tensor.dtype if tensor.dtype in _KEPT_DTYPES else "F32")
                 part = _ExpertSource(tensor, index, target)
                 writer.add_tensor_bytes(tensor_name, part, shape=part.shape, dtype=target)
@@ -940,29 +981,7 @@ def convert_to_graph(source, out_dir, *, dtype=None, name=None, generation=None)
             target = _target_dtype(tensor, dtype)
             writer.add_tensor_bytes(tensor_name, _Source(tensor, target, tensor.shape),
                                     shape=tensor.shape, dtype=target)
-        tokenizer = loaded["tokenizer"]
-        embed = reader.tensor(loaded["tensors"]["token_embd.weight"])
-        config = {
-            "vocab_size": embed.shape[0],
-            "hidden_size": params["hidden"],
-            "num_layers": params["layers"],
-            "context_length": params.get("context") or None,
-            "bos_token_id": tokenizer.bos_token_id,
-            "add_bos_token": bool(loaded["add_bos"]),
-            "eos_token_ids": list(dict.fromkeys(loaded["eos"])),
-        }
-        spec = {
-            "format": GRAPH_FORMAT,
-            "version": GRAPH_FORMAT_VERSION,
-            "name": writer.name,
-            "architecture": architecture,
-            "weights": "weights.ndjson",
-            "tokenizer": {"type": loaded["tokenizer_type"], "file": "tokenizer.json"},
-            "chat_template": _chat_template(architecture, tokenizer),
-            "config": config,
-            "generation": dict(loaded["generation"], **(generation or {})),
-            "graph": graph,
-        }
+        spec = _spec(loaded, graph, writer.name)
         os.makedirs(out_dir, exist_ok=True)
         writer.write(os.path.join(out_dir, "weights.ndjson"))
         _write_json(os.path.join(out_dir, "tokenizer.json"), loaded["tokenizer_json"])
@@ -971,3 +990,138 @@ def convert_to_graph(source, out_dir, *, dtype=None, name=None, generation=None)
         return model_path
     finally:
         reader.close()
+
+
+# -- running a GGUF file directly --------------------------------------------
+
+#: Raw bytes per chunk when a matrix is copied out of the mapped file.
+_CHUNK_BYTES = 1 << 20
+
+
+class _MappedTensor:
+    """A GGUF tensor (or one expert of a stacked tensor) as the graph engine reads it.
+
+    Same reading interface as :class:`~wsbuilder.ndjson_model.ModelTensor`
+    (``to_array``, ``row_array``, ``row_arrays``, ``raw_chunks``), straight
+    from the memory-mapped file: nothing is converted or written.
+    """
+
+    encoding = "raw"
+    row_reads = True
+
+    def __init__(self, name, tensor, offset=0, shape=None):
+        self.name = name
+        self.dtype = tensor.dtype
+        self.shape = tuple(shape or tensor.shape)
+        self._tensor = tensor
+        self._offset = offset
+        rows = self.shape[0] if self.shape else 1
+        if len(self.shape) <= 1:
+            self.nbytes = tensor.nbytes
+        else:
+            experts = tensor.shape[0] if shape is not None else 1
+            self.nbytes = tensor.nbytes // experts
+        self._row_bytes = self.nbytes // rows if len(self.shape) == 2 else self.nbytes
+
+    def _bytes(self, start, end):
+        with self._tensor.raw() as view:
+            return bytes(view[self._offset + start:self._offset + end])
+
+    def _count(self, rows=None):
+        count = 1
+        for dim in self.shape[1:] if rows is not None else self.shape:
+            count *= dim
+        return count * (rows or 1)
+
+    def to_array(self):
+        from .weights import _convert
+
+        return _convert(self.dtype, memoryview(self._bytes(0, self.nbytes)), self._count())
+
+    def _check_2d(self):
+        if len(self.shape) != 2:
+            raise ValueError(f"{self.name!r} has shape {list(self.shape)}, not 2-D")
+
+    def row_array(self, index):
+        from .weights import _convert
+
+        self._check_2d()
+        if not 0 <= index < self.shape[0]:
+            raise IndexError(f"row {index} is out of range")
+        start = index * self._row_bytes
+        return _convert(self.dtype, memoryview(self._bytes(start, start + self._row_bytes)),
+                        self.shape[1])
+
+    def row_arrays(self):
+        from .weights import _convert
+
+        self._check_2d()
+        rows, width = self.shape
+        step = max(1, _CHUNK_BYTES // max(1, self._row_bytes))
+        for first in range(0, rows, step):
+            count = min(rows, first + step) - first
+            flat = _convert(self.dtype, memoryview(self._bytes(
+                first * self._row_bytes, (first + count) * self._row_bytes)), count * width)
+            for row in range(count):
+                yield flat[row * width:(row + 1) * width]
+
+    def raw_chunks(self):
+        self._check_2d()
+        step = max(1, _CHUNK_BYTES // max(1, self._row_bytes)) * self._row_bytes
+        for start in range(0, self.nbytes, step):
+            yield self._bytes(start, min(self.nbytes, start + step))
+
+
+class _GGUFWeights:
+    """The tensors of a GGUF file under the graph's names (the reader of a GraphModel)."""
+
+    def __init__(self, loaded, used, experts):
+        self._reader = loaded["reader"]
+        self._tensors = {}
+        for name in used:
+            if name in experts:
+                tensor, index = _stacked(loaded, experts, name)
+                size = tensor.nbytes // tensor.shape[0]
+                self._tensors[name] = _MappedTensor(name, tensor, index * size,
+                                                    tensor.shape[1:])
+            elif name in loaded["tensors"]:
+                self._tensors[name] = _MappedTensor(
+                    name, self._reader.tensor(loaded["tensors"][name]))
+        self.parameter_count = sum(t._count() for t in self._tensors.values())
+
+    def __contains__(self, name):
+        return name in self._tensors
+
+    def tensor(self, name):
+        return self._tensors[name]
+
+    def names(self):
+        return list(self._tensors)
+
+    def close(self):
+        self._reader.close()
+
+
+def open_gguf(path, *, name=None):
+    """``(spec, tokenizer, weights)`` to run a GGUF file as a graph model, without converting.
+
+    The graph is built from the GGUF metadata like :func:`convert_to_graph`
+    does, and ``weights`` reads every matrix from the memory-mapped file in
+    its own dtype (quantized blocks included). Use :meth:`GraphModel.load`.
+    """
+    loaded = _from_gguf(os.fspath(path))
+    try:
+        graph, used, experts = _plan(loaded)
+        missing = [tensor for tensor in used if tensor not in loaded["tensors"]
+                   and tensor not in experts]
+        if missing:
+            raise ValueError(f"the GGUF file has no tensor {missing[0]!r}")
+        spec = _spec(loaded, graph, name or loaded["name"])
+        weights = _GGUFWeights(loaded, used, experts)
+    except BaseException:
+        loaded["reader"].close()
+        raise
+    tokenizer = loaded["tokenizer"]
+    eos = spec["config"]["eos_token_ids"]
+    tokenizer.eos_token_id = eos[0] if eos else None
+    return spec, tokenizer, weights

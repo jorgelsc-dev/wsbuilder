@@ -398,8 +398,12 @@ class _Case(unittest.TestCase):
     def path(self, *parts):
         return os.path.join(self.directory, *parts)
 
+    #: Run the GGUF file as it is instead of converting it first.
+    direct = False
+
     def convert(self, gguf_path, **options):
-        model = GraphModel.load(convert_to_graph(gguf_path, self.path("out")), **options)
+        source = gguf_path if self.direct else convert_to_graph(gguf_path, self.path("out"))
+        model = GraphModel.load(source, **options)
         self.addCleanup(model.close)
         return model
 
@@ -527,6 +531,22 @@ class TestArchitectures(_Case):
         model = self.convert(write_model_gguf(self.path("m.gguf"), GEMMA3, weights, tokenizer_kv,
                                               extra_tensors=extra))
         self.assertNotIn("v.patch_embd.weight", model.reader.names())
+
+
+class TestArchitecturesFromGGUF(TestArchitectures):
+    """The same models loaded straight from the .gguf file, without converting."""
+
+    direct = True
+
+    def test_nothing_is_written_and_the_file_is_read_in_place(self):
+        cfg = base_cfg("qwen3")
+        tokenizer_kv, vocab = spm_metadata([])
+        weights = make_weights(cfg, vocab)
+        path = write_model_gguf(self.path("m.gguf"), cfg, weights, tokenizer_kv)
+        model = self.convert(path, accel="python")
+        self.assertEqual(os.listdir(self.directory), ["m.gguf"])
+        self.assertEqual(model.spec["architecture"], "qwen3")
+        self.assert_logits(model, cfg, weights, self.tokens)
 
 
 class TestKQuants(_Case):
@@ -665,6 +685,18 @@ def write_deepseek_r1_gguf(path):
     cfg = base_cfg("qwen2", head_dim=4)
     weights = make_weights(cfg, base + len(added))
     return write_model_gguf(path, cfg, weights, tokenizer_kv), cfg, weights
+
+
+class TestDeepSeekR1DistillFromGGUF(_Case):
+    direct = True
+
+    def test_chat_from_the_gguf_file(self):
+        path, cfg, weights = write_deepseek_r1_gguf(self.path("r1.gguf"))
+        model = self.convert(path)
+        self.assertEqual(model.chat_template, "deepseek")
+        ids = model.encode_chat("hello")
+        self.assert_logits(model, cfg, weights, ids)
+        self.assertIsInstance(model.chat("hello", max_tokens=2, temperature=0), str)
 
 
 class TestDeepSeekR1Distill(_Case):

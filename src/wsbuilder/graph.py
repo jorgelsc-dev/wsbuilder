@@ -118,6 +118,15 @@ def _id_or_none(value, what):
     return value
 
 
+def _is_gguf(path):
+    """Whether ``path`` is a file that starts with the GGUF magic bytes."""
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(4) == b"GGUF"
+    except OSError:
+        return False
+
+
 def read_graph_spec(path):
     """Read and check the top level of a ``model.json`` file; returns the dict.
 
@@ -1076,15 +1085,29 @@ class GraphModel:
 
     @classmethod
     def load(cls, path, *, max_context=None, accel=None):
-        """Load ``model.json`` (or the directory holding it), its weights and tokenizer.
+        """Load ``model.json`` (or the directory holding it), its weights and tokenizer,
+        or a ``.gguf`` file directly.
 
-        See the class docstring for ``max_context`` and ``accel``.
+        A GGUF file (recognised by its magic bytes) runs as it is: the graph
+        comes from its metadata (:func:`~wsbuilder.graph_convert.open_gguf`) and
+        the matrices are read from the file in their own dtype, without a
+        conversion step. See the class docstring for ``max_context`` and ``accel``.
         """
         from .ndjson_model import ModelReader
 
         path = os.fspath(path)
         if os.path.isdir(path):
             path = os.path.join(path, "model.json")
+        elif _is_gguf(path):
+            from .graph_convert import open_gguf
+
+            spec, tokenizer, weights = open_gguf(path)
+            try:
+                return cls(spec, weights, tokenizer, max_context=max_context, path=path,
+                           accel=accel)
+            except BaseException:
+                weights.close()
+                raise
         spec = read_graph_spec(path)
         base_dir = os.path.dirname(os.path.abspath(path))
         tokenizer = None

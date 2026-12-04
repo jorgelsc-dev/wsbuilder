@@ -48,6 +48,7 @@ from .weights import detect_weights_format, open_weights
 __all__ = [
     "DEFAULT_HF_ENDPOINT",
     "DEFAULT_TRAIN_LIMITS",
+    "LOADABLE_FORMATS",
     "DownloadError",
     "LanguageModel",
     "ModelRecord",
@@ -101,6 +102,31 @@ def detect_model_format(path):
     if is_model_file(path):
         return "ndjson"
     return detect_weights_format(path) or "unknown"
+
+
+#: Formats a model file can be given as: a ``.gguf`` file, a graph
+#: (``model.json`` or its directory) and the wsbuilder NDJSON format.
+LOADABLE_FORMATS = ("gguf", "graph", "ndjson")
+
+
+def _path_format(path):
+    """The format of a model path: ``"graph"`` for ``model.json`` or a directory."""
+    path = os.fspath(path)
+    if os.path.isdir(path) or os.path.basename(path) == _GRAPH_SPEC:
+        return "graph"
+    return detect_model_format(path)
+
+
+def _check_format(path, format):
+    """``path``'s format, which must be ``format`` when given (ValueError otherwise)."""
+    if format is not None and format not in LOADABLE_FORMATS:
+        raise ValueError(f"unknown format {format!r}; use one of {LOADABLE_FORMATS}")
+    if not os.path.exists(os.fspath(path)):
+        raise FileNotFoundError(os.fspath(path))
+    actual = _path_format(path)
+    if format is not None and actual != format:
+        raise ValueError(f"{os.fspath(path)!r} is not a {format} model (it looks like {actual})")
+    return actual
 
 
 def summarize_model_file(path):
@@ -668,12 +694,18 @@ class ModelStore:
         os.makedirs(path)
         return path
 
-    def import_file(self, path, *, name=None, model_id=None, move=False, require_known_format=True):
+    def import_file(self, path, *, name=None, model_id=None, move=False, require_known_format=True,
+                    format=None):
         """Copy (or move) a model file from disk into the store.
 
         A ``model.json`` graph, or a directory holding one, is imported with
-        :meth:`import_graph`.
+        :meth:`import_graph`. ``format`` (one of :data:`LOADABLE_FORMATS`:
+        ``"gguf"``, ``"graph"``, ``"ndjson"``) refuses a file of another
+        format with ``ValueError``. A stored GGUF file runs as it is with
+        :meth:`load`.
         """
+        if format is not None:
+            _check_format(path, format)
         source = os.path.abspath(os.fspath(path))
         if os.path.isdir(source) or os.path.basename(source) == _GRAPH_SPEC:
             return self.import_graph(source, name=name, model_id=model_id, move=move)
@@ -835,14 +867,12 @@ class ModelStore:
         return self._convert_path(path, name=name, model_id=model_id, dtype=dtype,
                                   source=f"convert:{origin}", graph_name=name or label)
 
-    def _convert_path(self, path, *, name, model_id, dtype, source, graph_name=None,
-                      generation=None):
+    def _convert_path(self, path, *, name, model_id, dtype, source, graph_name=None):
         from .graph_convert import convert_to_graph
 
         staged_dir = self._staging_dir("convert")
         try:
-            convert_to_graph(path, staged_dir, dtype=dtype, name=graph_name,
-                             generation=generation)
+            convert_to_graph(path, staged_dir, dtype=dtype, name=graph_name)
             return self._register_graph(staged_dir, name=name, model_id=model_id, source=source)
         except BaseException:
             shutil.rmtree(staged_dir, ignore_errors=True)
@@ -928,53 +958,6 @@ class ModelStore:
                                       source=f"hf:{repo}@{revision}", graph_name=label)
         finally:
             shutil.rmtree(download_dir, ignore_errors=True)
-
-    def download_ollama(self, model, *, convert=True, name=None, model_id=None, dtype=None,
-                        models_dir=None, keep_gguf=None, token=None, progress=None,
-                        cancel_event=None, timeout=60.0, max_bytes=DEFAULT_MAX_DOWNLOAD_BYTES,
-                        allow_http=False):
-        """Download an Ollama model from its registry, without Ollama, and store it.
-
-        ``model`` is a name as ``ollama pull`` takes it: ``"deepseek-r1:7b"``,
-        ``"qwen3:30b"``, ``"qwen2.5-coder:14b"`` or, from any GGUF repository
-        of Hugging Face, ``"hf.co/<owner>/<repo>:<quant>"``. The blobs are
-        verified by SHA-256 (:func:`~wsbuilder.ollama.ollama_pull`) into
-        ``models_dir``, by default ``<store>/.ollama`` (pass
-        :func:`~wsbuilder.ollama.ollama_models_dir` to share Ollama's own
-        directory: a model it already has is not downloaded again).
-
-        With ``convert`` (the default) the GGUF is converted to a graph model,
-        with the sampling defaults of the model's Ollama ``params`` layer, and
-        that graph is returned; otherwise the GGUF itself is stored. The
-        downloaded blobs are deleted afterwards when they went to the default
-        directory, unless ``keep_gguf=True`` (an interrupted conversion can
-        then restart without downloading again).
-        """
-        from .ollama import ollama_gguf_path, ollama_pull
-
-        private = models_dir is None
-        directory = os.path.join(self.root, ".ollama") if private else os.fspath(models_dir)
-        keep = (not private) if keep_gguf is None else bool(keep_gguf)
-        path = ollama_pull(model, directory, token=token, progress=progress, timeout=timeout,
-                           max_bytes=max_bytes, allow_http=allow_http,
-                           cancel_event=cancel_event)
-        label = name or str(model).strip()
-        source = f"ollama:{str(model).strip()}"
-        layers = ollama_gguf_path(model, directory, layers=True)
-        try:
-            if cancel_event is not None and cancel_event.is_set():
-                raise DownloadError("download cancelled")
-            if convert:
-                return self._convert_path(path, name=name, model_id=model_id, dtype=dtype,
-                                          source=source, graph_name=label,
-                                          generation=_ollama_generation(layers.get("params")))
-            record = self.import_file(path, name=label, model_id=model_id, move=not keep)
-            record.source = source
-            self._write_manifest(record)
-            return record
-        finally:
-            if not keep:
-                _remove_ollama_model(model, directory, layers)
 
     @staticmethod
     def _hf_shards(index_path, by_path):
@@ -1108,7 +1091,8 @@ class ModelStore:
     def load(self, model_id, **backend_options):
         """A :class:`LanguageModel` for a stored model.
 
-        ``wsbuilder.bytelm`` models run natively and graph models with
+        ``wsbuilder.bytelm`` models run natively, graph models and GGUF files
+        (as they are, no conversion) with
         :meth:`LanguageModel.from_graph` (``accel`` and ``max_context`` are
         passed to :class:`~wsbuilder.graph.GraphModel`); the other
         ``backend_options`` are default generation options (``temperature``,
@@ -1154,50 +1138,6 @@ class ModelStore:
             _close(model)
 
 
-#: Ollama ``params`` keys -> graph generation keys.
-_OLLAMA_PARAMS = {"temperature": "temperature", "top_k": "top_k", "top_p": "top_p",
-                  "repeat_penalty": "repeat_penalty"}
-
-
-def _ollama_generation(params_path):
-    """Sampling defaults of an Ollama ``params`` layer (JSON); unknown keys are ignored."""
-    if params_path is None:
-        return {}
-    try:
-        with open(params_path, "rb") as handle:
-            params = json.loads(handle.read(1024 * 1024).decode("utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
-        return {}
-    out = {}
-    for key, target in _OLLAMA_PARAMS.items():
-        value = params.get(key) if isinstance(params, dict) else None
-        if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
-            out[target] = int(value) if key == "top_k" else float(value)
-    return out
-
-
-def _remove_ollama_model(model, directory, layers):
-    """Delete the manifest and the blobs :meth:`ModelStore.download_ollama` fetched."""
-    from .ollama import _parse_name
-
-    registry, namespace, name, tag = _parse_name(model)
-    paths = list(layers.values())
-    manifest = os.path.join(directory, "manifests", registry, namespace, name, tag)
-    try:
-        with open(manifest, "rb") as handle:
-            config = (json.loads(handle.read(1024 * 1024).decode("utf-8")).get("config") or {})
-        digest = str(config.get("digest", ""))
-        if re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
-            paths.append(os.path.join(directory, "blobs", digest.replace(":", "-")))
-    except (OSError, UnicodeDecodeError, ValueError, AttributeError):
-        pass
-    for path in [manifest, *paths]:
-        try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
-
-
 def _native_loader(record, **options):
     from .ia_lm import BYTELM_ARCHITECTURE, ByteLanguageModel, NativeBackend
 
@@ -1207,14 +1147,13 @@ def _native_loader(record, **options):
         max_context = options.pop("max_context", None)
         return LanguageModel.from_graph(record.path, name=record.id, accel=accel,
                                         max_context=max_context, **options)
+    if record.format == "gguf":
+        return LanguageModel.from_graph(record.path, name=record.id,
+                                        accel=options.pop("accel", None),
+                                        max_context=options.pop("max_context", None), **options)
     if record.format in _WEIGHT_FORMATS:
-        from .graph_convert import ARCHITECTURES
-
-        hint = "wsbuilder can read its tensors with wsbuilder.weights but cannot run it as is"
-        if architecture in ARCHITECTURES:
-            hint += (f"; convert it to a graph model with store.convert({record.id!r})"
-                     if record.format == "gguf" else
-                     "; convert its Hugging Face directory with store.convert(path)")
+        hint = ("a lone safetensors file has no config or tokenizer to run; store a .gguf "
+                "file or a graph model instead")
         raise NotImplementedError(
             f"{record.id!r} is a {record.format} weights file (architecture {architecture!r}); "
             f"{hint}"
@@ -1338,11 +1277,27 @@ class LanguageModel:
         self.name = name or getattr(backend, "model", None) or getattr(backend, "name", "model")
 
     @classmethod
-    def from_file(cls, path, **defaults):
-        """A native model read from a ``wsbuilder.bytelm`` NDJSON file."""
+    def from_file(cls, path, *, format=None, accel=None, max_context=None, **defaults):
+        """Load a model file: pick the ``format``, give the file, get a model.
+
+        ``format`` is ``"gguf"`` (a ``.gguf`` file, run as it is),
+        ``"graph"`` (``model.json`` or its directory) or ``"ndjson"`` (a
+        ``wsbuilder.bytelm`` model); ``None`` detects it. A file of another
+        format raises ``ValueError``. ``accel`` and ``max_context`` go to
+        :class:`~wsbuilder.graph.GraphModel`; ``defaults`` are generation
+        options (``temperature``, ``max_tokens``...).
+        """
         from .ia_lm import NativeBackend
 
-        return cls(NativeBackend(os.fspath(path), **defaults), name=os.path.basename(os.fspath(path)))
+        path = os.fspath(path)
+        kind = _check_format(path, format)
+        name = os.path.basename(os.path.normpath(path))
+        if kind in ("gguf", "graph"):
+            return cls.from_graph(path, name=name, accel=accel, max_context=max_context,
+                                  **defaults)
+        if kind != "ndjson":
+            raise ValueError(f"{path!r} is a {kind} file; use one of {LOADABLE_FORMATS}")
+        return cls(NativeBackend(path, **defaults), name=name)
 
     @classmethod
     def native(cls, model, *, name=None, **defaults):
@@ -1484,10 +1439,7 @@ def install_llm(app, store=None, *, prefix="/api/llm", models=None, allow_downlo
     ``import`` also takes a graph ``model.json`` or its directory; ``convert``
     (``{"source", "name", "dtype"}``, with ``allow_import``) and ``download``
     with ``{"repo", "convert": true}`` (a whole Hub repository, see
-    :meth:`ModelStore.download_huggingface_model`) or ``{"ollama": "deepseek-r1:7b"}``
-    (an Ollama registry model, converted unless ``"convert": false``, see
-    :meth:`ModelStore.download_ollama`; ``download_hosts`` checks the
-    registry host, e.g. ``registry.ollama.ai`` or ``hf.co``) run as tasks. With ``openai_path`` (``"/v1"``),
+    :meth:`ModelStore.download_huggingface_model`) run as tasks. With ``openai_path`` (``"/v1"``),
     ``POST /v1/chat/completions`` and ``GET /v1/models`` speak the OpenAI API
     so existing clients can point at the app.
 
@@ -1597,20 +1549,11 @@ def install_llm(app, store=None, *, prefix="/api/llm", models=None, allow_downlo
                 payload = body_of(request)
             except ValueError as exc:
                 return error(400, str(exc))
-            ollama = payload.get("ollama")
-            if ollama is not None and (not isinstance(ollama, str) or payload.get("repo")
-                                       or payload.get("url")):
-                return error(400, "ollama must be a model name, without repo or url")
             whole_repo = bool(payload.get("repo") and payload.get("convert"))
             if whole_repo and payload.get("filename"):
                 return error(400, "convert downloads a whole repository; omit filename")
             try:
-                if ollama is not None:
-                    from .ollama import _parse_name
-
-                    registry, namespace, model_name, tag = _parse_name(ollama, keep_case=True)
-                    url = f"https://{registry}/v2/{namespace}/{model_name}/manifests/{tag}"
-                elif payload.get("repo"):
+                if payload.get("repo"):
                     url = huggingface_url(
                         payload["repo"],
                         "config.json" if whole_repo else str(payload.get("filename") or ""),
@@ -1634,13 +1577,7 @@ def install_llm(app, store=None, *, prefix="/api/llm", models=None, allow_downlo
                     progress["done"], progress["total"] = done, total
                     handle.metadata["progress"] = dict(progress)
 
-                if ollama is not None:
-                    record = store.download_ollama(
-                        ollama, convert=payload.get("convert", True) is not False,
-                        name=payload.get("name"), dtype=dtype, progress=report,
-                        cancel_event=handle.cancel_event,
-                    )
-                elif whole_repo:
+                if whole_repo:
                     record = store.download_huggingface_model(
                         payload["repo"], revision=str(payload.get("revision") or "main"),
                         name=payload.get("name"), dtype=dtype, progress=report,
@@ -1715,7 +1652,11 @@ def install_llm(app, store=None, *, prefix="/api/llm", models=None, allow_downlo
         def import_model(request):
             try:
                 payload = body_of(request)
-                record = store.import_file(str(payload.get("path") or ""), name=payload.get("name"))
+                fmt = payload.get("format")
+                if fmt is not None and not isinstance(fmt, str):
+                    raise ValueError("format must be a string")
+                record = store.import_file(str(payload.get("path") or ""), name=payload.get("name"),
+                                           format=fmt)
             except (ValueError, FileNotFoundError, FileExistsError) as exc:
                 return error(400, str(exc))
             return Response.json(record.to_dict(), status=201)

@@ -21,8 +21,8 @@ motor externo.
 | `LanguageModel` + `NativeBackend` | Conversar con un modelo nativo (`chat`, `generate`, streaming) | Ninguna |
 | `ModelWriter` / `ModelReader` | Escribir y leer el formato de modelos de wsbuilder: un unico archivo NDJSON con el modelo y sus pesos | Ninguna |
 | `open_weights` | Leer pesos en safetensors o GGUF (mmap, sin copiar) | Ninguna |
-| `convert_to_graph` + `GraphModel` | Convertir Qwen3, Qwen2, Llama o Mistral (Hugging Face o GGUF) y Gemma 1/2/3, Phi-3, Qwen2-MoE, Qwen3-MoE, Mixtral y los DeepSeek-R1 destilados (GGUF) a `model.json` + pesos NDJSON y ejecutarlos | Ninguna |
-| `ollama_pull`, `ModelStore.download_ollama` | Descargar un modelo del registro de Ollama (o un GGUF de Hugging Face con `hf.co/...`) **sin tener Ollama instalado** | Ninguna |
+| `LanguageModel.from_file(ruta, format=)` | Cargar un modelo eligiendo el formato (`gguf`, `graph`, `ndjson`) y el fichero; un `.gguf` corre tal cual, sin convertir | Ninguna |
+| `convert_to_graph` + `GraphModel` | Ejecutar Qwen3, Qwen2, Llama o Mistral (Hugging Face o GGUF) y Gemma 1/2/3, Phi-3, Qwen2-MoE, Qwen3-MoE, Mixtral y los DeepSeek-R1 destilados (GGUF) | Ninguna |
 | `ollama_gguf_path` | Encontrar el GGUF de un modelo descargado con `ollama pull` | Ninguna |
 | `ModelStore` | Directorio de modelos: importar, descargar, convertir a grafo, ejecutar, exportar, verificar y borrar | Ninguna |
 | `download_file`, `huggingface_files` | Descargas reanudables y verificadas con SHA-256 | Ninguna |
@@ -190,15 +190,15 @@ llm.chat_completion([{"role": "user", "content": "Hola"}])        # usage con to
 directorio de Hugging Face (`config.json`, `model.safetensors` o
 `model.safetensors.index.json`, `tokenizer.json`, `tokenizer_config.json` y,
 si existe, `generation_config.json`) o un archivo GGUF, y escribe los tres
-archivos. Arquitecturas soportadas: `qwen3`, `qwen2`, `llama` y `mistral`
-(Hugging Face o GGUF) y `gemma`, `gemma2`, `gemma3`, `phi3`, `qwen2moe` y
-`qwen3moe` (solo GGUF); con otra (por ejemplo `deepseek2`, ver [Que modelos
-de Ollama funcionan](#que-modelos-de-ollama-funcionan)) lanza
-`NotImplementedError` con la lista. Cada arquitectura es solo una funcion que
-construye el JSON del grafo. Tambien se rechaza (`NotImplementedError`) un
-modelo con tensores que el grafo no usaria (por ejemplo biases del MLP) o con
-un escalado de RoPE no soportado (dinamico): mejor un error que logits
-incorrectos. Los tensores de vision de
+archivos (un GGUF no necesita convertirse: `GraphModel.load` lo ejecuta tal
+cual, ver [Cargar un modelo](#cargar-un-modelo-formato-fichero)).
+Arquitecturas soportadas: `qwen3`, `qwen2`, `llama` y `mistral` (Hugging Face
+o GGUF) y `gemma`, `gemma2`, `gemma3`, `phi3`, `qwen2moe` y `qwen3moe` (solo
+GGUF); con otra lanza `NotImplementedError` con la lista. Cada arquitectura es solo una
+funcion que construye el JSON del grafo. Tambien se rechaza
+(`NotImplementedError`) un modelo con tensores que el grafo no usaria (por
+ejemplo biases del MLP) o con un escalado de RoPE no soportado
+(dinamico): mejor un error que logits incorrectos. Los tensores de vision de
 un GGUF multimodal (prefijos `v.` y `mm.`, como el Gemma 3 de Ollama) se
 omiten: el grafo solo genera texto.
 
@@ -235,21 +235,19 @@ omiten: el grafo solo genera texto.
   YaRN (`rope.scaling.type = "yarn"` en GGUF, `rope_type: "yarn"` en Hugging
   Face) se guarda como `scaling: {"type": "yarn", ...}`.
 - `generation_config.json` aporta los valores por defecto (`temperature`,
-  `top_k`, `top_p`, `repetition_penalty`) y los ids de fin de secuencia;
-  `generation={...}` los sustituye (`download_ollama` pasa los de la capa
-  `params` de Ollama).
+  `top_k`, `top_p`, `repetition_penalty`) y los ids de fin de secuencia.
 - Mezcla de expertos (GGUF `qwen2moe`, `qwen3moe` y Mixtral, que llega como
   `llama` con `expert_count`): los bloques con router (`ffn_gate_inp`) usan el
   op `moe`; los expertos apilados en tensores 3-D (`ffn_*_exps`) se separan en
-  una matriz por experto (`blk.N.ffn_gate_exps.E.weight`), copiada byte a byte
-  en su cuantizacion. Como llama.cpp: softmax del router, los `top_k` mejores,
-  renormalizados en Qwen3-MoE y Mixtral y no en Qwen2-MoE, cuyo experto
-  compartido se multiplica por `sigmoid(ffn_gate_inp_shexp . x)`.
-- DeepSeek-R1 destilado (`deepseek-r1:1.5b/7b/14b/32b` de Ollama son Qwen2.5;
-  `8b` y `70b`, Llama o Qwen3): la arquitectura es la del modelo base, pero el
-  tokenizador trae `<｜User｜>`/`<｜Assistant｜>` y el grafo usa la plantilla
-  `deepseek`. El pre-tokenizador `deepseek-r1-qwen` es el de Qwen2, como en
-  llama.cpp.
+  una matriz por experto (`blk.N.ffn_gate_exps.E.weight`) en su cuantizacion;
+  los GGUF antiguos de Mixtral, con un tensor por experto, se usan tal cual.
+  Como llama.cpp: softmax del router, los `top_k` mejores, renormalizados en
+  Qwen3-MoE y Mixtral y no en Qwen2-MoE, cuyo experto compartido se multiplica
+  por `sigmoid(ffn_gate_inp_shexp . x)`.
+- DeepSeek-R1 destilado (en Qwen2.5 1.5B/7B/14B/32B, Llama 8B/70B o Qwen3 8B):
+  la arquitectura es la del modelo base, pero el tokenizador trae
+  `<｜User｜>`/`<｜Assistant｜>` y el grafo usa la plantilla `deepseek`. El
+  pre-tokenizador `deepseek-r1-qwen` es el de Qwen2, como en llama.cpp.
 
 ### El formato `model.json`
 
@@ -360,70 +358,58 @@ ollama_gguf_path("qwen3:0.6b", layers=True)            # {"model": ..., "templat
   activaciones (`Q8_K`) en sus productos, asi que sus logits difieren un poco y,
   cuando dos tokens estan casi empatados, la eleccion greedy puede diferir.
 
-### Descargar de Ollama sin Ollama
+### Cargar un modelo: formato + fichero
 
-`ModelStore.download_ollama(nombre)` descarga un modelo del registro de
-Ollama, verifica el SHA-256 de cada blob, lo convierte a grafo y lo guarda.
-No hace falta tener Ollama instalado ni ejecutandose: wsbuilder habla el
-mismo protocolo que `ollama pull` (la API de distribucion OCI:
-`/v2/<espacio>/<modelo>/manifests/<etiqueta>` y `/blobs/sha256:<digest>`).
+Eliges el formato, das el fichero y se carga. Un `.gguf` se ejecuta tal cual:
+el grafo sale de sus metadatos y las matrices se leen del propio archivo (con
+`mmap`) en su cuantizacion, sin paso de conversion ni archivos nuevos.
 
 ```python
-from wsbuilder import ModelStore
+from wsbuilder import LanguageModel, ModelStore
 
-store = ModelStore()
-record = store.download_ollama(
-    "deepseek-r1:7b",                       # o "qwen3:8b", "qwen2.5-coder:14b", "qwen3:30b"...
-    progress=lambda done, total: print(f"{done / total:.0%}"),
-)
-model = store.load(record.id)               # motor native (C) si hay compilador
+model = LanguageModel.from_file("/modelos/qwen3-8b-q4_k_m.gguf", format="gguf")
 print(model.chat([{"role": "user", "content": "Cuanto es 17 * 23?"}], max_tokens=512))
 
-# Cualquier GGUF de Hugging Face, con la etiqueta de su cuantizacion:
-store.download_ollama("hf.co/unsloth/DeepSeek-R1-Distill-Qwen-14B-GGUF:Q4_K_M")
+# O dentro del almacen:
+store = ModelStore()
+record = store.import_file("/modelos/deepseek-r1-qwen-7b-q4_k_m.gguf", format="gguf")
+model = store.load(record.id)
 ```
 
-- El nombre es el de `ollama pull`: `[registro/][espacio/]modelo[:etiqueta]`.
-  Hugging Face implementa el mismo registro en `hf.co`, asi que
-  `hf.co/<usuario>/<repo>:<cuantizacion>` sirve para cualquier repositorio
-  GGUF del Hub.
-- Los blobs van a `<almacen>/.ollama` y se borran despues de convertir
-  (`keep_gguf=True` los conserva). Con `models_dir=ollama_models_dir()` se
-  comparte el directorio de Ollama: lo que Ollama ya tiene no se descarga otra
-  vez y lo que descarga wsbuilder lo ve Ollama.
-- `convert=False` guarda el GGUF tal cual en el almacen; `dtype` se pasa a
-  `convert_to_graph`. La temperatura, `top_k`, `top_p` y `repeat_penalty` de la
-  capa `params` de Ollama pasan a `generation` del `model.json`.
-- `ollama_pull(nombre, models_dir=None)` hace solo la descarga (en
-  `~/.ollama/models` por defecto, con la estructura de Ollama) y devuelve la
-  ruta del GGUF; `ollama_manifest(nombre)` lee el manifiesto. No se descargan
-  proyectores de vision ni adaptadores. Una descarga cortada se reanuda; un
-  blob con otro SHA-256 se borra y lanza `DownloadError`; el manifiesto se
-  escribe al final, asi que el modelo queda completo o no aparece.
-- Por HTTP: `POST /api/llm/download` con `{"ollama": "deepseek-r1:7b"}` (ver
-  [Servir modelos por HTTP](#servir-modelos-por-http)).
-
-### Que modelos de Ollama funcionan
-
-| Modelo de Ollama | Arquitectura GGUF | Estado |
+| `format` | Fichero | Como corre |
 | --- | --- | --- |
-| `deepseek-r1:1.5b`, `7b`, `14b`, `32b` | `qwen2` (destilado en Qwen2.5) | Funciona, plantilla `deepseek` con `<think>` |
-| `deepseek-r1:8b`, `70b` | `llama` o `qwen3` (destilados) | Funciona |
-| `qwen3:0.6b` a `qwen3:32b`, `qwen2.5`, `qwen2.5-coder`, `qwq` | `qwen3` / `qwen2` | Funciona |
-| `qwen3:30b`, `qwen3:235b` (A3B / A22B) | `qwen3moe` | Funciona (op `moe`) |
-| `qwen2:57b-a14b`, `qwen1.5-moe` | `qwen2moe` | Funciona (op `moe`, experto compartido) |
-| `mixtral:8x7b`, `8x22b` | `llama` con expertos | Funciona (op `moe`) |
-| `llama3.x`, `mistral`, `gemma2/3`, `phi3` | varias | Funciona |
-| `deepseek-v2`, `deepseek-v2.5`, `deepseek-coder-v2`, `deepseek-v3`, `deepseek-r1:671b` | `deepseek2` (atencion latente MLA + MoE) | Aun no: `NotImplementedError` |
-| Cuantizaciones `IQ*`, `TQ*`, `MXFP4` (p. ej. `gpt-oss`) | | Aun no: `NotImplementedError` |
+| `"gguf"` | Un archivo `.gguf` | Directo con el motor de grafos (`GraphModel.load` lo reconoce por su firma `GGUF`) |
+| `"graph"` | `model.json` o su directorio | Motor de grafos |
+| `"ndjson"` | Un modelo `wsbuilder.bytelm` | Motor nativo |
+| `None` | Cualquiera de los anteriores | Se detecta |
+
+- Un fichero de otro formato que el indicado, o un formato desconocido, lanza
+  `ValueError`. `store.import_file(ruta, format=...)` y `POST /api/llm/import`
+  con `{"path", "format"}` hacen la misma comprobacion.
+- `accel` y `max_context` se pasan a `GraphModel`; el resto son opciones de
+  generacion por defecto (`temperature`, `max_tokens`...).
+- Un safetensors suelto no trae configuracion ni tokenizador y no se puede
+  ejecutar (`NotImplementedError`).
+
+### Que modelos funcionan
+
+| Familia | Arquitectura GGUF | Estado |
+| --- | --- | --- |
+| Qwen3, Qwen2.5, Qwen2.5-Coder, QwQ | `qwen3` / `qwen2` | Funciona |
+| Qwen3-30B-A3B, Qwen3-235B-A22B | `qwen3moe` | Funciona (op `moe`) |
+| Qwen2-57B-A14B, Qwen1.5-MoE | `qwen2moe` | Funciona (op `moe`, experto compartido) |
+| DeepSeek-R1 destilado (Qwen 1.5B/7B/14B/32B, Llama 8B/70B, R1-0528 Qwen3 8B) | `qwen2` / `llama` / `qwen3` | Funciona, plantilla `deepseek` con `<think>` |
+| Mixtral 8x7B, 8x22B | `llama` con expertos | Funciona (op `moe`) |
+| Llama 2/3, Mistral 7B, Gemma 1/2/3, Phi-3 | varias | Funciona (Mistral sin plantilla de chat `[INST]`: solo `generate`) |
+| DeepSeek-V2, V2.5, Coder-V2, V3, R1 671B | `deepseek2` (atencion latente MLA + MoE) | Aun no: `NotImplementedError` |
+| Mistral Nemo, Mistral Small 3 | tokenizador `tekken` | Aun no |
+| Cuantizaciones `IQ*`, `TQ*`, `MXFP4` | | Aun no: `NotImplementedError` |
 
 Tamano y velocidad: el motor corre en CPU. Con `native`, las matrices ocupan
-en RAM lo mismo que el GGUF (`deepseek-r1:7b` en `Q4_K_M`: ~4,7 GB;
-`qwen3:30b`: ~19 GB) y cada token recorre los parametros activos: un 7B denso
-tarda del orden de segundos por token y un MoE como `qwen3:30b` (3B activos)
-va mas rapido que un denso de su tamano. Ademas el `weights.ndjson`
-convertido ocupa en disco unas 4/3 partes del GGUF (base64). DeepSeek-V3/R1
-completo (671B, ~400 GB en Q4) no es practico en CPU con ningun motor.
+en RAM lo mismo que en el GGUF (un 7B en `Q4_K_M`: ~4,7 GB; Qwen3-30B-A3B:
+~19 GB) y cada token recorre los parametros activos: un 7B denso tarda del
+orden de segundos por token y un MoE como Qwen3-30B-A3B (3B activos) va mas
+rapido que un denso de su tamano.
 
 ### Ejecutar
 
@@ -451,9 +437,8 @@ detiene con `finish_reason="length"` al llegar al limite.
 - `ModelStore` guarda y ejecuta modelos de grafo: `store.convert()`,
   `store.import_graph()` y `store.download_huggingface_model()` los registran y
   `store.load(id)` los ejecuta (ver [Modelos de grafo en el
-  almacen](#modelos-de-grafo-en-el-almacen)). Un safetensors o GGUF suelto del
-  almacen sigue lanzando `NotImplementedError`, con la sugerencia de
-  convertirlo.
+  almacen](#modelos-de-grafo-en-el-almacen)). Un GGUF del almacen se ejecuta tal
+  cual; un safetensors suelto lanza `NotImplementedError`.
 
 ### Aceleracion
 
@@ -633,8 +618,9 @@ store.remove(record.id)
   un indice compartido, no hay nada comun que se pueda corromper. Las
   escrituras pasan por archivos temporales y `os.replace`.
 - Se aceptan modelos NDJSON de wsbuilder y archivos de pesos safetensors y
-  GGUF (formato `safetensors` o `gguf`; `store.open()` devuelve su lector y
-  `store.load()` lanza `NotImplementedError`). Otros archivos se rechazan salvo
+  GGUF (formato `safetensors` o `gguf`; `store.open()` devuelve su lector;
+  `store.load()` ejecuta un GGUF tal cual y lanza `NotImplementedError` con un
+  safetensors). Otros archivos se rechazan salvo
   que se pase `require_known_format=False` (quedan guardados con formato
   `unknown`, pero no se pueden abrir). Con la opcion por defecto un archivo
   malformado nunca entra al almacen; con `require_known_format=False` se guarda
@@ -761,7 +747,8 @@ modelo. Un modelo guardado que no es de lenguaje (por ejemplo una red
 `wsbuilder.dense`) no se puede usar para conversar: `store.load` lanza
 `NotImplementedError` y la API HTTP responde 501. Tambien puedes crear un
 `LanguageModel` directamente con `LanguageModel.native(modelo)` o
-`LanguageModel.from_file("bot.ndjson")`.
+`LanguageModel.from_file("bot.ndjson")` (o `from_file("modelo.gguf",
+format="gguf")`).
 
 Opcionalmente, un modelo que ya sirve otro programa con la API de OpenAI se usa
 con `LanguageModel.from_openai("http://localhost:11434/v1", "nombre")`.
@@ -811,13 +798,9 @@ Las rutas que modifican el disco del servidor estan desactivadas por defecto:
 - `allow_download=True` con `{"repo", "convert": true}` (sin `filename`)
   descarga el repositorio completo con `download_huggingface_model`, lo
   convierte y lo guarda como grafo; acepta `revision`, `name` y `dtype`.
-- `allow_download=True` con `{"ollama": "deepseek-r1:7b"}` descarga del
-  registro de Ollama con `download_ollama` y lo convierte (`"convert": false`
-  guarda el GGUF); acepta `name` y `dtype`. `download_hosts` se compara con el
-  host del registro (`registry.ollama.ai`, o `hf.co` para
-  `hf.co/<usuario>/<repo>:<cuantizacion>`).
-- `allow_import=True` activa `POST /api/llm/import` (`{"path"}`; tambien un
-  `model.json` o su directorio) y `POST /api/llm/convert`
+- `allow_import=True` activa `POST /api/llm/import` (`{"path", "format"}`;
+  `format` opcional: `gguf`, `graph` o `ndjson`; tambien un `model.json` o su
+  directorio) y `POST /api/llm/convert`
   (`{"source", "name", "dtype"}`, con un id del almacen o una ruta del
   servidor), que corre como tarea consultable en `GET /api/llm/tasks?id=`.
 - `allow_delete=True` activa `POST /api/llm/delete` (`{"id"}`).

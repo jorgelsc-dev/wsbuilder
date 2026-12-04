@@ -80,7 +80,7 @@ src/wsbuilder/          paquete (layout src; setuptools package-dir "" = "src")
   ia_text.py ia_audio.py tokens UTF-8, vectores de texto y audio WAV PCM
   bpe.py                tokenizador BPE byte-level (Qwen2/Qwen3, Llama 3, GPT-2) y plantilla de chat Qwen3
   spm.py                tokenizador SentencePiece de GGUF (Gemma, Phi-3, Llama 2, Mistral), como llama.cpp
-  ollama.py             ollama_gguf_path (blob GGUF de `ollama pull`) y ollama_pull/ollama_manifest (descarga del registro OCI sin Ollama, también hf.co)
+  ollama.py             ollama_gguf_path: blob GGUF de un modelo de `ollama pull` (manifiesto + blobs)
   graph.py graph_convert.py  motor genérico de modelos (model.json + weights.ndjson) y conversores HF/GGUF
   accel.py _accel_kernels.c  aceleración del motor de grafo (python, native en C propio, process)
 tests/                  suite unittest ejecutada con pytest (test_*.py)
@@ -437,15 +437,15 @@ console_level="warning")` con `log(level, event, message="", exc=None,
 - Ollama (`ollama.py`): `ollama_gguf_path(name, models_dir=None, layers=False)`
   lee `manifests/<registro>/<espacio>/<modelo>/<tag>` y devuelve
   `blobs/sha256-<hex>` de la capa `application/vnd.ollama.image.model`
-  (valida nombre, digest y tamaño; capas que no sean el modelo pueden faltar);
-  no ejecuta Ollama. `ollama_pull(name, models_dir=None)` descarga del registro
-  (API OCI `/v2/.../manifests|blobs`, `_registry_base`; HTTP solo para
-  `localhost`/`127.0.0.1`) con SHA-256 por blob vía `download_file`, sin
-  proyectores ni adaptadores (`DEFAULT_PULL_LAYERS`), y escribe el manifiesto
-  al final; `ollama_manifest` lo lee. `ModelStore.download_ollama` descarga a
-  `<raíz>/.ollama`, convierte (generación desde la capa `params`) y borra los
-  blobs salvo `keep_gguf`; ruta HTTP `{"ollama": ...}` comprueba el host del
-  registro en `download_hosts`.
+  (valida nombre, digest y tamaño); no ejecuta Ollama.
+- Carga por formato: `LanguageModel.from_file(path, format=None)` con
+  `LOADABLE_FORMATS` (`gguf`, `graph`, `ndjson`; `_check_format` detecta y
+  rechaza con `ValueError`); `import_file(format=)` y `POST import`
+  `{"path", "format"}` igual. Un GGUF corre sin convertir: `GraphModel.load`
+  detecta la firma (`_is_gguf`) y usa `open_gguf` (`graph_convert.py`:
+  `_plan`/`_spec` compartidos con `convert_to_graph`, `_GGUFWeights` y
+  `_MappedTensor` leen del mmap con la interfaz de `ModelTensor`, `encoding`
+  `"raw"` que `accel` acepta como base64); `store.load` de un GGUF también.
 - Modelos de grafo (`graph.py`, `graph_convert.py`): `model.json`
   (`"format": "wsbuilder-graph"`, `config`, `weights` y `tokenizer` relativos sin
   `..`, `tokenizer.type` `bpe`/`sentencepiece` (`load_tokenizer`),
