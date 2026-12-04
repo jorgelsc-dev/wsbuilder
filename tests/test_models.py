@@ -14,7 +14,7 @@ from test_graph_gguf import (
     write_model_gguf,
     write_tekken_gguf,
 )
-from wsbuilder import GraphFormatError, ModelReader, ModelWriter, models
+from wsbuilder import GraphFormatError, LanguageModel, ModelReader, ModelStore, ModelWriter, models
 
 
 class TestModels(unittest.TestCase):
@@ -114,6 +114,31 @@ class TestModels(unittest.TestCase):
             self.assertEqual(again.tokenizer._pretokenizer_name, "tekken")
             self.assertEqual(graph.encode_chat(messages), ids)
             self.assertEqual(again.chat(messages, max_tokens=3, temperature=0), answer)
+
+    def test_a_saved_model_loads_by_format_and_in_the_store(self):
+        path, _cfg, _weights = write_deepseek_r1_gguf(self.path("r1.gguf"))
+        with models.import_gguf(path) as model:
+            answer = model.chat("hello", max_tokens=3, temperature=0)
+            saved = model.save(self.path("saved", "r1"))
+        llm = LanguageModel.from_file(saved, format="graph", temperature=0, max_tokens=3)
+        self.addCleanup(llm.close)
+        self.assertEqual(llm.chat("hello"), answer)
+        with self.assertRaisesRegex(ValueError, "not a gguf"):
+            LanguageModel.from_file(saved, format="gguf")
+        store = ModelStore(self.path("store"))
+        self.addCleanup(store.close)
+        for format in (None, "graph"):
+            with self.subTest(format=format):
+                record = store.import_file(saved, format=format, model_id=f"r1-{format or 'auto'}")
+                self.assertEqual(record.format, "graph")
+                self.assertTrue(store.verify(record.id))
+                bot = store.load(record.id, temperature=0, max_tokens=3)
+                self.assertEqual(bot.chat("hello"), answer)
+        # Any other .json file is not taken for a graph.
+        with open(self.path("other.json"), "w") as handle:
+            handle.write('{"format": "something-else"}')
+        with self.assertRaisesRegex(ValueError, "not a graph"):
+            LanguageModel.from_file(self.path("other.json"), format="graph")
 
 
 if __name__ == "__main__":

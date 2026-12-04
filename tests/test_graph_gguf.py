@@ -1,8 +1,9 @@
-"""GGUF models as Ollama ships them: K-quants, SentencePiece, Gemma, Phi-3, YaRN.
+"""GGUF models: K-quants, SentencePiece, Gemma, Phi-3, YaRN, MoE, DeepSeek-R1, Mistral.
 
 Each test writes a tiny random GGUF file the way llama.cpp's converter lays it
-out, converts it with :func:`convert_to_graph` and compares the logits of
-:class:`GraphModel` with an independent reference written here.
+out, loads it (directly, or converted with :func:`convert_to_graph`) and
+compares the logits of :class:`GraphModel` with an independent reference
+written here.
 """
 
 import json
@@ -485,7 +486,7 @@ class TestArchitectures(_Case):
         self.assertEqual(dense[0]["layers"], [0])
 
     def test_mixtral_with_one_tensor_per_expert(self):
-        """Early Mixtral GGUF files (Ollama's mixtral:8x7b) keep blk.N.ffn_gate.E.weight."""
+        """Early Mixtral 8x7B GGUF files keep blk.N.ffn_gate.E.weight."""
         cfg = base_cfg("llama", moe={"experts": 4, "top_k": 2, "inter": 8, "norm": True})
         tokenizer_kv, vocab = spm_metadata([])
         weights = make_weights(cfg, vocab)
@@ -660,7 +661,7 @@ DS_USER, DS_ASSISTANT = "<\uff5cUser\uff5c>", "<\uff5cAssistant\uff5c>"
 
 
 def write_deepseek_r1_gguf(path):
-    """A tiny Qwen2 GGUF with DeepSeek-R1's tokenizer, like Ollama's deepseek-r1:7b.
+    """A tiny Qwen2 GGUF with DeepSeek-R1's tokenizer, like the deepseek-r1 7B distill.
 
     Returns ``(path, cfg, weights)``.
     """
@@ -700,7 +701,7 @@ class TestDeepSeekR1DistillFromGGUF(_Case):
 
 
 class TestDeepSeekR1Distill(_Case):
-    """Ollama's deepseek-r1:7b: a Qwen2 GGUF with DeepSeek's tokenizer and template."""
+    """DeepSeek-R1-Distill-Qwen: a Qwen2 GGUF with DeepSeek's tokenizer and template."""
 
     def model(self):
         path, cfg, weights = write_deepseek_r1_gguf(self.path("r1.gguf"))
@@ -842,14 +843,11 @@ class TestMistralConverted(TestMistral):
     direct = False
 
 
-@unittest.skipUnless(os.environ.get("WSBUILDER_OLLAMA_MODELS"), "set WSBUILDER_OLLAMA_MODELS to "
-                     "an Ollama models directory with qwen3:0.6b")
-class TestRealOllamaModel(_Case):
+@unittest.skipUnless(os.environ.get("WSBUILDER_GGUF"), "set WSBUILDER_GGUF to a Qwen3 0.6B "
+                     "Q4_K_M .gguf file")
+class TestRealGGUFModel(_Case):
     def test_convert_and_generate_greedily(self):
-        from wsbuilder import ollama_gguf_path
-
-        blob = ollama_gguf_path("qwen3:0.6b", os.environ["WSBUILDER_OLLAMA_MODELS"])
-        model = self.convert(blob, max_context=64)
+        model = self.convert(os.environ["WSBUILDER_GGUF"], max_context=64)
         with ModelReader(self.path("out", "weights.ndjson")) as reader:
             self.assertIn("Q4_K", {reader.tensor(name).dtype for name in reader.names()})
         text = model.generate("The capital of France is", max_tokens=3, temperature=0)

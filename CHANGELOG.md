@@ -59,7 +59,8 @@ next pull request moves those entries under the new version heading.
   weights=)`, `import_weights(path)` and `Model.save(path)`, which writes
   `<path>.json`, `<path>.ndjson` and `<path>.tokenizer.json` tensor by tensor
   (quantized blocks byte for byte), so a GGUF can be saved in wsbuilder's
-  format and imported back.
+  format and imported back. That `.json` also loads with
+  `LanguageModel.from_file(..., format="graph")` and `ModelStore.import_file`.
 - Load a model by format and file: `LanguageModel.from_file(path, format=)`
   (`"gguf"`, `"graph"`, `"ndjson"`), `ModelStore.import_file(..., format=)`
   and `POST /api/llm/import` with `{"path", "format"}`. A `.gguf` file now
@@ -70,7 +71,7 @@ next pull request moves those entries under the new version heading.
   optional renormalisation, scale, router bias and shared expert) and GGUF
   conversion of `qwen2moe`, `qwen3moe` and Mixtral, with stacked experts split
   into one quantized matrix per expert.
-- DeepSeek-R1 distilled models (Ollama's `deepseek-r1` tags): the
+- DeepSeek-R1 distilled models (Qwen 1.5B/7B/14B/32B, Llama 8B/70B): the
   `deepseek-r1-qwen` pre-tokenizer and the `deepseek` chat template, chosen
   when the vocabulary has `<｜User｜>`/`<｜Assistant｜>`.
 - Mistral chat: the `mistral-v1`, `mistral-v3`, `mistral-v3-tekken`,
@@ -115,6 +116,20 @@ next pull request moves those entries under the new version heading.
 - `ollama_gguf_path(name, models_dir=None, layers=False)` finds the GGUF blob
   (and optionally the template and params layers) of a model pulled with
   Ollama.
+
+### Removed
+
+- Model sources other than a file: the LLM modules (experimental) now load a
+  model from a file in a given format (`.gguf`, `model.json` + `.ndjson`,
+  NDJSON) and nothing else. Removed `ollama_gguf_path` and the
+  `wsbuilder.ollama` module, the Hugging Face Hub helpers
+  (`huggingface_files`, `huggingface_url`, `DEFAULT_HF_ENDPOINT`,
+  `ModelStore.download_huggingface`, `ModelStore.download_huggingface_model`,
+  `POST /api/llm/download` with `"repo"`), and the conversion of Hugging Face
+  directories: `convert_to_graph` and `ModelStore.convert` take GGUF files
+  only. Migration: pass the `.gguf` file path (an Ollama blob is a plain GGUF
+  file), and download files with `ModelStore.download(url, sha256=...)`.
+  `wsbuilder.weights` still reads safetensors files.
 
 ### Changed
 

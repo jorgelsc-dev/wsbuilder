@@ -273,7 +273,7 @@ _PATTERN_NAMES = {QWEN2_PATTERN: "qwen2", LLAMA3_PATTERN: "llama3", GPT2_PATTERN
                   TEKKEN_PATTERN: "tekken"}
 _GGUF_PRE_NAMES = {
     "qwen2": "qwen2",
-    # DeepSeek-R1 distilled into Qwen2.5 (Ollama's deepseek-r1:1.5b/7b/14b/32b):
+    # DeepSeek-R1 distilled into Qwen2.5 (1.5B/7B/14B/32B):
     # llama.cpp splits it with the Qwen2 pattern.
     "deepseek-r1-qwen": "qwen2",
     "llama-bpe": "llama3",

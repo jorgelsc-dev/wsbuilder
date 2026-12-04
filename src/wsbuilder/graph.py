@@ -1011,7 +1011,7 @@ def _added_id(tokenizer, token):
 def _encode_deepseek(tokenizer, messages, system, enable_thinking):
     """DeepSeek-R1/V3: ``{system}<｜User｜>...<｜Assistant｜>...<｜end▁of▁sentence｜>``.
 
-    Like the official template (and Ollama's ``deepseek-r1``), system text
+    Like the official template, system text
     comes first without a marker, the reasoning before ``</think>`` of
     earlier assistant turns is dropped, and the prompt ends with
     ``<｜Assistant｜>``; ``enable_thinking=False`` appends an empty

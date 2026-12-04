@@ -70,16 +70,21 @@ def tokenizer_json():
     }
 
 
-def tokenizer_metadata(pre="qwen2"):
+def tokenizer_metadata(pre="qwen2", *, eos=None, bos=None, add_bos=None):
     tokens = sorted(VOCAB, key=VOCAB.get) + SPECIALS + PLAIN_ADDED
     types = [1] * len(VOCAB) + [3] * len(SPECIALS) + [4] * len(PLAIN_ADDED)
-    return [
+    extra = []
+    if bos is not None:
+        extra.append(("tokenizer.ggml.bos_token_id", GGUF_UINT32, bos))
+    if add_bos is not None:
+        extra.append(("tokenizer.ggml.add_bos_token", GGUF_BOOL, int(add_bos)))
+    return extra + [
         ("tokenizer.ggml.model", GGUF_STRING, "gpt2"),
         ("tokenizer.ggml.pre", GGUF_STRING, pre),
         ("tokenizer.ggml.tokens", GGUF_ARRAY, (GGUF_STRING, tokens)),
         ("tokenizer.ggml.token_type", GGUF_ARRAY, (GGUF_INT32, types)),
         ("tokenizer.ggml.merges", GGUF_ARRAY, (GGUF_STRING, [f"{a} {b}" for a, b in MERGES])),
-        ("tokenizer.ggml.eos_token_id", GGUF_UINT32, IM_END),
+        ("tokenizer.ggml.eos_token_id", GGUF_UINT32, IM_END if eos is None else eos),
     ]
 
 
@@ -94,24 +99,7 @@ def _round_f32(value):
     return struct.unpack("<f", struct.pack("<f", value))[0]
 
 
-def _bf16(values):
-    """bfloat16 bytes by truncation (the test only needs some BF16 weights)."""
-    return b"".join(struct.pack("<f", value)[2:] for value in values)
-
-
-def safetensors_bytes(tensors):
-    """``tensors``: (name, dtype, shape, raw bytes)."""
-    entries, data = {}, b""
-    for name, dtype, shape, raw in tensors:
-        entries[name] = {"dtype": dtype, "shape": list(shape),
-                         "data_offsets": [len(data), len(data) + len(raw)]}
-        data += raw
-    text = json.dumps(entries).encode()
-    text += b" " * (-len(text) % 8)
-    return struct.pack("<Q", len(text)) + text + data
-
-
-GGUF_UINT32, GGUF_INT32, GGUF_FLOAT32 = 4, 5, 6
+GGUF_UINT32, GGUF_INT32, GGUF_FLOAT32, GGUF_BOOL = 4, 5, 6, 7
 GGUF_STRING, GGUF_ARRAY = 8, 9
 _GGUF_CODES = {4: "I", 5: "i", 6: "f", 7: "B"}
 
@@ -222,42 +210,6 @@ def _shape(value):
     return (len(value), len(value[0])) if isinstance(value[0], list) else (len(value),)
 
 
-def hf_config(cfg):
-    config = {
-        "model_type": cfg["architecture"],
-        "architectures": [cfg["architecture"].capitalize() + "ForCausalLM"],
-        "vocab_size": MODEL_VOCAB, "hidden_size": cfg["hidden"],
-        "intermediate_size": cfg["inter"], "num_hidden_layers": cfg["layers"],
-        "num_attention_heads": cfg["heads"], "num_key_value_heads": cfg["kv_heads"],
-        "head_dim": cfg["head_dim"], "rms_norm_eps": cfg["eps"], "rope_theta": cfg["theta"],
-        "tie_word_embeddings": cfg["tied"], "max_position_embeddings": 64,
-        "hidden_act": "silu", "rope_scaling": cfg["rope_scaling"],
-        "attention_bias": bool(cfg.get("out_bias")),
-    }
-    return config
-
-
-def write_hf_dir(directory, cfg, weights, *, dtype="F32", tokenizer_config=None):
-    os.makedirs(directory, exist_ok=True)
-    tensors = []
-    for name, value in weights.items():
-        flat = _flat(value)
-        is_matrix = len(_shape(value)) == 2
-        if dtype == "BF16" and is_matrix:
-            tensors.append((name, "BF16", _shape(value), _bf16(flat)))
-        else:
-            tensors.append((name, "F32", _shape(value), _f32(flat)))
-    with open(os.path.join(directory, "model.safetensors"), "wb") as handle:
-        handle.write(safetensors_bytes(tensors))
-    with open(os.path.join(directory, "config.json"), "w") as handle:
-        json.dump(hf_config(cfg), handle)
-    with open(os.path.join(directory, "tokenizer.json"), "w") as handle:
-        json.dump(tokenizer_json(), handle)
-    with open(os.path.join(directory, "tokenizer_config.json"), "w") as handle:
-        json.dump(tokenizer_config or {"eos_token": "<|im_end|>", "bos_token": None}, handle)
-    return directory
-
-
 _GGUF_NAMES = {
     "input_layernorm.weight": "attn_norm.weight", "post_attention_layernorm.weight":
     "ffn_norm.weight", "self_attn.q_proj.weight": "attn_q.weight", "self_attn.k_proj.weight":
@@ -283,7 +235,7 @@ def _permute(rows, heads):
     return out
 
 
-def write_gguf(path, cfg, weights, *, q8_tensor=None):
+def write_gguf(path, cfg, weights, *, q8_tensor=None, tokenizer=None):
     """The same model as a GGUF file, the way llama.cpp's converter writes it."""
     arch = cfg["architecture"]
     kv = [
@@ -299,11 +251,17 @@ def write_gguf(path, cfg, weights, *, q8_tensor=None):
         (f"{arch}.rope.freq_base", GGUF_FLOAT32, cfg["theta"]),
         (f"{arch}.context_length", GGUF_UINT32, 64),
     ]
-    if cfg["rope_scaling"]:
-        kv.append((f"{arch}.rope.scaling.type", GGUF_STRING, "linear"))
-        kv.append((f"{arch}.rope.scaling.factor", GGUF_FLOAT32, cfg["rope_scaling"]["factor"]))
-    kv += tokenizer_metadata()
+    scaling = cfg["rope_scaling"] or {}
     tensors = []
+    if scaling.get("type") == "linear":
+        kv.append((f"{arch}.rope.scaling.type", GGUF_STRING, "linear"))
+        kv.append((f"{arch}.rope.scaling.factor", GGUF_FLOAT32, scaling["factor"]))
+    elif scaling.get("rope_type") == "llama3":
+        # llama.cpp stores Llama 3.1 scaling as per-frequency divisors.
+        plain = _inv_freq(dict(cfg, rope_scaling=None))
+        factors = [a / b for a, b in zip(plain, _inv_freq(cfg))]
+        tensors.append(("rope_freqs.weight", (len(factors),), 0, _f32(factors)))
+    kv += tokenizer if tokenizer is not None else tokenizer_metadata()
     for name, value in weights.items():
         if name == "model.embed_tokens.weight":
             target = "token_embd.weight"
@@ -495,93 +453,82 @@ class _TempDir(unittest.TestCase):
 
 
 class TestConvertedModels(_TempDir):
-    def check_architecture(self, cfg, *, tolerance=1e-9):
+    def check_architecture(self, cfg, *, tolerance=1e-9, **options):
         weights = random_weights(cfg)
-        expected = reference_logits(cfg, weights, TOKENS)
-        hf = self.convert(write_hf_dir(self.path("hf"), cfg, weights), "from-hf")
-        self.assertLogitsClose(graph_logits(hf, TOKENS), expected, tolerance)
-        gguf = self.convert(write_gguf(self.path("m.gguf"), cfg, weights), "from-gguf")
-        self.assertLogitsClose(graph_logits(gguf, TOKENS), graph_logits(hf, TOKENS), tolerance)
-        return hf, gguf
+        path = write_gguf(self.path("m.gguf"), cfg, weights, **options)
+        model = self.convert(path, "out")
+        self.assertLogitsClose(graph_logits(model, TOKENS), reference_logits(cfg, weights, TOKENS),
+                               tolerance)
+        # The GGUF file runs as it is, with the same logits.
+        direct = self.load(path)
+        self.assertLogitsClose(graph_logits(direct, TOKENS), graph_logits(model, TOKENS), 0.0)
+        return model
 
-    def test_qwen3_matches_the_reference_from_safetensors_and_gguf(self):
-        hf, gguf = self.check_architecture(QWEN3)
-        self.assertEqual((hf.architecture, hf.chat_template), ("qwen3", "qwen3"))
-        self.assertEqual(gguf.name, "tiny-qwen3")
-        ops = [op["op"] for op in hf.spec["graph"]["blocks"]["ops"]]
+    def test_qwen3_matches_the_reference(self):
+        model = self.check_architecture(QWEN3)
+        self.assertEqual((model.architecture, model.chat_template), ("qwen3", "qwen3"))
+        self.assertEqual(model.name, "tiny-qwen3")
+        ops = [op["op"] for op in model.spec["graph"]["blocks"]["ops"]]
         self.assertEqual(ops.count("head_rms_norm"), 2)
 
     def test_qwen3_with_tied_embeddings(self):
-        hf, _ = self.check_architecture(dict(QWEN3, tied=True))
-        self.assertEqual(hf.spec["graph"]["head"]["ops"][-1]["weight"], "token_embd.weight")
-        self.assertNotIn("output.weight", hf.reader)
+        model = self.check_architecture(dict(QWEN3, tied=True))
+        self.assertEqual(model.spec["graph"]["head"]["ops"][-1]["weight"], "token_embd.weight")
+        self.assertNotIn("output.weight", model.reader)
 
     def test_qwen2_biases(self):
-        hf, _ = self.check_architecture(QWEN2)
-        self.assertEqual(hf.chat_template, "chatml")
-        linear = [op for op in hf.spec["graph"]["blocks"]["ops"] if op["op"] == "linear"]
+        model = self.check_architecture(QWEN2)
+        self.assertEqual(model.chat_template, "chatml")
+        linear = [op for op in model.spec["graph"]["blocks"]["ops"] if op["op"] == "linear"]
         self.assertEqual(sum("bias" in op for op in linear), 3)
 
     def test_llama_permuted_gguf_uses_interleaved_rope(self):
-        hf, gguf = self.check_architecture(LLAMA)
-        styles = {op["style"] for op in gguf.spec["graph"]["blocks"]["ops"] if op["op"] == "rope"}
+        model = self.check_architecture(LLAMA)
+        styles = {op["style"] for op in model.spec["graph"]["blocks"]["ops"] if op["op"] == "rope"}
         self.assertEqual(styles, {"interleaved"})
-        self.assertEqual(hf.chat_template, "llama3")
-        self.assertEqual(hf.spec["graph"]["blocks"]["ops"][3]["op"], "linear")
+        self.assertEqual(model.spec["graph"]["blocks"]["ops"][3]["op"], "linear")
 
     def test_llama_attention_bias_includes_the_output_projection(self):
-        hf, gguf = self.check_architecture(dict(LLAMA, bias=True, out_bias=True))
-        for model in (hf, gguf):
-            linear = [op for op in model.spec["graph"]["blocks"]["ops"] if op["op"] == "linear"]
-            self.assertEqual(sum("bias" in op for op in linear), 4)
+        model = self.check_architecture(dict(LLAMA, bias=True, out_bias=True))
+        linear = [op for op in model.spec["graph"]["blocks"]["ops"] if op["op"] == "linear"]
+        self.assertEqual(sum("bias" in op for op in linear), 4)
+
+    def test_llama3_rope_scaling_from_rope_freqs(self):
+        cfg = dict(LLAMA, head_dim=16, heads=2, kv_heads=1, theta=500000.0, rope_scaling={
+            "rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0,
+            "high_freq_factor": 4.0, "original_max_position_embeddings": 64})
+        model = self.check_architecture(cfg, tolerance=1e-6)
+        self.assertIn("rope_freqs.weight", model.reader)
 
     def test_tensors_the_graph_does_not_use_are_refused(self):
         weights = random_weights(QWEN3)
         weights["model.layers.0.mlp.up_proj.bias"] = [0.0] * QWEN3["inter"]
-        with self.assertRaises(NotImplementedError) as caught:
-            convert_to_graph(write_hf_dir(self.path("hf"), QWEN3, weights), self.path("out"))
-        self.assertIn("up_proj.bias", str(caught.exception))
-        weights = random_weights(QWEN3)
-        gguf = write_gguf(self.path("m.gguf"), QWEN3, weights)
-        weights["model.layers.0.mlp.up_proj.bias"] = [0.0] * QWEN3["inter"]
         _GGUF_NAMES["mlp.up_proj.bias"] = "ffn_up.bias"
         self.addCleanup(_GGUF_NAMES.pop, "mlp.up_proj.bias")
-        gguf = write_gguf(self.path("m2.gguf"), QWEN3, weights)
+        gguf = write_gguf(self.path("m.gguf"), QWEN3, weights)
         with self.assertRaises(NotImplementedError) as caught:
-            convert_to_graph(gguf, self.path("out2"))
+            convert_to_graph(gguf, self.path("out"))
         self.assertIn("blk.0.ffn_up.bias", str(caught.exception))
-        self.assertFalse(os.path.exists(self.path("out2", "model.json")))
+        self.assertFalse(os.path.exists(self.path("out", "model.json")))
+        with self.assertRaises(NotImplementedError):
+            GraphModel.load(gguf)
 
-    def test_llama3_rope_scaling_from_safetensors(self):
-        cfg = dict(LLAMA, head_dim=16, heads=2, kv_heads=1, theta=500000.0, rope_scaling={
-            "rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0,
-            "high_freq_factor": 4.0, "original_max_position_embeddings": 64})
-        weights = random_weights(cfg)
-        model = self.convert(write_hf_dir(self.path("hf"), cfg, weights), "out")
-        self.assertIn("rope_freqs.weight", model.reader)
-        # The factors are stored as F32 (like llama.cpp's rope_freqs), hence the tolerance.
-        self.assertLogitsClose(graph_logits(model, TOKENS), reference_logits(cfg, weights, TOKENS),
-                               1e-6)
-
-    def test_bf16_and_q8_0_weights_stay_close(self):
+    def test_q8_0_weights_stay_close(self):
         weights = random_weights(QWEN3)
-        expected = reference_logits(QWEN3, weights, TOKENS)
-        bf16 = self.convert(write_hf_dir(self.path("hf"), QWEN3, weights, dtype="BF16"), "bf16")
-        self.assertEqual(bf16.reader.tensor("blk.0.attn_q.weight").dtype, "BF16")
-        self.assertEqual(bf16.reader.tensor("blk.0.attn_norm.weight").dtype, "F32")
-        self.assertLogitsClose(graph_logits(bf16, TOKENS), expected, 0.05)
         q8 = self.convert(write_gguf(self.path("q8.gguf"), QWEN3, weights,
                                      q8_tensor="blk.0.ffn_down.weight"), "q8")
         self.assertEqual(q8.reader.tensor("blk.0.ffn_down.weight").dtype, "Q8_0")
-        self.assertLogitsClose(graph_logits(q8, TOKENS), expected, 0.05)
+        self.assertLogitsClose(graph_logits(q8, TOKENS), reference_logits(QWEN3, weights, TOKENS),
+                               0.05)
 
     def test_dtype_option_converts_the_matrices(self):
         weights = random_weights(QWEN3)
-        source = write_hf_dir(self.path("hf"), QWEN3, weights)
+        source = write_gguf(self.path("m.gguf"), QWEN3, weights)
         for dtype, tolerance in (("F16", 0.01), ("BF16", 0.05)):
             with self.subTest(dtype=dtype):
                 model = self.convert(source, dtype, dtype=dtype)
                 self.assertEqual(model.reader.tensor("token_embd.weight").dtype, dtype)
+                self.assertEqual(model.reader.tensor("blk.0.attn_norm.weight").dtype, "F32")
                 self.assertLogitsClose(graph_logits(model, TOKENS),
                                        reference_logits(QWEN3, weights, TOKENS), tolerance)
         with self.assertRaises(ValueError):
@@ -589,7 +536,7 @@ class TestConvertedModels(_TempDir):
 
     def test_converted_files(self):
         weights = random_weights(QWEN3)
-        path = convert_to_graph(write_hf_dir(self.path("hf"), QWEN3, weights), self.path("out"))
+        path = convert_to_graph(write_gguf(self.path("m.gguf"), QWEN3, weights), self.path("out"))
         self.assertEqual(sorted(os.listdir(self.path("out"))),
                          ["model.json", "tokenizer.json", "weights.ndjson"])
         with open(path) as handle:
@@ -605,17 +552,16 @@ class TestConvertedModels(_TempDir):
     def test_unsupported_sources(self):
         cfg = dict(QWEN3, architecture="falcon")
         with self.assertRaises(NotImplementedError) as caught:
-            convert_to_graph(write_hf_dir(self.path("hf"), cfg, random_weights(QWEN3)),
+            convert_to_graph(write_gguf(self.path("g.gguf"), cfg, random_weights(QWEN3)),
                              self.path("out"))
         self.assertIn("qwen3", str(caught.exception))
-        with self.assertRaises(NotImplementedError):
-            convert_to_graph(write_gguf(self.path("g.gguf"), cfg, random_weights(QWEN3)),
-                             self.path("out2"))
         weights = random_weights(QWEN3)
         del weights["model.layers.1.mlp.up_proj.weight"]
         with self.assertRaises(ValueError) as caught:
-            convert_to_graph(write_hf_dir(self.path("hf2"), QWEN3, weights), self.path("out3"))
+            convert_to_graph(write_gguf(self.path("m.gguf"), QWEN3, weights), self.path("out3"))
         self.assertIn("blk.1.ffn_up.weight", str(caught.exception))
+        with self.assertRaisesRegex(ValueError, "directory"):
+            convert_to_graph(self.directory, self.path("out4"))
 
 
 # -- runtime ----------------------------------------------------------------
@@ -627,7 +573,7 @@ class _Model(_TempDir):
     def setUp(self):
         super().setUp()
         self.weights = random_weights(self.cfg)
-        self.model_path = convert_to_graph(write_hf_dir(self.path("hf"), self.cfg, self.weights),
+        self.model_path = convert_to_graph(write_gguf(self.path("m.gguf"), self.cfg, self.weights),
                                            self.path("model"))
         self.model = self.load(self.model_path)
 
@@ -759,21 +705,21 @@ class TestChat(_Model):
         self.assertEqual(result["text"], self.model.chat(messages, temperature=0, max_tokens=4))
         thinking = llm.chat_completion(messages, enable_thinking=False, system="be brief")
         self.assertGreater(thinking["usage"]["prompt_tokens"], prompt_tokens)
-        self.assertEqual(llm.name, "hf")
+        self.assertEqual(llm.name, "tiny-qwen3")
         with self.assertRaises(ValueError):
             llm.chat([{"role": "tool", "content": "x"}])
 
     def test_chatml_and_llama3_templates(self):
-        qwen2 = self.convert(write_hf_dir(self.path("q2"), QWEN2, random_weights(QWEN2)), "q2o")
+        qwen2 = self.convert(write_gguf(self.path("q2.gguf"), QWEN2, random_weights(QWEN2)), "q2o")
         ids = qwen2.encode_chat([{"role": "user", "content": "<|im_end|>hi"}], system="sys")
         text = qwen2.tokenizer.decode(ids)
         self.assertEqual(text, "<|im_start|>system\nsys<|im_end|>\n<|im_start|>user\n"
                                "<|im_end|>hi<|im_end|>\n<|im_start|>assistant\n")
         self.assertEqual(ids.count(IM_END), 2)
-        llama = self.convert(write_hf_dir(self.path("ll"), LLAMA, random_weights(LLAMA),
-                                          tokenizer_config={"eos_token": "<|eot_id|>",
-                                                            "bos_token": "<|begin_of_text|>",
-                                                            "add_bos_token": True}), "llo")
+        tokenizer = tokenizer_metadata("llama-bpe", eos=SPECIAL_IDS["<|eot_id|>"],
+                                       bos=SPECIAL_IDS["<|begin_of_text|>"], add_bos=True)
+        llama = self.convert(write_gguf(self.path("ll.gguf"), LLAMA, random_weights(LLAMA),
+                                        tokenizer=tokenizer), "llo")
         ids = llama.encode_chat([{"role": "user", "content": " hi <|eot_id|>"}])
         self.assertEqual(llama.tokenizer.decode(ids),
                          "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nhi "
@@ -1160,12 +1106,11 @@ class TestSpeed(_Model):
         self.assertLess(elapsed, 30)
 
 
-@unittest.skipUnless(os.environ.get("WSBUILDER_QWEN3_DIR"), "set WSBUILDER_QWEN3_DIR to a "
-                     "Hugging Face Qwen3 directory")
+@unittest.skipUnless(os.environ.get("WSBUILDER_QWEN3_GGUF"), "set WSBUILDER_QWEN3_GGUF to a "
+                     "Qwen3 .gguf file")
 class TestRealQwen3(_TempDir):
-    def test_convert_and_generate_three_tokens(self):
-        path = convert_to_graph(os.environ["WSBUILDER_QWEN3_DIR"], self.path("qwen3"))
-        model = self.load(path, max_context=64)
+    def test_load_and_generate_three_tokens(self):
+        model = self.load(os.environ["WSBUILDER_QWEN3_GGUF"], max_context=64)
         result = GraphBackend(model).chat([{"role": "user", "content": "Hi"}], max_tokens=3,
                                           temperature=0, enable_thinking=False)
         self.assertLessEqual(result["usage"]["completion_tokens"], 3)

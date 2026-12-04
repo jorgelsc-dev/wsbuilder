@@ -1,25 +1,24 @@
-"""Convert Hugging Face and GGUF models to the wsbuilder graph format.
+"""Load GGUF files as wsbuilder graph models.
 
-:func:`convert_to_graph` reads a Hugging Face model directory
-(``config.json``, ``model.safetensors`` or ``model.safetensors.index.json``,
-``tokenizer.json``) or a GGUF file and writes ``model.json``,
-``weights.ndjson`` and ``tokenizer.json`` for :class:`~wsbuilder.graph.GraphModel`.
+:func:`open_gguf` reads a GGUF file and returns the graph (``model.json``
+dict), the tokenizer and a weights reader over the memory-mapped tensors:
+:meth:`GraphModel.load` and :func:`wsbuilder.models.import_gguf` run it
+that way. :func:`convert_to_graph` writes the same model as ``model.json``,
+``weights.ndjson`` and ``tokenizer.json`` (what
+:meth:`wsbuilder.models.Model.save` does too).
 
 Each supported architecture is a function that builds the graph JSON from a
-few hyperparameters (:data:`ARCHITECTURES`); tensors are renamed to the GGUF
-names (``token_embd.weight``, ``blk.{i}.attn_q.weight``...) whatever the
-source, and copied byte for byte when the dtype does not change.
+few hyperparameters of the GGUF metadata (:data:`ARCHITECTURES`); tensors
+keep their GGUF names (``token_embd.weight``, ``blk.{i}.attn_q.weight``...)
+and are copied byte for byte when the dtype does not change, every ggml
+block type the runtime reads (K-quants included) as it is. Byte-level BPE
+and SentencePiece vocabularies
+(:class:`~wsbuilder.spm.SentencePieceTokenizer`) are both supported.
 
-GGUF files (llama.cpp's and Ollama's blobs) also bring Gemma 1/2/3 and Phi-3,
-SentencePiece tokenizers (:class:`~wsbuilder.spm.SentencePieceTokenizer`) and
-every ggml block type the runtime reads (K-quants included), copied as they are.
-
-Rotary embeddings: Hugging Face checkpoints rotate pairs ``(i, i + d/2)``
-(``rotate_half``, style ``neox``). llama.cpp's converter permutes the Q and
-K rows of **llama** models so that GGUF files rotate neighbouring pairs
-``(2i, 2i + 1)``: those graphs use the ``interleaved`` style and keep the
-permuted weights. Qwen2/Qwen3 GGUF files are not permuted (llama.cpp runs
-them with its NEOX rope), so they use ``neox`` like Hugging Face.
+Rotary embeddings: the Q and K rows of **llama** GGUF files are permuted so
+that they rotate neighbouring pairs ``(2i, 2i + 1)``: those graphs use the
+``interleaved`` style. Qwen2/Qwen3 and the others rotate pairs
+``(i, i + d/2)`` (style ``neox``).
 """
 
 import array
@@ -39,46 +38,10 @@ __all__ = ["ARCHITECTURES", "convert_to_graph", "open_gguf"]
 _TARGET_DTYPES = ("F32", "F16", "BF16")
 #: Dtypes the graph runtime reads as they are (:mod:`wsbuilder.ndjson_model`, :mod:`wsbuilder.accel`).
 _KEPT_DTYPES = ("F32", "F16", "BF16", *_BLOCK_DTYPES)
-#: Tensor name prefixes of the vision parts of multimodal GGUF files (Ollama's
-#: Gemma 3 and others): text generation does not use them.
+#: Tensor name prefixes of the vision parts of multimodal GGUF files
+#: (Gemma 3 and others): text generation does not use them.
 _VISION_PREFIXES = ("v.", "mm.")
 _LITTLE = sys.byteorder == "little"
-
-# Hugging Face name -> GGUF name ({i} is the block number).
-_HF_BLOCK_NAMES = {
-    "input_layernorm.weight": "attn_norm.weight",
-    "self_attn.q_proj.weight": "attn_q.weight",
-    "self_attn.q_proj.bias": "attn_q.bias",
-    "self_attn.k_proj.weight": "attn_k.weight",
-    "self_attn.k_proj.bias": "attn_k.bias",
-    "self_attn.v_proj.weight": "attn_v.weight",
-    "self_attn.v_proj.bias": "attn_v.bias",
-    "self_attn.o_proj.weight": "attn_output.weight",
-    "self_attn.o_proj.bias": "attn_output.bias",
-    "self_attn.q_norm.weight": "attn_q_norm.weight",
-    "self_attn.k_norm.weight": "attn_k_norm.weight",
-    "post_attention_layernorm.weight": "ffn_norm.weight",
-    "mlp.gate_proj.weight": "ffn_gate.weight",
-    "mlp.up_proj.weight": "ffn_up.weight",
-    "mlp.down_proj.weight": "ffn_down.weight",
-}
-_HF_GLOBAL_NAMES = {
-    "model.embed_tokens.weight": "token_embd.weight",
-    "model.norm.weight": "output_norm.weight",
-    "lm_head.weight": "output.weight",
-}
-
-
-def _hf_to_gguf_name(name):
-    if name in _HF_GLOBAL_NAMES:
-        return _HF_GLOBAL_NAMES[name]
-    parts = name.split(".", 3)
-    if len(parts) == 4 and parts[:2] == ["model", "layers"] and parts[2].isdigit():
-        suffix = _HF_BLOCK_NAMES.get(parts[3])
-        if suffix is not None:
-            return f"blk.{parts[2]}.{suffix}"
-    return None
-
 
 # -- architectures ---------------------------------------------------------
 
@@ -285,8 +248,6 @@ ARCHITECTURES = {
     "qwen2moe": (_qwen2, "chatml", "neox"),
     "qwen3moe": (_qwen3, "qwen3", "neox"),
 }
-#: Architectures converted from GGUF files only (not from Hugging Face directories).
-_GGUF_ONLY = frozenset(("gemma", "gemma2", "gemma3", "phi3", "qwen2moe", "qwen3moe"))
 #: Whether the router weights of the chosen experts are renormalised, as
 #: llama.cpp hard-codes it per architecture (``expert_weights_norm`` overrides).
 _MOE_NORM_TOPK = {"qwen2moe": False}
@@ -314,97 +275,8 @@ def _positive_float(value, what):
     return float(value)
 
 
-def _llama3_freq_factors(scaling, theta, rotary_dim):
-    """llama 3.1 RoPE scaling as per-frequency divisors (like llama.cpp's rope_freqs)."""
-    factor = _positive_float(scaling.get("factor"), "rope_scaling.factor")
-    low = _positive_float(scaling.get("low_freq_factor", 1.0), "rope_scaling.low_freq_factor")
-    high = _positive_float(scaling.get("high_freq_factor", 4.0),
-                           "rope_scaling.high_freq_factor")
-    original = _positive_int(scaling.get("original_max_position_embeddings", 8192),
-                             "rope_scaling.original_max_position_embeddings")
-    if high <= low:
-        raise ValueError("rope_scaling.high_freq_factor must be larger than low_freq_factor")
-    low_wavelen = original / low
-    high_wavelen = original / high
-    factors = []
-    for index in range(rotary_dim // 2):
-        wavelen = 2 * math.pi / theta ** (-2.0 * index / rotary_dim)
-        if wavelen < high_wavelen:
-            factors.append(1.0)
-        elif wavelen > low_wavelen:
-            factors.append(factor)
-        else:
-            smooth = (original / wavelen - low) / (high - low)
-            factors.append(1.0 / ((1 - smooth) / factor + smooth))
-    return factors
-
-
-def _hf_params(config):
-    architecture = config.get("model_type")
-    if architecture not in ARCHITECTURES:
-        raise _unsupported(architecture)
-    if architecture in _GGUF_ONLY:
-        raise NotImplementedError(f"{architecture} models convert from GGUF files only")
-    if config.get("hidden_act", "silu") != "silu":
-        raise NotImplementedError(f"hidden_act {config.get('hidden_act')!r} is not supported")
-    if config.get("mlp_bias"):
-        raise NotImplementedError("MLP biases are not supported")
-    hidden = _positive_int(config.get("hidden_size"), "hidden_size")
-    heads = _positive_int(config.get("num_attention_heads"), "num_attention_heads")
-    head_dim = config.get("head_dim") or hidden // heads
-    rope_parameters = config.get("rope_parameters") or {}
-    theta = rope_parameters.get("rope_theta", config.get("rope_theta", 10000.0))
-    scaling = config.get("rope_scaling") or (
-        rope_parameters if rope_parameters.get("rope_type", "default") != "default" else None)
-    p = {
-        "architecture": architecture,
-        "hidden": hidden,
-        "layers": _positive_int(config.get("num_hidden_layers"), "num_hidden_layers"),
-        "heads": heads,
-        "kv_heads": _positive_int(config.get("num_key_value_heads") or heads,
-                                  "num_key_value_heads"),
-        "head_dim": _positive_int(head_dim, "head_dim"),
-        "eps": _positive_float(config.get("rms_norm_eps", 1e-6), "rms_norm_eps"),
-        "theta": _positive_float(theta, "rope_theta"),
-        "tied": bool(config.get("tie_word_embeddings", False)),
-        "context": config.get("max_position_embeddings"),
-        "rope_style": "neox",
-    }
-    p["rotary_dim"] = int(p["head_dim"] * config.get("partial_rotary_factor", 1.0))
-    if scaling:
-        kind = scaling.get("rope_type", scaling.get("type"))
-        if kind == "linear":
-            p["rope_scaling"] = {"type": "linear",
-                                 "factor": _positive_float(scaling.get("factor"),
-                                                           "rope_scaling.factor")}
-        elif kind == "llama3":
-            p["freq_factors"] = _llama3_freq_factors(scaling, p["theta"], p["rotary_dim"])
-        elif kind == "yarn":
-            p["rope_scaling"] = _yarn_scaling(
-                scaling.get("factor"),
-                scaling.get("original_max_position_embeddings")
-                or config.get("max_position_embeddings"),
-                beta_fast=scaling.get("beta_fast", 32.0), beta_slow=scaling.get("beta_slow", 1.0),
-                attn_factor=scaling.get("attention_factor"))
-        elif kind not in (None, "default"):
-            raise NotImplementedError(f"RoPE scaling {kind!r} is not supported")
-    if architecture == "mistral" and config.get("sliding_window"):
-        p["sliding_window"] = _positive_int(config["sliding_window"], "sliding_window")
-    if architecture == "qwen2" and config.get("use_sliding_window"):
-        raise NotImplementedError("Qwen2 sliding-window attention is not supported")
-    if architecture == "llama" and config.get("attention_bias"):
-        p["bias"] = True
-    return p
-
-
-def _yarn_scaling(factor, original, *, beta_fast=32.0, beta_slow=1.0, ext_factor=1.0,
-                  attn_factor=None):
-    """The graph's ``yarn`` rope scaling (llama.cpp ``rope_yarn``, Hugging Face ``yarn``).
-
-    Hugging Face's ``attention_factor`` replaces the whole ``0.1 * ln(factor) + 1``
-    multiplier; llama.cpp's ``attn_factor`` multiplies it. Both arrive here as
-    the llama.cpp value.
-    """
+def _yarn_scaling(factor, original, *, beta_fast=32.0, beta_slow=1.0, ext_factor=1.0):
+    """The graph's ``yarn`` rope scaling (llama.cpp ``rope_yarn``)."""
     scaling = {"type": "yarn", "factor": _positive_float(factor, "rope_scaling.factor"),
                "original_context": _positive_int(original, "rope_scaling.original_context")}
     for key, value in (("beta_fast", beta_fast), ("beta_slow", beta_slow)):
@@ -412,11 +284,6 @@ def _yarn_scaling(factor, original, *, beta_fast=32.0, beta_slow=1.0, ext_factor
             scaling[key] = _positive_float(value, f"rope_scaling.{key}")
     if ext_factor != 1.0:
         scaling["ext_factor"] = float(ext_factor)
-    if attn_factor is not None:
-        default = 1.0 + 0.1 * math.log(scaling["factor"])
-        value = _positive_float(attn_factor, "rope_scaling.attention_factor") / default
-        if value != 1.0:
-            scaling["attn_factor"] = value
     return scaling
 
 
@@ -718,82 +585,11 @@ def _target_dtype(tensor, dtype):
 # -- sources ---------------------------------------------------------------
 
 
-def _read_json(path):
-    with open(path, "rb") as handle:
-        return json.loads(handle.read().decode("utf-8"))
-
-
 def _ids(value):
     if value is None:
         return []
     values = value if isinstance(value, list) else [value]
     return [item for item in values if type(item) is int and item >= 0]
-
-
-def _adds_bos(tokenizer_data, bos_token_id):
-    """Whether a tokenizer.json post-processor puts the BOS token first (Llama 3)."""
-    def visit(processor):
-        if not isinstance(processor, dict):
-            return False
-        if processor.get("type") == "Sequence":
-            return any(visit(item) for item in processor.get("processors") or ())
-        if processor.get("type") == "TemplateProcessing":
-            single = processor.get("single") or []
-            first = single[0] if single else {}
-            special = first.get("SpecialToken") if isinstance(first, dict) else None
-            tokens = processor.get("special_tokens") or {}
-            if isinstance(special, dict) and special.get("id") in tokens:
-                return bos_token_id in (tokens[special["id"]].get("ids") or [])
-        return False
-    return visit(tokenizer_data.get("post_processor"))
-
-
-def _from_hf_dir(source):
-    from .bpe import BPETokenizer
-    from .weights import open_weights
-
-    config = _read_json(os.path.join(source, "config.json"))
-    params = _hf_params(config)
-    index = os.path.join(source, "model.safetensors.index.json")
-    single = os.path.join(source, "model.safetensors")
-    weights_path = index if os.path.exists(index) else single
-    if not os.path.exists(weights_path):
-        raise FileNotFoundError(f"{source!r} has no model.safetensors or "
-                                f"model.safetensors.index.json")
-    tokenizer = BPETokenizer.from_pretrained_dir(source)
-    tokenizer_data = _read_json(os.path.join(source, "tokenizer.json"))
-    generation = {}
-    generation_path = os.path.join(source, "generation_config.json")
-    if os.path.exists(generation_path):
-        generation = _read_json(generation_path)
-    reader = open_weights(weights_path)
-    tensors = {}
-    for name in reader.names():
-        target = _hf_to_gguf_name(name)
-        if target is not None:
-            tensors[target] = name
-        elif not name.endswith("rotary_emb.inv_freq"):
-            reader.close()
-            raise NotImplementedError(f"tensor {name!r} has no place in the "
-                                      f"{params['architecture']} graph")
-    if "blk.0.attn_q.bias" in tensors:
-        params["bias"] = True
-    if "blk.0.attn_output.bias" in tensors:
-        params["out_bias"] = True
-    eos = _ids(tokenizer.eos_token_id) + _ids(config.get("eos_token_id"))
-    eos += _ids(generation.get("eos_token_id"))
-    add_bos = tokenizer.add_bos_token or (
-        tokenizer.bos_token_id is not None and _adds_bos(tokenizer_data, tokenizer.bos_token_id))
-    defaults = {}
-    for key, target in (("temperature", "temperature"), ("top_k", "top_k"), ("top_p", "top_p"),
-                        ("repetition_penalty", "repeat_penalty")):
-        if generation.get("do_sample", True) and isinstance(generation.get(key), (int, float)):
-            defaults[target] = generation[key]
-    return {
-        "params": params, "reader": reader, "tensors": tensors, "tokenizer": tokenizer,
-        "tokenizer_type": "bpe", "tokenizer_json": tokenizer_data, "eos": eos, "add_bos": add_bos, "generation": defaults,
-        "name": os.path.basename(os.path.normpath(source)),
-    }
 
 
 def _gguf_tokenizer(metadata):
@@ -955,10 +751,10 @@ def _spec(loaded, graph, name):
 def convert_to_graph(source, out_dir, *, dtype=None, name=None):
     """Convert a model to ``out_dir/model.json`` (plus weights and tokenizer); returns its path.
 
-    ``source`` is a Hugging Face model directory or a GGUF file of a supported
-    architecture (:data:`ARCHITECTURES`; others raise ``NotImplementedError``).
-    A GGUF file does not need converting to run: :meth:`GraphModel.load`
-    opens it directly (:func:`open_gguf`).
+    ``source`` is a GGUF file of a supported architecture
+    (:data:`ARCHITECTURES`; others raise ``NotImplementedError``). A GGUF
+    file does not need converting to run: :meth:`GraphModel.load` opens it
+    directly (:func:`open_gguf`).
     ``dtype`` (``"F32"``, ``"F16"`` or ``"BF16"``) converts the matrices; by
     default they keep their dtype when the runtime can read it (F32, F16,
     BF16, the ggml blocks Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and the K-quants Q2_K
@@ -974,19 +770,15 @@ def convert_to_graph(source, out_dir, *, dtype=None, name=None):
     if dtype is not None and dtype not in _TARGET_DTYPES:
         raise ValueError(f"dtype must be None or one of {_TARGET_DTYPES}")
     source = os.fspath(source)
-    loaded = _from_hf_dir(source) if os.path.isdir(source) else _from_gguf(source)
+    if os.path.isdir(source):
+        raise ValueError(f"{source!r} is a directory; give a .gguf file")
+    loaded = _from_gguf(source)
     reader = loaded["reader"]
     try:
         params = loaded["params"]
         graph, used, experts = _plan(loaded)
         writer = ModelWriter(architecture=params["architecture"], name=name or loaded["name"])
         for tensor_name in used:
-            if tensor_name == "rope_freqs.weight" and isinstance(params.get("freq_factors"),
-                                                                  list):
-                factors = params["freq_factors"]
-                writer.add_tensor_bytes(tensor_name, _float_bytes(factors, "F32"),
-                                        shape=(len(factors),), dtype="F32")
-                continue
             if tensor_name in experts:
                 tensor, index = _stacked(loaded, experts, tensor_name)
                 target = dtype or (tensor.dtype if tensor.dtype in _KEPT_DTYPES else "F32")

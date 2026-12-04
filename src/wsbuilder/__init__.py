@@ -103,8 +103,6 @@ from .llm import (
     ModelStore,
     OpenAICompatibleBackend,
     download_file,
-    huggingface_files,
-    huggingface_url,
     install_llm,
 )
 from .logs import NDJSONLog, install_logs
@@ -119,7 +117,6 @@ from .ndjson_model import (
     is_model_file,
     read_model_header,
 )
-from .ollama import ollama_gguf_path
 from .orm import (
     SQL,
     BlobField,
@@ -372,14 +369,11 @@ __all__ = [
     "GraphFormatError",
     "GraphModel",
     "convert_to_graph",
-    "ollama_gguf_path",
     "SentencePieceTokenizer",
     "ModelRecord",
     "ModelStore",
     "OpenAICompatibleBackend",
     "download_file",
-    "huggingface_files",
-    "huggingface_url",
     "install_llm",
     "GGUFReader",
     "SafetensorsReader",

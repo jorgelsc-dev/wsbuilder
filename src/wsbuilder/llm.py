@@ -9,15 +9,14 @@ with them:
 * :class:`ModelStore` keeps models in one directory, each with a JSON
   manifest (name, format, size, SHA-256, source and a metadata summary read
   from the files). Models can be imported from disk, downloaded, converted,
-  exported and removed. wsbuilder NDJSON model files and graph models are
-  accepted, and so are safetensors and GGUF weight files (read with
-  :mod:`wsbuilder.weights`), which can be stored and inspected, and GGUF
-  files of a supported architecture converted to graphs
-  (:meth:`ModelStore.convert`, :meth:`ModelStore.download_huggingface_model`).
-* :func:`download_file` and :func:`huggingface_files` fetch models from any
-  HTTPS URL or from the Hugging Face Hub: resumable, size-limited, verified
-  against the SHA-256 the Hub publishes, and never leaking a token across a
-  redirect to another host.
+  exported and removed. wsbuilder NDJSON model files, graph models and GGUF
+  files are accepted and run as they are (``LOADABLE_FORMATS``); a GGUF file
+  can also be stored as a graph (:meth:`ModelStore.convert`). Safetensors
+  weight files can be stored and inspected (read with
+  :mod:`wsbuilder.weights`) but not run.
+* :func:`download_file` fetches a model file from an HTTPS URL: resumable,
+  size-limited, verified against a SHA-256 when given, and never leaking a
+  token across a redirect to another host.
 * :class:`LanguageModel` runs a model through a backend. Stored models run
   natively in this process with :class:`~wsbuilder.ia_lm.NativeBackend`
   (wsbuilder's own pure-Python language model, architecture
@@ -46,7 +45,6 @@ from .ndjson_model import ModelFormatError, ModelReader, is_model_file
 from .weights import detect_weights_format, open_weights
 
 __all__ = [
-    "DEFAULT_HF_ENDPOINT",
     "DEFAULT_TRAIN_LIMITS",
     "LOADABLE_FORMATS",
     "DownloadError",
@@ -57,24 +55,16 @@ __all__ = [
     "default_model_root",
     "detect_model_format",
     "download_file",
-    "huggingface_files",
-    "huggingface_url",
     "install_llm",
     "summarize_model_file",
 ]
 
-DEFAULT_HF_ENDPOINT = "https://huggingface.co"
 #: Downloads larger than this are refused unless the caller raises the limit.
 DEFAULT_MAX_DOWNLOAD_BYTES = 200 * 1024**3
 _CHUNK = 1024 * 1024
 _MANIFEST = "manifest.json"
 _SAFE_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
-_GIT_OID = re.compile(r"^[0-9a-f]{40}$")
-#: Files of a Hugging Face repository that a graph conversion reads.
-_HF_CONFIG_FILES = ("config.json", "tokenizer.json")
-_HF_OPTIONAL_FILES = ("generation_config.json", "tokenizer_config.json")
-_HF_SHARD = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,200}\.safetensors$")
 
 
 class DownloadError(OSError):
@@ -105,14 +95,30 @@ def detect_model_format(path):
 
 
 #: Formats a model file can be given as: a ``.gguf`` file, a graph
-#: (``model.json`` or its directory) and the wsbuilder NDJSON format.
+#: (``model.json``, any ``.json`` graph spec such as the one
+#: :meth:`wsbuilder.models.Model.save` writes, or its directory) and the
+#: wsbuilder NDJSON format.
 LOADABLE_FORMATS = ("gguf", "graph", "ndjson")
+_GRAPH_SPEC_MARK = re.compile(rb'"format"\s*:\s*"wsbuilder-graph"')
+
+
+def _is_graph_path(path):
+    """A directory, ``model.json`` or a ``.json`` file whose first bytes name the graph format.
+
+    Only a quick look: the spec is fully validated when it is read.
+    """
+    path = os.fspath(path)
+    if os.path.isdir(path) or os.path.basename(path) == _GRAPH_SPEC:
+        return True
+    if not path.lower().endswith(".json") or not os.path.isfile(path):
+        return False
+    with open(path, "rb") as handle:
+        return _GRAPH_SPEC_MARK.search(handle.read(4096)) is not None
 
 
 def _path_format(path):
-    """The format of a model path: ``"graph"`` for ``model.json`` or a directory."""
-    path = os.fspath(path)
-    if os.path.isdir(path) or os.path.basename(path) == _GRAPH_SPEC:
+    """The format of a model path: ``"graph"`` for a graph spec or its directory."""
+    if _is_graph_path(path):
         return "graph"
     return detect_model_format(path)
 
@@ -275,15 +281,6 @@ def _summarize_graph(directory):
     return summary, sum(info["size"] for info in files.values()), files[_GRAPH_SPEC]["sha256"]
 
 
-def _git_blob_sha1(path):
-    """The git object id of a file (what the Hub lists for files outside LFS)."""
-    digest = hashlib.sha1(f"blob {os.path.getsize(path)}\0".encode(), usedforsecurity=False)
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(_CHUNK), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 # -- downloads --------------------------------------------------------------
 
 
@@ -421,66 +418,6 @@ def download_file(
         raise DownloadError(f"SHA-256 mismatch: expected {expected}, got {actual}")
     os.replace(partial, destination)
     return actual
-
-
-def huggingface_url(repo, filename, *, revision="main", endpoint=None):
-    """The download URL of ``filename`` in a Hub model repository."""
-    endpoint = (endpoint or os.environ.get("HF_ENDPOINT") or DEFAULT_HF_ENDPOINT).rstrip("/")
-    repo = str(repo).strip("/")
-    if repo.count("/") != 1 or ".." in repo:
-        raise ValueError("repo must look like 'owner/name'")
-    quoted = urllib.parse.quote(str(filename).lstrip("/"))
-    return f"{endpoint}/{repo}/resolve/{urllib.parse.quote(str(revision), safe='')}/{quoted}"
-
-
-def huggingface_files(repo, *, revision="main", endpoint=None, token=None, timeout=30.0, suffix=None,
-                      allow_http=False):
-    """Files in a Hub model repository: ``[{"path", "size", "sha256"}, ...]``.
-
-    ``sha256`` is the LFS object id the Hub publishes for large files (every
-    model weight file); pass it to :func:`download_file` to verify the bytes.
-    Small files kept outside LFS (``config.json``...) have ``sha256`` None
-    and, when the Hub lists it, their git blob id as ``oid`` (SHA-1 of
-    ``b"blob <size>\\0" + content``). ``suffix`` filters by extension, e.g.
-    ``".ndjson"``.
-    """
-    endpoint = (endpoint or os.environ.get("HF_ENDPOINT") or DEFAULT_HF_ENDPOINT).rstrip("/")
-    repo = str(repo).strip("/")
-    if repo.count("/") != 1 or ".." in repo:
-        raise ValueError("repo must look like 'owner/name'")
-    url = f"{endpoint}/api/models/{repo}/tree/{urllib.parse.quote(str(revision), safe='')}?recursive=true"
-    _check_url(url, allow_http)
-    headers = {"User-Agent": "wsbuilder-llm", "Accept": "application/json"}
-    token = token or os.environ.get("HF_TOKEN")
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    try:
-        with _opener().open(urllib.request.Request(url, headers=headers), timeout=timeout) as response:
-            entries = json.loads(response.read(32 * 1024 * 1024).decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        exc.close()
-        raise DownloadError(f"listing {repo} failed: HTTP {exc.code}") from exc
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        raise DownloadError(f"listing {repo} failed: {exc}") from exc
-    files = []
-    for entry in entries if isinstance(entries, list) else []:
-        if not isinstance(entry, dict) or entry.get("type") != "file":
-            continue
-        path = str(entry.get("path", ""))
-        if suffix and not path.lower().endswith(str(suffix).lower()):
-            continue
-        lfs = entry.get("lfs") if isinstance(entry.get("lfs"), dict) else {}
-        oid = str(lfs.get("oid") or "").lower()
-        git_oid = str(entry.get("oid") or "").lower()
-        files.append(
-            {
-                "path": path,
-                "size": int(lfs.get("size") or entry.get("size") or 0),
-                "sha256": oid if _SHA256.match(oid) else None,
-                "oid": git_oid if _GIT_OID.match(git_oid) else None,
-            }
-        )
-    return files
 
 
 # -- the store --------------------------------------------------------------
@@ -707,7 +644,7 @@ class ModelStore:
         if format is not None:
             _check_format(path, format)
         source = os.path.abspath(os.fspath(path))
-        if os.path.isdir(source) or os.path.basename(source) == _GRAPH_SPEC:
+        if _is_graph_path(source):
             return self.import_graph(source, name=name, model_id=model_id, move=move)
         if not os.path.isfile(source):
             raise FileNotFoundError(source)
@@ -754,35 +691,6 @@ class ModelStore:
             if os.path.exists(staged):
                 os.unlink(staged)
             raise
-
-    def download_huggingface(self, repo, filename, *, revision="main", name=None, model_id=None,
-                             token=None, endpoint=None, sha256=None, verify=True, **options):
-        """Download ``filename`` from a Hub repository, verified by SHA-256.
-
-        With ``verify`` (the default) the expected SHA-256 is taken from the
-        Hub's file listing when not given, and a mismatch deletes the file.
-        """
-        token = token or os.environ.get("HF_TOKEN")
-        allow_http = options.get("allow_http", False)
-        if verify and sha256 is None:
-            listing = huggingface_files(
-                repo, revision=revision, endpoint=endpoint, token=token, allow_http=allow_http
-            )
-            match = next((entry for entry in listing if entry["path"] == filename), None)
-            if match is None:
-                raise DownloadError(f"{filename!r} is not in {repo}@{revision}")
-            sha256 = match["sha256"]
-            if sha256 is None:
-                raise DownloadError(f"the Hub publishes no SHA-256 for {filename!r}; pass verify=False")
-        url = huggingface_url(repo, filename, revision=revision, endpoint=endpoint)
-        record = self.download(
-            url, name=name or f"{repo.split('/')[-1]}/{os.path.basename(filename)}",
-            model_id=model_id, filename=os.path.basename(filename), sha256=sha256, token=token,
-            **options,
-        )
-        record.source = f"hf:{repo}@{revision}/{filename}"
-        self._write_manifest(record)
-        return record
 
     # -- graph models --------------------------------------------------
 
@@ -836,12 +744,9 @@ class ModelStore:
     def convert(self, source, *, name=None, model_id=None, dtype=None):
         """Convert a model to the graph format and store it; returns the new record.
 
-        ``source`` is the id of a stored GGUF model, or a local path: a
-        Hugging Face model directory (``config.json``, safetensors,
-        ``tokenizer.json``) or a ``.gguf`` file. A string that names a stored
-        model is taken as an id first. A stored safetensors file cannot be
-        converted on its own (it has no ``config.json`` or tokenizer):
-        convert its Hugging Face directory instead. ``dtype`` is passed to
+        ``source`` is the id of a stored GGUF model or the path of a ``.gguf``
+        file; a string that names a stored model is taken as an id first.
+        ``dtype`` is passed to
         :func:`~wsbuilder.graph_convert.convert_to_graph`; an architecture it
         does not support raises its ``NotImplementedError``.
         """
@@ -850,19 +755,16 @@ class ModelStore:
             record = self.get(source)
             if record.format == "graph":
                 raise ValueError(f"{record.id!r} is already a graph model")
-            if record.format == "safetensors":
-                raise ValueError(
-                    f"{record.id!r} is a lone safetensors file without config.json or "
-                    f"tokenizer.json; convert the Hugging Face model directory instead"
-                )
             if record.format != "gguf":
                 raise ValueError(f"{record.id!r} ({record.format}) cannot be converted; "
-                                 f"only GGUF files and Hugging Face directories can")
+                                 f"only GGUF files can")
             path, origin, label = record.path, record.id, record.name
         else:
             path = os.path.abspath(os.fspath(source))
             if not os.path.exists(path):
                 raise FileNotFoundError(path)
+            if detect_model_format(path) != "gguf":
+                raise ValueError(f"{path!r} is not a GGUF file")
             origin = path
         return self._convert_path(path, name=name, model_id=model_id, dtype=dtype,
                                   source=f"convert:{origin}", graph_name=name or label)
@@ -877,107 +779,6 @@ class ModelStore:
         except BaseException:
             shutil.rmtree(staged_dir, ignore_errors=True)
             raise
-
-    def download_huggingface_model(self, repo, *, revision="main", name=None, model_id=None,
-                                   token=None, endpoint=None, dtype=None, verify=True,
-                                   allow_http=False, progress=None, cancel_event=None,
-                                   timeout=60.0, max_bytes=DEFAULT_MAX_DOWNLOAD_BYTES):
-        """Download a Hugging Face model repository, convert it and store it as a graph.
-
-        Only what the conversion reads is fetched: ``config.json``,
-        ``tokenizer.json``, ``generation_config.json`` and
-        ``tokenizer_config.json`` when present, and ``model.safetensors`` or
-        ``model.safetensors.index.json`` with its shards. Every file is
-        checked against the Hub's listing: LFS files by their SHA-256, the
-        others by their git blob id; a file without either is refused unless
-        ``verify=False``. ``max_bytes`` caps the whole download and
-        ``progress(done, total)`` reports bytes over all files. The download
-        goes to a temporary directory under the store, deleted at the end
-        whatever happens.
-        """
-        token = token or os.environ.get("HF_TOKEN")
-        listing = huggingface_files(repo, revision=revision, endpoint=endpoint, token=token,
-                                    allow_http=allow_http)
-        by_path = {entry["path"]: entry for entry in listing}
-        for required in _HF_CONFIG_FILES:
-            if required not in by_path:
-                raise DownloadError(f"{repo}@{revision} has no {required}")
-        if "model.safetensors.index.json" in by_path:
-            weights = ["model.safetensors.index.json"]
-        elif "model.safetensors" in by_path:
-            weights = ["model.safetensors"]
-        else:
-            raise DownloadError(f"{repo}@{revision} has no model.safetensors or "
-                                f"model.safetensors.index.json")
-        wanted = list(_HF_CONFIG_FILES) + [f for f in _HF_OPTIONAL_FILES if f in by_path] + weights
-        state = {"done": 0, "total": sum(by_path[f]["size"] for f in wanted)}
-        download_dir = self._staging_dir("hf")
-
-        def fetch(filename):
-            if cancel_event is not None and cancel_event.is_set():
-                raise DownloadError("download cancelled")
-            entry = by_path[filename]
-            sha256 = entry["sha256"] if verify else None
-            if verify and sha256 is None and entry.get("oid") is None:
-                raise DownloadError(f"the Hub publishes no checksum for {filename!r}; "
-                                    f"pass verify=False")
-            start = state["done"]
-            remaining = max_bytes - start
-            if remaining <= 0 or entry["size"] > remaining:
-                raise DownloadError(f"the model exceeds max_bytes={max_bytes}")
-
-            def report(done, _total):
-                state["done"] = start + done
-                if progress is not None:
-                    progress(state["done"], state["total"])
-
-            target = os.path.join(download_dir, filename)
-            download_file(
-                huggingface_url(repo, filename, revision=revision, endpoint=endpoint), target,
-                sha256=sha256, token=token, progress=report, timeout=timeout,
-                max_bytes=remaining, allow_http=allow_http, cancel_event=cancel_event,
-            )
-            if verify and sha256 is None and _git_blob_sha1(target) != entry["oid"]:
-                os.unlink(target)
-                raise DownloadError(f"checksum mismatch for {filename!r}")
-            state["done"] = start + os.path.getsize(target)
-            return target
-
-        try:
-            for filename in wanted:
-                fetch(filename)
-            if weights[0].endswith(".index.json"):
-                shards = self._hf_shards(os.path.join(download_dir, weights[0]), by_path)
-                state["total"] += sum(by_path[shard]["size"] for shard in shards)
-                for shard in shards:
-                    fetch(shard)
-            if cancel_event is not None and cancel_event.is_set():
-                raise DownloadError("download cancelled")
-            label = name or repo.split("/")[-1]
-            return self._convert_path(download_dir, name=name, model_id=model_id, dtype=dtype,
-                                      source=f"hf:{repo}@{revision}", graph_name=label)
-        finally:
-            shutil.rmtree(download_dir, ignore_errors=True)
-
-    @staticmethod
-    def _hf_shards(index_path, by_path):
-        """The shard files of a ``model.safetensors.index.json``, checked against the listing."""
-        with open(index_path, "rb") as handle:
-            try:
-                index = json.loads(handle.read(64 * 1024 * 1024).decode("utf-8"))
-            except (UnicodeDecodeError, ValueError) as exc:
-                raise DownloadError("model.safetensors.index.json is not valid JSON") from exc
-        weight_map = index.get("weight_map") if isinstance(index, dict) else None
-        if not isinstance(weight_map, dict) or not weight_map:
-            raise DownloadError("model.safetensors.index.json has no weight_map")
-        shards = []
-        for shard in dict.fromkeys(weight_map.values()):
-            if not isinstance(shard, str) or not _HF_SHARD.match(shard) or ".." in shard:
-                raise DownloadError(f"refusing shard file name {shard!r}")
-            if shard not in by_path:
-                raise DownloadError(f"shard {shard!r} is not in the repository")
-            shards.append(shard)
-        return shards
 
     # -- other operations ----------------------------------------------
 
@@ -1436,15 +1237,16 @@ def install_llm(app, store=None, *, prefix="/api/llm", models=None, allow_downlo
     (``{"model", "messages", "stream"}``; streaming answers as NDJSON),
     ``POST generate``, and when allowed ``POST download``, ``POST import``,
     ``POST convert``, ``POST delete``, ``POST train`` and ``GET tasks?id=``.
-    ``import`` also takes a graph ``model.json`` or its directory; ``convert``
-    (``{"source", "name", "dtype"}``, with ``allow_import``) and ``download``
-    with ``{"repo", "convert": true}`` (a whole Hub repository, see
-    :meth:`ModelStore.download_huggingface_model`) run as tasks. With ``openai_path`` (``"/v1"``),
+    ``import`` (``{"path", "format", "name"}``) takes a ``.gguf`` file, a graph
+    ``model.json`` or its directory, or an NDJSON model; ``download``
+    (``{"url", "sha256", "name"}``, HTTPS only) and ``convert``
+    (``{"source", "name", "dtype"}``: a GGUF stored as a graph, with
+    ``allow_import``) run as tasks. With ``openai_path`` (``"/v1"``),
     ``POST /v1/chat/completions`` and ``GET /v1/models`` speak the OpenAI API
     so existing clients can point at the app.
 
     ``models`` maps extra names to ready :class:`LanguageModel` objects (for
-    example one backed by Ollama). Downloading, importing, deleting and
+    example one backed by an OpenAI-compatible server). Downloading, importing, deleting and
     training change the server's disk (and training uses its CPU), so they
     are off by default; ``download_hosts`` limits downloads to the listed
     hosts and ``train_limits`` overrides the caps in ``DEFAULT_TRAIN_LIMITS``. Protect these routes with
@@ -1549,22 +1351,7 @@ def install_llm(app, store=None, *, prefix="/api/llm", models=None, allow_downlo
                 payload = body_of(request)
             except ValueError as exc:
                 return error(400, str(exc))
-            whole_repo = bool(payload.get("repo") and payload.get("convert"))
-            if whole_repo and payload.get("filename"):
-                return error(400, "convert downloads a whole repository; omit filename")
-            try:
-                if payload.get("repo"):
-                    url = huggingface_url(
-                        payload["repo"],
-                        "config.json" if whole_repo else str(payload.get("filename") or ""),
-                        revision=str(payload.get("revision") or "main"))
-                else:
-                    url = str(payload.get("url") or "")
-            except ValueError as exc:
-                return error(400, str(exc))
-            dtype = payload.get("dtype")
-            if dtype is not None and not isinstance(dtype, str):
-                return error(400, "dtype must be a string")
+            url = str(payload.get("url") or "")
             host = (urllib.parse.urlsplit(url).hostname or "").lower()
             if hosts and host not in hosts:
                 return error(403, f"downloads from {host or 'that URL'} are not allowed")
@@ -1577,23 +1364,10 @@ def install_llm(app, store=None, *, prefix="/api/llm", models=None, allow_downlo
                     progress["done"], progress["total"] = done, total
                     handle.metadata["progress"] = dict(progress)
 
-                if whole_repo:
-                    record = store.download_huggingface_model(
-                        payload["repo"], revision=str(payload.get("revision") or "main"),
-                        name=payload.get("name"), dtype=dtype, progress=report,
-                        cancel_event=handle.cancel_event,
-                    )
-                elif payload.get("repo"):
-                    record = store.download_huggingface(
-                        payload["repo"], str(payload.get("filename")),
-                        revision=str(payload.get("revision") or "main"), name=payload.get("name"),
-                        progress=report, cancel_event=handle.cancel_event,
-                    )
-                else:
-                    record = store.download(
-                        url, name=payload.get("name"), sha256=payload.get("sha256"),
-                        progress=report, cancel_event=handle.cancel_event,
-                    )
+                record = store.download(
+                    url, name=payload.get("name"), sha256=payload.get("sha256"),
+                    progress=report, cancel_event=handle.cancel_event,
+                )
                 return record.to_dict()
 
             task = app.tasks.spawn(job, name="llm-download", group="llm", pass_handle=True,

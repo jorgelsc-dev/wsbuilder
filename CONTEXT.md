@@ -81,8 +81,7 @@ src/wsbuilder/          paquete (layout src; setuptools package-dir "" = "src")
   bpe.py                tokenizador BPE byte-level (Qwen2/Qwen3, Llama 3, GPT-2) y plantilla de chat Qwen3
   spm.py                tokenizador SentencePiece de GGUF (Gemma, Phi-3, Llama 2, Mistral), como llama.cpp
   models.py             import_gguf/import_model/import_weights y Model.save (.json + .ndjson)
-  ollama.py             ollama_gguf_path: blob GGUF de un modelo de `ollama pull` (manifiesto + blobs)
-  graph.py graph_convert.py  motor genérico de modelos (model.json + weights.ndjson) y conversores HF/GGUF
+  graph.py graph_convert.py  motor genérico de modelos (model.json + weights.ndjson) y carga de GGUF
   accel.py _accel_kernels.c  aceleración del motor de grafo (python, native en C propio, process)
 tests/                  suite unittest ejecutada con pytest (test_*.py)
 docs/ + mkdocs.yml      sitio MkDocs (docs/reference, docs/help, stylesheets, assets)
@@ -113,7 +112,7 @@ tests, a `tests/`; los de docs, a `docs/`.
 | HTTP/3 y WebSocket sobre HTTP/3 | `http3.py`, `http3_server.py`, `http3_websocket.py`, `qpack.py` | `test_http3.py`, `test_http3_server.py`, `test_http3_streaming.py`, `test_http3_streaming_udp.py` | `http-versions.md` |
 | Transporte QUIC | `quic/` | `test_quic_protocol.py`, `test_quic_crypto.py`, `test_quic_tls.py`, `test_quic_recovery.py`, `test_quic_address.py` | `http-versions.md` |
 | Cliente QUIC/HTTP/3 y mTLS en QUIC | `quic/client.py`, `quic/tls.py`, `http3_client.py` | `test_quic_client.py` | `rpc.md` |
-| Modelos de lenguaje, motor nativo y de grafo, aceleración, formato NDJSON, lectores de pesos y tokenizador BPE | `llm.py`, `ia_lm.py`, `graph.py`, `graph_convert.py`, `accel.py`, `_accel_kernels.c`, `ndjson_model.py`, `weights.py`, `bpe.py`, `spm.py`, `ollama.py`, `models.py`, `ia.py` (`NeuralNetwork.save`/`load`) | `test_llm.py`, `test_models.py`, `test_ia_lm.py`, `test_graph.py`, `test_graph_gguf.py`, `test_accel.py`, `test_ndjson_model.py`, `test_weights.py`, `test_quants.py`, `test_bpe.py`, `test_ollama.py` | `llm.md`, `ia.md` |
+| Modelos de lenguaje, motor nativo y de grafo, aceleración, formato NDJSON, lectores de pesos y tokenizador BPE | `llm.py`, `ia_lm.py`, `graph.py`, `graph_convert.py`, `accel.py`, `_accel_kernels.c`, `ndjson_model.py`, `weights.py`, `bpe.py`, `spm.py`, `models.py`, `ia.py` (`NeuralNetwork.save`/`load`) | `test_llm.py`, `test_models.py`, `test_ia_lm.py`, `test_graph.py`, `test_graph_gguf.py`, `test_accel.py`, `test_ndjson_model.py`, `test_weights.py`, `test_quants.py`, `test_bpe.py` | `llm.md`, `ia.md` |
 | RPC entre servicios y codec CBOR | `rpc.py`, `codec.py`, `app.py` (`App.rpc`) | `test_rpc.py`, `test_codec.py`, `test_optional_extras.py` | `rpc.md` |
 | WebSocket y frames | `ws.py` | `test_ws.py`, `test_server.py` | `websocket.md` |
 | SQLite, ORM y réplicas | `orm.py`, `db_replicas.py` | `test_orm.py`, `test_orm_replicas.py` | `data-orm.md`, `persistence.md` |
@@ -370,16 +369,14 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   (`require_known_format=False` guarda otros como `unknown`). Grafos:
   `import_graph(path)` (json o directorio; copia solo lo referenciado, rechaza
   rutas fuera, symlinks que escapan y nombres reservados; registro atómico con un
-  `os.replace` del staging), `import_file` delega en él, `convert(source,
-  dtype=)` (id GGUF del store o ruta HF/GGUF) y
-  `download_huggingface_model(repo)` (solo config, tokenizador y safetensors con
-  índice y shards; verifica SHA-256 de LFS o el `oid` git de los no LFS, que
-  `huggingface_files` también devuelve; convierte y registra). `load` de un
-  grafo usa `LanguageModel.from_graph` (`accel`, `max_context`); un GGUF/
-  safetensors sin convertir lanza `NotImplementedError` sugiriendo `convert`.
+  `os.replace` del staging), `import_file` delega en él y `convert(source,
+  dtype=)` (id de un GGUF del store o ruta de un `.gguf`; otro formato
+  `ValueError`). `load` de un grafo o de un GGUF usa
+  `LanguageModel.from_graph` (`accel`, `max_context`); un safetensors lanza
+  `NotImplementedError`. Solo se carga desde ficheros: no hay descargas de
+  Hugging Face ni de Ollama, ni conversión de directorios HF.
   `verify` comprueba todos los archivos y `export` copia el directorio. Métodos:
-  `import_file`, `download`, `download_huggingface` (SHA-256 del listado del
-  Hub), `list`, `get`, `open` (`ModelReader`, o el lector de `weights.py` para
+  `import_file`, `download` (URL https, `sha256=`), `list`, `get`, `open` (`ModelReader`, o el lector de `weights.py` para
   safetensors/GGUF), `load_network` (`NeuralNetwork`), `export`, `verify`,
   `rename`, `remove`, `add` (guarda un `ByteLanguageModel`/`NeuralNetwork`),
   `load` (cachea un `LanguageModel` por id: los `wsbuilder.bytelm` corren con
@@ -435,10 +432,6 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   `add_space_prefix`, unión por mayor score, fallback `<0xXX>`); `to_json`
   propio (`wsbuilder-sentencepiece`). Misma interfaz que `BPETokenizer` para el
   grafo (`encode(split_added_tokens=)`, `special_tokens`, `stream_decoder`).
-- Ollama (`ollama.py`): `ollama_gguf_path(name, models_dir=None, layers=False)`
-  lee `manifests/<registro>/<espacio>/<modelo>/<tag>` y devuelve
-  `blobs/sha256-<hex>` de la capa `application/vnd.ollama.image.model`
-  (valida nombre, digest y tamaño); no ejecuta Ollama.
 - `models.py`: `import_gguf`, `import_model(json, weights=)`, `import_weights` y
   `Model` (`save(path)` escribe `.json`, `.ndjson` y `.tokenizer.json`; `graph()`
   crea el `GraphModel` perezoso; `_spec_tokenizer` de `graph.py`).
@@ -470,8 +463,8 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   `generate`/`stream`/`chat`/`stream_chat`/`encode_chat` (sin inyección de
   control), `GraphBackend` (interfaz de `NativeBackend`) y
   `LanguageModel.from_graph`. `convert_to_graph(source, out_dir, dtype=None)`
-  convierte un directorio HF o un GGUF de qwen3, qwen2, llama o mistral, y GGUF
-  de gemma/gemma2/gemma3/phi3/qwen2moe/qwen3moe (`ARCHITECTURES`, `_GGUF_ONLY`;
+  guarda un GGUF (solo ficheros; un directorio lanza `ValueError`) de qwen3,
+  qwen2, llama, mistral, gemma/gemma2/gemma3, phi3 y qwen2moe/qwen3moe (`ARCHITECTURES`;
   Mixtral es `llama` con expertos, `_moe_params`); los expertos 3-D
   `ffn_*_exps` se parten en `blk.N.ffn_*_exps.E.weight` (`_ExpertSource`). Un
   vocabulario con `<｜User｜>` usa la plantilla `deepseek` (R1 destilados); el
