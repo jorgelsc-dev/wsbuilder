@@ -406,16 +406,47 @@ class TestStoreLoader(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             store.load(record.id)
 
-    def test_weight_files_cannot_be_run_yet(self):
+    def test_safetensors_cannot_be_run_and_incomplete_gguf_is_refused(self):
         directory = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
         store = ModelStore(os.path.join(directory, "models"))
         self.addCleanup(store.close)
-        for name, data in (("m.gguf", _gguf_bytes()), ("m.safetensors", _safetensors_bytes())):
-            record = store.import_file(_write(directory, name, data))
-            with self.assertRaises(NotImplementedError) as caught:
-                store.load(record.id)
-            self.assertIn(record.format, str(caught.exception))
+        record = store.import_file(_write(directory, "m.safetensors", _safetensors_bytes()))
+        with self.assertRaises(NotImplementedError) as caught:
+            store.load(record.id)
+        self.assertIn("safetensors", str(caught.exception))
+        # A GGUF without the metadata of a language model cannot run.
+        record = store.import_file(_write(directory, "m.gguf", _gguf_bytes()))
+        with self.assertRaises(ValueError):
+            store.load(record.id)
+
+    def test_pick_the_format_give_the_file_and_load_it(self):
+        from test_graph_gguf import DS_EOS, write_deepseek_r1_gguf
+
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        path, _cfg, _weights = write_deepseek_r1_gguf(os.path.join(directory, "r1.gguf"))
+        model = LanguageModel.from_file(path, format="gguf", temperature=0)
+        self.addCleanup(model.close)
+        self.assertIsInstance(model.chat([{"role": "user", "content": "hello"}],
+                                         max_tokens=2), str)
+        self.assertEqual(LanguageModel.from_file(path).backend.model.chat_template, "deepseek")
+        with self.assertRaisesRegex(ValueError, "not a ndjson model"):
+            LanguageModel.from_file(path, format="ndjson")
+        with self.assertRaisesRegex(ValueError, "unknown format"):
+            LanguageModel.from_file(path, format="onnx")
+        store = ModelStore(os.path.join(directory, "models"))
+        self.addCleanup(store.close)
+        record = store.import_file(path, format="gguf")
+        self.assertEqual(record.format, "gguf")
+        loaded = store.load(record.id, accel="python")
+        self.assertIn(DS_EOS, loaded.backend.model.tokenizer.decode(
+            [loaded.backend.model.tokenizer.token_to_id(DS_EOS)]))
+        self.assertEqual(store.list()[0].format, "gguf")
+        # The GGUF file runs as it is: nothing converted next to it.
+        self.assertEqual(sorted(os.listdir(record.directory)), ["manifest.json", "r1.gguf"])
+        with self.assertRaisesRegex(ValueError, "not a graph model"):
+            store.import_file(path, format="graph")
 
     def test_a_loader_runs_stored_models_and_is_cached_and_unloaded(self):
         directory = tempfile.mkdtemp()
@@ -616,6 +647,9 @@ class TestInstallLlm(unittest.TestCase):
         status, _type, body = self.call("POST", "/api/llm/import", {"path": path})
         self.assertEqual((status, json.loads(body)["id"]), (201, "another"))
         self.assertEqual(self.call("POST", "/api/llm/import", {"path": "/no/such/file"})[0], 400)
+        for fmt in ("gguf", "onnx", 3):
+            self.assertEqual(self.call("POST", "/api/llm/import",
+                                       {"path": path, "format": fmt})[0], 400, fmt)
         self.assertEqual(json.loads(self.call("POST", "/api/llm/delete", {"id": "another"})[2]),
                          {"deleted": "another"})
         self.assertEqual(self.call("POST", "/api/llm/delete", {"id": "another"})[0], 404)

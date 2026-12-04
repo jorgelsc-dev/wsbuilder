@@ -21,6 +21,7 @@ from test_graph import (
     GGUF_UINT32,
     _round_f32,
     gguf_bytes,
+    quantize_q8_0,
 )
 from test_quants import TYPE_IDS, random_blocks, reference
 from wsbuilder import GraphModel, ModelReader, SentencePieceTokenizer, convert_to_graph
@@ -117,7 +118,22 @@ def make_weights(cfg, vocab, seed=3):
             w[p + "ffn_up.weight"] = matrix(cfg["inter"], hidden)
         w[p + "attn_output.weight"] = matrix(hidden, q_size)
         w[p + "ffn_down.weight"] = matrix(hidden, cfg["inter"])
-        if cfg["architecture"] in ("qwen3", "gemma3"):
+        moe = cfg.get("moe")
+        if moe and layer not in moe.get("dense", ()):
+            for name in ("ffn_gate", "ffn_up", "ffn_down"):
+                del w[p + name + ".weight"]
+            count, inner = moe["experts"], moe["inter"]
+            w[p + "ffn_gate_inp.weight"] = matrix(count, hidden, 1.5)
+            w[p + "ffn_gate_exps.weight"] = [matrix(inner, hidden) for _ in range(count)]
+            w[p + "ffn_up_exps.weight"] = [matrix(inner, hidden) for _ in range(count)]
+            w[p + "ffn_down_exps.weight"] = [matrix(hidden, inner) for _ in range(count)]
+            if moe.get("shared"):
+                w[p + "ffn_gate_shexp.weight"] = matrix(moe["shared"], hidden)
+                w[p + "ffn_up_shexp.weight"] = matrix(moe["shared"], hidden)
+                w[p + "ffn_down_shexp.weight"] = matrix(hidden, moe["shared"])
+                w[p + "ffn_gate_inp_shexp.weight"] = [
+                    _round_f32(rng.uniform(-0.5, 0.5)) for _ in range(hidden)]
+        if cfg["architecture"] in ("qwen3", "qwen3moe", "gemma3"):
             w[p + "attn_q_norm.weight"] = norm(hd)
             w[p + "attn_k_norm.weight"] = norm(hd)
         if gemma and cfg["architecture"] != "gemma":
@@ -161,6 +177,10 @@ def gguf_kv(cfg, tokenizer_kv):
         kv.append((f"{arch}.attn_logit_softcapping", GGUF_FLOAT32, cfg["attn_softcap"]))
     if cfg.get("final_softcap"):
         kv.append((f"{arch}.final_logit_softcapping", GGUF_FLOAT32, cfg["final_softcap"]))
+    if cfg.get("moe"):
+        kv += [(f"{arch}.expert_count", GGUF_UINT32, cfg["moe"]["experts"]),
+               (f"{arch}.expert_used_count", GGUF_UINT32, cfg["moe"]["top_k"]),
+               (f"{arch}.expert_feed_forward_length", GGUF_UINT32, cfg["moe"]["inter"])]
     return kv + tokenizer_kv
 
 
@@ -169,11 +189,15 @@ def write_model_gguf(path, cfg, weights, tokenizer_kv, quantized=(), extra_tenso
     tensors = []
     for name, value in weights.items():
         shape = (len(value), len(value[0])) if isinstance(value[0], list) else (len(value),)
+        if len(shape) == 2 and isinstance(value[0][0], list):
+            shape = (len(value), len(value[0]), len(value[0][0]))
         if name in quantized:
             kind, raw = quantized[name]
             tensors.append((name, shape, TYPE_IDS[kind], raw))
             continue
-        flat = [item for row in value for item in row] if len(shape) == 2 else value
+        flat = value
+        for _ in range(len(shape) - 1):
+            flat = [item for row in flat for item in row]
         tensors.append((name, shape, 0, struct.pack(f"<{len(flat)}f", *flat)))
     tensors += list(extra_tensors)
     with open(path, "wb") as handle:
@@ -231,6 +255,16 @@ def rotate_neox(vector, position, freqs, mscale):
             for x, r, a in zip(vector, rotated, angles)]
 
 
+def rotate_interleaved(vector, position, freqs, mscale):
+    """llama GGUF files rotate neighbouring pairs (2i, 2i + 1)."""
+    out = []
+    for index, freq in enumerate(freqs):
+        a, b = vector[2 * index], vector[2 * index + 1]
+        cos, sin = math.cos(position * freq), math.sin(position * freq)
+        out += [(a * cos - b * sin) * mscale, (a * sin + b * cos) * mscale]
+    return out
+
+
 def reference_logits(cfg, w, tokens):
     arch = cfg["architecture"]
     gemma = arch.startswith("gemma")
@@ -268,11 +302,12 @@ def reference_logits(cfg, w, tokens):
             return [[row[i * hd:(i + 1) * hd] for i in range(count)] for row in rows]
 
         q, k, v = heads_of(q, heads), heads_of(k, kv_heads), heads_of(v, kv_heads)
-        if arch in ("qwen3", "gemma3"):
+        if arch in ("qwen3", "qwen3moe", "gemma3"):
             q = [[rmsnorm(vec, w[p + "attn_q_norm.weight"], eps) for vec in row] for row in q]
             k = [[rmsnorm(vec, w[p + "attn_k_norm.weight"], eps) for vec in row] for row in k]
-        q = [[rotate_neox(vec, pos, freqs, mscale) for vec in row] for pos, row in enumerate(q)]
-        k = [[rotate_neox(vec, pos, freqs, mscale) for vec in row] for pos, row in enumerate(k)]
+        rotate = rotate_interleaved if arch == "llama" else rotate_neox
+        q = [[rotate(vec, pos, freqs, mscale) for vec in row] for pos, row in enumerate(q)]
+        k = [[rotate(vec, pos, freqs, mscale) for vec in row] for pos, row in enumerate(k)]
         group = heads // kv_heads
         attended = []
         for pos in range(len(tokens)):
@@ -300,6 +335,9 @@ def reference_logits(cfg, w, tokens):
         h = [rmsnorm(row, w[p + "ffn_norm.weight"], eps) for row in x]
         mlp = []
         for row in h:
+            if p + "ffn_gate_inp.weight" in w:
+                mlp.append(moe_reference(cfg["moe"], w, p, row))
+                continue
             if cfg.get("fused"):
                 both = matvec(w[p + "ffn_up.weight"], row)
                 gate, up = both[:cfg["inter"]], both[cfg["inter"]:]
@@ -320,6 +358,34 @@ def reference_logits(cfg, w, tokens):
     return logits
 
 
+def moe_reference(moe, w, p, row):
+    """llama.cpp's build_moe_ffn: softmax router, top-k, optional renorm, shared expert."""
+    logits = matvec(w[p + "ffn_gate_inp.weight"], row)
+    peak = max(logits)
+    exps = [math.exp(value - peak) for value in logits]
+    probs = [value / sum(exps) for value in exps]
+    chosen = sorted(range(len(probs)), key=lambda index: -probs[index])[:moe["top_k"]]
+    weights = [probs[index] for index in chosen]
+    if moe["norm"]:
+        weights = [value / sum(weights) for value in weights]
+    out = [0.0] * len(row)
+
+    def expert(gate, up, down):
+        return matvec(down, [silu(g) * u for g, u in zip(matvec(gate, row), matvec(up, row))])
+
+    for index, weight in zip(chosen, weights):
+        values = expert(w[p + "ffn_gate_exps.weight"][index], w[p + "ffn_up_exps.weight"][index],
+                        w[p + "ffn_down_exps.weight"][index])
+        out = [a + weight * b for a, b in zip(out, values)]
+    if moe.get("shared"):
+        values = expert(w[p + "ffn_gate_shexp.weight"], w[p + "ffn_up_shexp.weight"],
+                        w[p + "ffn_down_shexp.weight"])
+        gate = 1.0 / (1.0 + math.exp(-sum(
+            a * b for a, b in zip(w[p + "ffn_gate_inp_shexp.weight"], row))))
+        out = [a + gate * b for a, b in zip(out, values)]
+    return out
+
+
 # -- tests ---------------------------------------------------------------------
 
 
@@ -332,8 +398,12 @@ class _Case(unittest.TestCase):
     def path(self, *parts):
         return os.path.join(self.directory, *parts)
 
+    #: Run the GGUF file as it is instead of converting it first.
+    direct = False
+
     def convert(self, gguf_path, **options):
-        model = GraphModel.load(convert_to_graph(gguf_path, self.path("out")), **options)
+        source = gguf_path if self.direct else convert_to_graph(gguf_path, self.path("out"))
+        model = GraphModel.load(source, **options)
         self.addCleanup(model.close)
         return model
 
@@ -390,6 +460,69 @@ class TestArchitectures(_Case):
         self.assertEqual(rope["scaling"], {"type": "yarn", "factor": 4.0,
                                            "original_context": 16})
 
+    def test_qwen3_moe_splits_the_experts(self):
+        cfg = base_cfg("qwen3moe", moe={"experts": 6, "top_k": 2, "inter": 8, "norm": True})
+        model = self.check(cfg, [])
+        moe = [op for op in model.spec["graph"]["blocks"]["ops"] if op["op"] == "moe"]
+        self.assertEqual(len(moe), 1)
+        self.assertEqual((moe[0]["experts"], moe[0]["top_k"], moe[0]["norm_topk"]), (6, 2, True))
+        self.assertNotIn("layers", moe[0])
+        names = set(model.reader.names())
+        self.assertIn("blk.2.ffn_down_exps.5.weight", names)
+        self.assertNotIn("blk.0.ffn_gate_exps.weight", names)
+        self.assertEqual(model.reader.tensor("blk.1.ffn_down_exps.3.weight").shape, (16, 8))
+
+    def test_qwen2_moe_shared_expert_and_dense_layers(self):
+        cfg = base_cfg("qwen2moe", moe={"experts": 5, "top_k": 3, "inter": 8, "norm": False,
+                                         "shared": 12, "dense": (0,)})
+        model = self.check(cfg, [])
+        ops = model.spec["graph"]["blocks"]["ops"]
+        (moe,) = [op for op in ops if op["op"] == "moe"]
+        self.assertEqual(moe["layers"], [1, 2])
+        self.assertFalse(moe["norm_topk"])
+        self.assertEqual(moe["shared_gate_inp"], "blk.{i}.ffn_gate_inp_shexp.weight")
+        dense = [op for op in ops if op.get("weight") == "blk.{i}.ffn_down.weight"]
+        self.assertEqual(dense[0]["layers"], [0])
+
+    def test_mixtral_with_one_tensor_per_expert(self):
+        """Early Mixtral GGUF files (Ollama's mixtral:8x7b) keep blk.N.ffn_gate.E.weight."""
+        cfg = base_cfg("llama", moe={"experts": 4, "top_k": 2, "inter": 8, "norm": True})
+        tokenizer_kv, vocab = spm_metadata([])
+        weights = make_weights(cfg, vocab)
+        for layer in range(cfg["layers"]):
+            for kind in ("gate", "up", "down"):
+                stacked = weights.pop(f"blk.{layer}.ffn_{kind}_exps.weight")
+                for expert, matrix in enumerate(stacked):
+                    weights[f"blk.{layer}.ffn_{kind}.{expert}.weight"] = matrix
+        model = self.convert(write_model_gguf(self.path("m.gguf"), cfg, weights, tokenizer_kv))
+        (moe,) = [op for op in model.spec["graph"]["blocks"]["ops"] if op["op"] == "moe"]
+        self.assertEqual(moe["gate"], "blk.{i}.ffn_gate.{e}.weight")
+        for layer in range(cfg["layers"]):
+            for kind in ("gate", "up", "down"):
+                weights[f"blk.{layer}.ffn_{kind}_exps.weight"] = [
+                    weights[f"blk.{layer}.ffn_{kind}.{e}.weight"] for e in range(4)]
+        self.assert_logits(model, cfg, weights, self.tokens)
+
+    def test_quantized_experts_keep_their_blocks(self):
+        cfg = base_cfg("qwen3moe", hidden=32, heads=4, head_dim=8,
+                       moe={"experts": 4, "top_k": 2, "inter": 32, "norm": True})
+        tokenizer_kv, vocab = spm_metadata([])
+        weights = make_weights(cfg, vocab)
+        name = "blk.1.ffn_up_exps.weight"
+        raw = b""
+        decoded = []
+        for matrix in weights[name]:
+            flat = [value for row in matrix for value in row]
+            part, values = quantize_q8_0(flat)
+            raw += part
+            decoded.append([values[i:i + 32] for i in range(0, len(values), 32)])
+        weights[name] = decoded
+        path = write_model_gguf(self.path("q.gguf"), cfg, weights, tokenizer_kv,
+                                quantized={name: ("Q8_0", raw)})
+        model = self.convert(path)
+        self.assertEqual(model.reader.tensor("blk.1.ffn_up_exps.2.weight").dtype, "Q8_0")
+        self.assert_logits(model, cfg, weights, self.tokens, tolerance=1e-6)
+
     def test_vision_tensors_are_left_out(self):
         tokenizer_kv, vocab = spm_metadata(GEMMA_SPECIALS, add_space_prefix=False)
         weights = make_weights(GEMMA3, vocab)
@@ -398,6 +531,22 @@ class TestArchitectures(_Case):
         model = self.convert(write_model_gguf(self.path("m.gguf"), GEMMA3, weights, tokenizer_kv,
                                               extra_tensors=extra))
         self.assertNotIn("v.patch_embd.weight", model.reader.names())
+
+
+class TestArchitecturesFromGGUF(TestArchitectures):
+    """The same models loaded straight from the .gguf file, without converting."""
+
+    direct = True
+
+    def test_nothing_is_written_and_the_file_is_read_in_place(self):
+        cfg = base_cfg("qwen3")
+        tokenizer_kv, vocab = spm_metadata([])
+        weights = make_weights(cfg, vocab)
+        path = write_model_gguf(self.path("m.gguf"), cfg, weights, tokenizer_kv)
+        model = self.convert(path, accel="python")
+        self.assertEqual(os.listdir(self.directory), ["m.gguf"])
+        self.assertEqual(model.spec["architecture"], "qwen3")
+        self.assert_logits(model, cfg, weights, self.tokens)
 
 
 class TestKQuants(_Case):
@@ -504,6 +653,193 @@ class TestChatTemplates(_Case):
         self.assertEqual(names[-2:], ["<|assistant|>", "▁"] if names[-1] == "▁"
                          else names[-2:])
         self.assertIn(model.tokenizer.token_to_id("<|end|>"), model._stop_ids)
+
+
+DS_BOS, DS_EOS = "<\uff5cbegin\u2581of\u2581sentence\uff5c>", "<\uff5cend\u2581of\u2581sentence\uff5c>"
+DS_USER, DS_ASSISTANT = "<\uff5cUser\uff5c>", "<\uff5cAssistant\uff5c>"
+
+
+def write_deepseek_r1_gguf(path):
+    """A tiny Qwen2 GGUF with DeepSeek-R1's tokenizer, like Ollama's deepseek-r1:7b.
+
+    Returns ``(path, cfg, weights)``.
+    """
+    from test_graph import MERGES, VOCAB
+
+    tokens = sorted(VOCAB, key=VOCAB.get)
+    base = len(tokens)
+    added = [(DS_BOS, 3), (DS_EOS, 3), (DS_USER, 4), (DS_ASSISTANT, 4), ("<think>", 4),
+             ("</think>", 4)]
+    tokenizer_kv = [
+        ("tokenizer.ggml.model", GGUF_STRING, "gpt2"),
+        ("tokenizer.ggml.pre", GGUF_STRING, "deepseek-r1-qwen"),
+        ("tokenizer.ggml.tokens", GGUF_ARRAY,
+         (GGUF_STRING, tokens + [text for text, _ in added])),
+        ("tokenizer.ggml.token_type", GGUF_ARRAY,
+         (GGUF_INT32, [1] * base + [kind for _, kind in added])),
+        ("tokenizer.ggml.merges", GGUF_ARRAY, (GGUF_STRING, [f"{a} {b}" for a, b in MERGES])),
+        ("tokenizer.ggml.bos_token_id", GGUF_UINT32, base),
+        ("tokenizer.ggml.eos_token_id", GGUF_UINT32, base + 1),
+        ("tokenizer.ggml.add_bos_token", GGUF_BOOL, 1),
+    ]
+    cfg = base_cfg("qwen2", head_dim=4)
+    weights = make_weights(cfg, base + len(added))
+    return write_model_gguf(path, cfg, weights, tokenizer_kv), cfg, weights
+
+
+class TestDeepSeekR1DistillFromGGUF(_Case):
+    direct = True
+
+    def test_chat_from_the_gguf_file(self):
+        path, cfg, weights = write_deepseek_r1_gguf(self.path("r1.gguf"))
+        model = self.convert(path)
+        self.assertEqual(model.chat_template, "deepseek")
+        ids = model.encode_chat("hello")
+        self.assert_logits(model, cfg, weights, ids)
+        self.assertIsInstance(model.chat("hello", max_tokens=2, temperature=0), str)
+
+
+class TestDeepSeekR1Distill(_Case):
+    """Ollama's deepseek-r1:7b: a Qwen2 GGUF with DeepSeek's tokenizer and template."""
+
+    def model(self):
+        path, cfg, weights = write_deepseek_r1_gguf(self.path("r1.gguf"))
+        return self.convert(path), cfg, weights
+
+    def test_template_tokenizer_and_logits(self):
+        model, cfg, weights = self.model()
+        self.assertEqual(model.chat_template, "deepseek")
+        tok = model.tokenizer
+        ids = model.encode_chat([{"role": "system", "content": "be brief"},
+                                 {"role": "user", "content": "hello"},
+                                 {"role": "assistant", "content": "<think>hmm</think>\n\nhi"},
+                                 {"role": "user", "content": "world"}])
+        self.assertEqual(tok.decode(ids), f"{DS_BOS}be brief{DS_USER}hello{DS_ASSISTANT}hi"
+                                          f"{DS_EOS}{DS_USER}world{DS_ASSISTANT}")
+        self.assertEqual(ids[0], tok.token_to_id(DS_BOS))
+        quiet = model.encode_chat("hello", enable_thinking=False)
+        self.assertEqual(tok.decode(quiet), f"{DS_BOS}{DS_USER}hello{DS_ASSISTANT}"
+                                            "<think>\n\n</think>\n\n")
+        self.assertIn(tok.token_to_id("</think>"), quiet)
+        # Message text never becomes a turn marker.
+        self.assertEqual(model.encode_chat(DS_ASSISTANT).count(tok.token_to_id(DS_ASSISTANT)), 1)
+        self.assertIn(tok.token_to_id(DS_EOS), model._stop_ids)
+        self.assert_logits(model, cfg, weights, ids[:6])
+
+
+MISTRAL_V1_JINJA = ("{{ bos_token }}{% for message in messages %}{% if message['role'] == 'user' %}"
+                    "{{ '[INST] ' + message['content'] + ' [/INST]' }}{% else %}"
+                    "{{ message['content'] + eos_token }}{% endif %}{% endfor %}")
+MISTRAL_CHAT = [{"role": "system", "content": "be brief"}, {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": " hi "}, {"role": "user", "content": "world"}]
+
+
+def write_tekken_gguf(path, specials):
+    """A tiny Mistral-Nemo-like GGUF: llama architecture with a Tekken BPE vocabulary."""
+    from test_graph import MERGES, VOCAB
+
+    tokens = ["<unk>", "<s>", "</s>"] + [text for text in specials]
+    kinds = [2, 3, 3] + [3] * len(specials)
+    tokens += sorted(VOCAB, key=VOCAB.get)
+    kinds += [1] * len(VOCAB)
+    tokenizer_kv = [
+        ("tokenizer.ggml.model", GGUF_STRING, "gpt2"),
+        ("tokenizer.ggml.pre", GGUF_STRING, "tekken"),
+        ("tokenizer.ggml.tokens", GGUF_ARRAY, (GGUF_STRING, tokens)),
+        ("tokenizer.ggml.token_type", GGUF_ARRAY, (GGUF_INT32, kinds)),
+        ("tokenizer.ggml.merges", GGUF_ARRAY, (GGUF_STRING, [f"{a} {b}" for a, b in MERGES])),
+        ("tokenizer.ggml.bos_token_id", GGUF_UINT32, 1),
+        ("tokenizer.ggml.eos_token_id", GGUF_UINT32, 2),
+    ]
+    cfg = base_cfg("llama")
+    weights = make_weights(cfg, len(tokens))
+    return write_model_gguf(path, cfg, weights, tokenizer_kv), cfg, weights
+
+
+class TestMistral(_Case):
+    """Mistral's [INST] formats, chosen from the vocabulary like llama.cpp does."""
+
+    direct = True
+
+    def spm(self, specials, extra=()):
+        tokenizer_kv, vocab = spm_metadata(specials)
+        cfg = base_cfg("llama")
+        weights = make_weights(cfg, vocab)
+        path = write_model_gguf(self.path("m.gguf"), cfg, weights, [*tokenizer_kv, *extra])
+        return self.convert(path), cfg, weights
+
+    def test_v1_from_the_jinja_template(self):
+        model, cfg, weights = self.spm(
+            [], [("tokenizer.chat_template", GGUF_STRING, MISTRAL_V1_JINJA)])
+        self.assertEqual(model.chat_template, "mistral-v1")
+        tok = model.tokenizer
+        self.assertIn(tok.token_to_id("</s>"), model._stop_ids)
+        ids = model.encode_chat(MISTRAL_CHAT)
+        eos = tok.token_to_id("</s>")
+        self.assertEqual(ids.count(eos), 1)
+        text = tok.encode
+        self.assertEqual(ids, [tok.token_to_id("<s>")]
+                         + text(" [INST] be brief\n\nhello [/INST]  hi ", add_special_tokens=False)
+                         + [eos] + text(" [INST] world [/INST]", add_special_tokens=False))
+        self.assert_logits(model, cfg, weights, ids[:6])
+
+    def test_llama2_jinja_is_not_mistral(self):
+        model, _cfg, _weights = self.spm(
+            [], [("tokenizer.chat_template", GGUF_STRING, "[INST] <<SYS>> {{ x }} [/INST]")])
+        self.assertNotIn(model.chat_template, ("mistral-v1", "mistral-v3"))
+
+    def test_v3_with_inst_tokens(self):
+        model, _cfg, _weights = self.spm([("[INST]", 3), ("[/INST]", 3)])
+        self.assertEqual(model.chat_template, "mistral-v3")
+        tok = model.tokenizer
+        ids = model.encode_chat(MISTRAL_CHAT)
+        inst, end_inst = tok.token_to_id("[INST]"), tok.token_to_id("[/INST]")
+        self.assertEqual(ids.count(inst), 2)
+        self.assertEqual(ids.count(end_inst), 2)
+        self.assertEqual(ids[1], inst)
+        self.assertEqual(ids[-1], end_inst)
+        eos = tok.token_to_id("</s>")
+        text = tok.encode
+        self.assertEqual(ids, [tok.token_to_id("<s>"), inst, *text(" be brief\n\nhello",
+                         add_special_tokens=False), end_inst, *text(" hi", add_special_tokens=False),
+                         eos, inst, *text(" world", add_special_tokens=False), end_inst])
+        # A message cannot open a turn by writing the marker.
+        self.assertEqual(model.encode_chat("[INST] x [/INST]").count(inst), 1)
+
+    def test_v7_with_system_prompt_tokens(self):
+        model, _cfg, _weights = self.spm(
+            [("[INST]", 3), ("[/INST]", 3), ("[SYSTEM_PROMPT]", 3), ("[/SYSTEM_PROMPT]", 3)])
+        self.assertEqual(model.chat_template, "mistral-v7")
+        tok = model.tokenizer
+        ids = model.encode_chat(MISTRAL_CHAT)
+        names = [tok.id_to_token(i) for i in ids
+                 if tok.id_to_token(i) in ("[INST]", "[/INST]", "[SYSTEM_PROMPT]",
+                                           "[/SYSTEM_PROMPT]", "</s>")]
+        self.assertEqual(names, ["[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[INST]", "[/INST]",
+                                 "</s>", "[INST]", "[/INST]"])
+
+    def test_tekken_v3_and_v7(self):
+        for specials, template in ((["[INST]", "[/INST]"], "mistral-v3-tekken"),
+                                   (["[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]"],
+                                    "mistral-v7-tekken")):
+            with self.subTest(template=template):
+                path, cfg, weights = write_tekken_gguf(self.path(f"{template}.gguf"), specials)
+                model = self.convert(path)
+                self.assertEqual(model.chat_template, template)
+                self.assertEqual(model.tokenizer._pretokenizer_name, "tekken")
+                ids = model.encode_chat([{"role": "user", "content": "hello"}])
+                tok = model.tokenizer
+                self.assertEqual(ids[:2], [tok.token_to_id("<s>"), tok.token_to_id("[INST]")])
+                self.assertEqual(tok.decode(ids[2:-1]), "hello")
+                self.assertEqual(ids[-1], tok.token_to_id("[/INST]"))
+                self.assert_logits(model, cfg, weights, ids)
+                self.assertIsInstance(model.chat("hello", max_tokens=2, temperature=0), str)
+
+
+class TestMistralConverted(TestMistral):
+    """The same, through model.json + weights.ndjson + tokenizer.json."""
+
+    direct = False
 
 
 @unittest.skipUnless(os.environ.get("WSBUILDER_OLLAMA_MODELS"), "set WSBUILDER_OLLAMA_MODELS to "

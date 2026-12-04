@@ -80,6 +80,7 @@ src/wsbuilder/          paquete (layout src; setuptools package-dir "" = "src")
   ia_text.py ia_audio.py tokens UTF-8, vectores de texto y audio WAV PCM
   bpe.py                tokenizador BPE byte-level (Qwen2/Qwen3, Llama 3, GPT-2) y plantilla de chat Qwen3
   spm.py                tokenizador SentencePiece de GGUF (Gemma, Phi-3, Llama 2, Mistral), como llama.cpp
+  models.py             import_gguf/import_model/import_weights y Model.save (.json + .ndjson)
   ollama.py             ollama_gguf_path: blob GGUF de un modelo de `ollama pull` (manifiesto + blobs)
   graph.py graph_convert.py  motor genérico de modelos (model.json + weights.ndjson) y conversores HF/GGUF
   accel.py _accel_kernels.c  aceleración del motor de grafo (python, native en C propio, process)
@@ -112,7 +113,7 @@ tests, a `tests/`; los de docs, a `docs/`.
 | HTTP/3 y WebSocket sobre HTTP/3 | `http3.py`, `http3_server.py`, `http3_websocket.py`, `qpack.py` | `test_http3.py`, `test_http3_server.py`, `test_http3_streaming.py`, `test_http3_streaming_udp.py` | `http-versions.md` |
 | Transporte QUIC | `quic/` | `test_quic_protocol.py`, `test_quic_crypto.py`, `test_quic_tls.py`, `test_quic_recovery.py`, `test_quic_address.py` | `http-versions.md` |
 | Cliente QUIC/HTTP/3 y mTLS en QUIC | `quic/client.py`, `quic/tls.py`, `http3_client.py` | `test_quic_client.py` | `rpc.md` |
-| Modelos de lenguaje, motor nativo y de grafo, aceleración, formato NDJSON, lectores de pesos y tokenizador BPE | `llm.py`, `ia_lm.py`, `graph.py`, `graph_convert.py`, `accel.py`, `_accel_kernels.c`, `ndjson_model.py`, `weights.py`, `bpe.py`, `spm.py`, `ollama.py`, `ia.py` (`NeuralNetwork.save`/`load`) | `test_llm.py`, `test_ia_lm.py`, `test_graph.py`, `test_graph_gguf.py`, `test_accel.py`, `test_ndjson_model.py`, `test_weights.py`, `test_quants.py`, `test_bpe.py`, `test_ollama.py` | `llm.md`, `ia.md` |
+| Modelos de lenguaje, motor nativo y de grafo, aceleración, formato NDJSON, lectores de pesos y tokenizador BPE | `llm.py`, `ia_lm.py`, `graph.py`, `graph_convert.py`, `accel.py`, `_accel_kernels.c`, `ndjson_model.py`, `weights.py`, `bpe.py`, `spm.py`, `ollama.py`, `models.py`, `ia.py` (`NeuralNetwork.save`/`load`) | `test_llm.py`, `test_models.py`, `test_ia_lm.py`, `test_graph.py`, `test_graph_gguf.py`, `test_accel.py`, `test_ndjson_model.py`, `test_weights.py`, `test_quants.py`, `test_bpe.py`, `test_ollama.py` | `llm.md`, `ia.md` |
 | RPC entre servicios y codec CBOR | `rpc.py`, `codec.py`, `app.py` (`App.rpc`) | `test_rpc.py`, `test_codec.py`, `test_optional_extras.py` | `rpc.md` |
 | WebSocket y frames | `ws.py` | `test_ws.py`, `test_server.py` | `websocket.md` |
 | SQLite, ORM y réplicas | `orm.py`, `db_replicas.py` | `test_orm.py`, `test_orm_replicas.py` | `data-orm.md`, `persistence.md` |
@@ -418,9 +419,9 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   Es la base para ejecutar arquitecturas externas (Qwen3) en fases siguientes.
 - Tokenizador (`bpe.py`): `BPETokenizer` byte-level desde `tokenizer.json`
   (`from_json`, `from_file`, `from_pretrained_dir`) o metadatos GGUF
-  (`from_gguf_metadata(dict)`, model `gpt2`, pre `qwen2`/`llama-bpe`/`gpt-2`);
+  (`from_gguf_metadata(dict)`, model `gpt2`, pre `qwen2`/`llama-bpe`/`gpt-2`/`tekken`);
   `encode`, `decode`, `stream_decoder()` (`BPEStreamDecoder`, UTF-8 incremental).
-  Los pretokenizadores Qwen2, Llama 3 y GPT-2 replican sus regex sin el módulo
+  Los pretokenizadores Qwen2, Llama 3, GPT-2 y Tekken replican sus regex sin el módulo
   `regex` (`unicodedata`; `\s` = White_Space, sin U+001C..U+001F); otro patrón
   lanza `ValueError` salvo `pretokenizer=`. Merges con heap (rango, posición),
   O(n log n). `format_qwen3_chat` reproduce la plantilla ChatML de Qwen3 sin
@@ -438,10 +439,21 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   lee `manifests/<registro>/<espacio>/<modelo>/<tag>` y devuelve
   `blobs/sha256-<hex>` de la capa `application/vnd.ollama.image.model`
   (valida nombre, digest y tamaño); no ejecuta Ollama.
+- `models.py`: `import_gguf`, `import_model(json, weights=)`, `import_weights` y
+  `Model` (`save(path)` escribe `.json`, `.ndjson` y `.tokenizer.json`; `graph()`
+  crea el `GraphModel` perezoso; `_spec_tokenizer` de `graph.py`).
+- Carga por formato: `LanguageModel.from_file(path, format=None)` con
+  `LOADABLE_FORMATS` (`gguf`, `graph`, `ndjson`; `_check_format` detecta y
+  rechaza con `ValueError`); `import_file(format=)` y `POST import`
+  `{"path", "format"}` igual. Un GGUF corre sin convertir: `GraphModel.load`
+  detecta la firma (`_is_gguf`) y usa `open_gguf` (`graph_convert.py`:
+  `_plan`/`_spec` compartidos con `convert_to_graph`, `_GGUFWeights` y
+  `_MappedTensor` leen del mmap con la interfaz de `ModelTensor`, `encoding`
+  `"raw"` que `accel` acepta como base64); `store.load` de un GGUF también.
 - Modelos de grafo (`graph.py`, `graph_convert.py`): `model.json`
   (`"format": "wsbuilder-graph"`, `config`, `weights` y `tokenizer` relativos sin
   `..`, `tokenizer.type` `bpe`/`sentencepiece` (`load_tokenizer`),
-  `chat_template` `qwen3`/`chatml`/`llama3`/`gemma`/`phi3`, `graph` con `embed`,
+  `chat_template` `qwen3`/`chatml`/`llama3`/`gemma`/`phi3`/`deepseek`/`mistral-*`, `graph` con `embed`,
   `blocks` {`count`, `ops`} con nombres `blk.{i}.*` y `head`) más
   `weights.ndjson`. `GraphModel.load` valida el grafo (op, atributo, clave,
   tensor, forma o valor desconocidos → `GraphFormatError`) y ejecuta por token
@@ -449,15 +461,26 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   arquitectura. Ops v1 en `GRAPH_OPS` (rms_norm, layer_norm, linear, add, mul,
   scale, silu, gelu, gelu_tanh, relu, split, head_rms_norm, rope neox/interleaved
   con `freq_factors`, `scaling` linear/yarn y `mscale`, attention con
-  GQA/sliding_window/softcap, softcap); `"layers": [...]` limita una op de bloque
-  a esos bloques (SWA alterna de Gemma 2/3).
+  GQA/sliding_window/softcap, softcap, moe con router softmax/sigmoid, top-k,
+  `norm_topk`, `weights_scale`, `router_bias` y experto compartido; nombres de
+  experto con `{e}`, hasta `MAX_EXPERTS`); `"layers": [...]` limita una op de
+  bloque a esos bloques (SWA alterna de Gemma 2/3, capas densas de un MoE).
+  `OP_TENSOR_KEYS`/`MOE_EXPERT_KEYS` listan los atributos que nombran tensores
+  (`_graph_tensors(graph, limit=)` los expande).
   `generate`/`stream`/`chat`/`stream_chat`/`encode_chat` (sin inyección de
   control), `GraphBackend` (interfaz de `NativeBackend`) y
   `LanguageModel.from_graph`. `convert_to_graph(source, out_dir, dtype=None)`
   convierte un directorio HF o un GGUF de qwen3, qwen2, llama o mistral, y GGUF
-  de gemma/gemma2/gemma3/phi3 (`ARCHITECTURES`, `_GGUF_ONLY`); un tensor que el
-  grafo no usaría lanza `NotImplementedError` (MoE aún no), salvo los de visión
-  (`v.`, `mm.`). Conserva sin descuantizar los tipos de bloque del runtime.
+  de gemma/gemma2/gemma3/phi3/qwen2moe/qwen3moe (`ARCHITECTURES`, `_GGUF_ONLY`;
+  Mixtral es `llama` con expertos, `_moe_params`); los expertos 3-D
+  `ffn_*_exps` se parten en `blk.N.ffn_*_exps.E.weight` (`_ExpertSource`). Un
+  vocabulario con `<｜User｜>` usa la plantilla `deepseek` (R1 destilados); el
+  pre-tokenizador GGUF `deepseek-r1-qwen` es el de Qwen2. Mistral (`llama`):
+  `_mistral_template` elige `mistral-v7[-tekken]` (`[SYSTEM_PROMPT]`),
+  `mistral-v3-tekken`, `mistral-v3` (token `[INST]`) o `mistral-v1` (Jinja del
+  GGUF con `[INST]` y sin `<<SYS>>`). `deepseek2` (MLA) aún
+  no. Un tensor que el grafo no usaría lanza `NotImplementedError`, salvo los
+  de visión (`v.`, `mm.`). Conserva sin descuantizar los tipos de bloque del runtime.
   Llama en GGUF usa RoPE `interleaved` (Q/K permutados por llama.cpp); Qwen,
   Gemma y Phi-3, `neox`. Gemma en GGUF ya trae el +1 en las normas. `ModelStore` los guarda y carga (formato `graph`).
 - Aceleración (`accel.py`): `linear` y `attention` del grafo usan un backend

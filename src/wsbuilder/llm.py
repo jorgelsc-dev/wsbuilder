@@ -48,6 +48,7 @@ from .weights import detect_weights_format, open_weights
 __all__ = [
     "DEFAULT_HF_ENDPOINT",
     "DEFAULT_TRAIN_LIMITS",
+    "LOADABLE_FORMATS",
     "DownloadError",
     "LanguageModel",
     "ModelRecord",
@@ -101,6 +102,31 @@ def detect_model_format(path):
     if is_model_file(path):
         return "ndjson"
     return detect_weights_format(path) or "unknown"
+
+
+#: Formats a model file can be given as: a ``.gguf`` file, a graph
+#: (``model.json`` or its directory) and the wsbuilder NDJSON format.
+LOADABLE_FORMATS = ("gguf", "graph", "ndjson")
+
+
+def _path_format(path):
+    """The format of a model path: ``"graph"`` for ``model.json`` or a directory."""
+    path = os.fspath(path)
+    if os.path.isdir(path) or os.path.basename(path) == _GRAPH_SPEC:
+        return "graph"
+    return detect_model_format(path)
+
+
+def _check_format(path, format):
+    """``path``'s format, which must be ``format`` when given (ValueError otherwise)."""
+    if format is not None and format not in LOADABLE_FORMATS:
+        raise ValueError(f"unknown format {format!r}; use one of {LOADABLE_FORMATS}")
+    if not os.path.exists(os.fspath(path)):
+        raise FileNotFoundError(os.fspath(path))
+    actual = _path_format(path)
+    if format is not None and actual != format:
+        raise ValueError(f"{os.fspath(path)!r} is not a {format} model (it looks like {actual})")
+    return actual
 
 
 def summarize_model_file(path):
@@ -217,7 +243,7 @@ def _summarize_graph(directory):
         raise ValueError(f"graph.blocks.count must be an integer between 0 and the "
                          f"{len(names)} tensors of the weights")
     try:
-        used = _graph_tensors(spec["graph"])
+        used = _graph_tensors(spec["graph"], limit=4 * len(names) + 64)
     except (KeyError, TypeError, AttributeError) as exc:
         raise ValueError("model.json has a malformed graph") from exc
     missing = [name for name in used if name not in names]
@@ -668,12 +694,18 @@ class ModelStore:
         os.makedirs(path)
         return path
 
-    def import_file(self, path, *, name=None, model_id=None, move=False, require_known_format=True):
+    def import_file(self, path, *, name=None, model_id=None, move=False, require_known_format=True,
+                    format=None):
         """Copy (or move) a model file from disk into the store.
 
         A ``model.json`` graph, or a directory holding one, is imported with
-        :meth:`import_graph`.
+        :meth:`import_graph`. ``format`` (one of :data:`LOADABLE_FORMATS`:
+        ``"gguf"``, ``"graph"``, ``"ndjson"``) refuses a file of another
+        format with ``ValueError``. A stored GGUF file runs as it is with
+        :meth:`load`.
         """
+        if format is not None:
+            _check_format(path, format)
         source = os.path.abspath(os.fspath(path))
         if os.path.isdir(source) or os.path.basename(source) == _GRAPH_SPEC:
             return self.import_graph(source, name=name, model_id=model_id, move=move)
@@ -1059,7 +1091,8 @@ class ModelStore:
     def load(self, model_id, **backend_options):
         """A :class:`LanguageModel` for a stored model.
 
-        ``wsbuilder.bytelm`` models run natively and graph models with
+        ``wsbuilder.bytelm`` models run natively, graph models and GGUF files
+        (as they are, no conversion) with
         :meth:`LanguageModel.from_graph` (``accel`` and ``max_context`` are
         passed to :class:`~wsbuilder.graph.GraphModel`); the other
         ``backend_options`` are default generation options (``temperature``,
@@ -1114,14 +1147,13 @@ def _native_loader(record, **options):
         max_context = options.pop("max_context", None)
         return LanguageModel.from_graph(record.path, name=record.id, accel=accel,
                                         max_context=max_context, **options)
+    if record.format == "gguf":
+        return LanguageModel.from_graph(record.path, name=record.id,
+                                        accel=options.pop("accel", None),
+                                        max_context=options.pop("max_context", None), **options)
     if record.format in _WEIGHT_FORMATS:
-        from .graph_convert import ARCHITECTURES
-
-        hint = "wsbuilder can read its tensors with wsbuilder.weights but cannot run it as is"
-        if architecture in ARCHITECTURES:
-            hint += (f"; convert it to a graph model with store.convert({record.id!r})"
-                     if record.format == "gguf" else
-                     "; convert its Hugging Face directory with store.convert(path)")
+        hint = ("a lone safetensors file has no config or tokenizer to run; store a .gguf "
+                "file or a graph model instead")
         raise NotImplementedError(
             f"{record.id!r} is a {record.format} weights file (architecture {architecture!r}); "
             f"{hint}"
@@ -1245,11 +1277,27 @@ class LanguageModel:
         self.name = name or getattr(backend, "model", None) or getattr(backend, "name", "model")
 
     @classmethod
-    def from_file(cls, path, **defaults):
-        """A native model read from a ``wsbuilder.bytelm`` NDJSON file."""
+    def from_file(cls, path, *, format=None, accel=None, max_context=None, **defaults):
+        """Load a model file: pick the ``format``, give the file, get a model.
+
+        ``format`` is ``"gguf"`` (a ``.gguf`` file, run as it is),
+        ``"graph"`` (``model.json`` or its directory) or ``"ndjson"`` (a
+        ``wsbuilder.bytelm`` model); ``None`` detects it. A file of another
+        format raises ``ValueError``. ``accel`` and ``max_context`` go to
+        :class:`~wsbuilder.graph.GraphModel`; ``defaults`` are generation
+        options (``temperature``, ``max_tokens``...).
+        """
         from .ia_lm import NativeBackend
 
-        return cls(NativeBackend(os.fspath(path), **defaults), name=os.path.basename(os.fspath(path)))
+        path = os.fspath(path)
+        kind = _check_format(path, format)
+        name = os.path.basename(os.path.normpath(path))
+        if kind in ("gguf", "graph"):
+            return cls.from_graph(path, name=name, accel=accel, max_context=max_context,
+                                  **defaults)
+        if kind != "ndjson":
+            raise ValueError(f"{path!r} is a {kind} file; use one of {LOADABLE_FORMATS}")
+        return cls(NativeBackend(path, **defaults), name=name)
 
     @classmethod
     def native(cls, model, *, name=None, **defaults):
@@ -1604,7 +1652,11 @@ def install_llm(app, store=None, *, prefix="/api/llm", models=None, allow_downlo
         def import_model(request):
             try:
                 payload = body_of(request)
-                record = store.import_file(str(payload.get("path") or ""), name=payload.get("name"))
+                fmt = payload.get("format")
+                if fmt is not None and not isinstance(fmt, str):
+                    raise ValueError("format must be a string")
+                record = store.import_file(str(payload.get("path") or ""), name=payload.get("name"),
+                                           format=fmt)
             except (ValueError, FileNotFoundError, FileExistsError) as exc:
                 return error(400, str(exc))
             return Response.json(record.to_dict(), status=201)

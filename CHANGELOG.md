@@ -55,6 +55,28 @@ next pull request moves those entries under the new version heading.
   into `LanguageModel`. `convert_to_graph` converts Hugging Face directories
   and GGUF files of Qwen3, Qwen2, Llama and Mistral. Pure Python, standard
   library only.
+- `wsbuilder.models`: `import_gguf(path)`, `import_model(model.json,
+  weights=)`, `import_weights(path)` and `Model.save(path)`, which writes
+  `<path>.json`, `<path>.ndjson` and `<path>.tokenizer.json` tensor by tensor
+  (quantized blocks byte for byte), so a GGUF can be saved in wsbuilder's
+  format and imported back.
+- Load a model by format and file: `LanguageModel.from_file(path, format=)`
+  (`"gguf"`, `"graph"`, `"ndjson"`), `ModelStore.import_file(..., format=)`
+  and `POST /api/llm/import` with `{"path", "format"}`. A `.gguf` file now
+  runs as it is (`GraphModel.load`, `store.load`): the graph comes from its
+  metadata and the matrices are read from the mapped file in their dtype,
+  without a conversion step.
+- Graph op `moe` (mixture of experts: softmax or sigmoid router, top-k,
+  optional renormalisation, scale, router bias and shared expert) and GGUF
+  conversion of `qwen2moe`, `qwen3moe` and Mixtral, with stacked experts split
+  into one quantized matrix per expert.
+- DeepSeek-R1 distilled models (Ollama's `deepseek-r1` tags): the
+  `deepseek-r1-qwen` pre-tokenizer and the `deepseek` chat template, chosen
+  when the vocabulary has `<｜User｜>`/`<｜Assistant｜>`.
+- Mistral chat: the `mistral-v1`, `mistral-v3`, `mistral-v3-tekken`,
+  `mistral-v7` and `mistral-v7-tekken` templates (`[INST]`/`[SYSTEM_PROMPT]`,
+  stop on `</s>`), chosen from the GGUF vocabulary like llama.cpp, and the
+  `tekken` pre-tokenizer of Mistral Nemo and Small 3 (no `regex` module).
 - NDJSON model format version 2: base64-encoded tensors and `BF16`, `Q8_0`,
   `Q4_0` dtypes; version 1 files are still read and written.
 - `BPETokenizer.to_json()`; shared `sample_token` in `wsbuilder.ia_lm`.
