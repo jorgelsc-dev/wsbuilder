@@ -55,6 +55,11 @@ next pull request moves those entries under the new version heading.
   into `LanguageModel`. `convert_to_graph` converts Hugging Face directories
   and GGUF files of Qwen3, Qwen2, Llama and Mistral. Pure Python, standard
   library only.
+- `wsbuilder.models`: `import_gguf(path)`, `import_model(model.json,
+  weights=)`, `import_weights(path)` and `Model.save(path)`, which writes
+  `<path>.json`, `<path>.ndjson` and `<path>.tokenizer.json` tensor by tensor
+  (quantized blocks byte for byte), so a GGUF can be saved in wsbuilder's
+  format and imported back.
 - Load a model by format and file: `LanguageModel.from_file(path, format=)`
   (`"gguf"`, `"graph"`, `"ndjson"`), `ModelStore.import_file(..., format=)`
   and `POST /api/llm/import` with `{"path", "format"}`. A `.gguf` file now

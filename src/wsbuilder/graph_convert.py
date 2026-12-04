@@ -1033,10 +1033,14 @@ class _MappedTensor:
             count *= dim
         return count * (rows or 1)
 
+    def raw(self):
+        """The little-endian tensor bytes, as in the GGUF file."""
+        return self._bytes(0, self.nbytes)
+
     def to_array(self):
         from .weights import _convert
 
-        return _convert(self.dtype, memoryview(self._bytes(0, self.nbytes)), self._count())
+        return _convert(self.dtype, memoryview(self.raw()), self._count())
 
     def _check_2d(self):
         if len(self.shape) != 2:

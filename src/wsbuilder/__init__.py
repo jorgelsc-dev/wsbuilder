@@ -2,6 +2,7 @@
 
 import importlib.util
 
+from . import models as models  # wsbuilder.models: import_gguf, import_model, save
 from .bpe import BPEStreamDecoder, BPETokenizer, format_qwen3_chat
 from .cache import Cache, SQLiteMemoryCache, install_cache
 from .caches import GlobalCacheRule, ViewResponseCache, install_caches

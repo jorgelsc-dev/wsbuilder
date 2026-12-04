@@ -210,6 +210,22 @@ def load_tokenizer(kind, path):
     raise GraphFormatError(f"unknown tokenizer type {kind!r}; use one of {TOKENIZER_TYPES}")
 
 
+def _spec_tokenizer(spec, base_dir):
+    """The tokenizer a ``model.json`` names (relative to ``base_dir``), or None."""
+    if spec.get("tokenizer") is None:
+        return None
+    tokenizer = load_tokenizer(spec["tokenizer"]["type"], _safe_path(
+        base_dir, spec["tokenizer"]["file"], "tokenizer.file"))
+    bos = spec["config"].get("bos_token_id")
+    eos = spec["config"].get("eos_token_ids") or []
+    for token_id in ([] if bos is None else [bos]) + eos:
+        if tokenizer.id_to_token(token_id) is None:
+            raise GraphFormatError(f"config token id {token_id} is not a token")
+    tokenizer.bos_token_id = bos
+    tokenizer.eos_token_id = eos[0] if eos else None
+    return tokenizer
+
+
 # -- compiling the graph ---------------------------------------------------
 
 
@@ -1110,17 +1126,7 @@ class GraphModel:
                 raise
         spec = read_graph_spec(path)
         base_dir = os.path.dirname(os.path.abspath(path))
-        tokenizer = None
-        if spec.get("tokenizer") is not None:
-            tokenizer = load_tokenizer(spec["tokenizer"]["type"], _safe_path(
-                base_dir, spec["tokenizer"]["file"], "tokenizer.file"))
-            bos = spec["config"].get("bos_token_id")
-            eos = spec["config"].get("eos_token_ids") or []
-            for token_id in ([] if bos is None else [bos]) + eos:
-                if tokenizer.id_to_token(token_id) is None:
-                    raise GraphFormatError(f"config token id {token_id} is not a token")
-            tokenizer.bos_token_id = bos
-            tokenizer.eos_token_id = eos[0] if eos else None
+        tokenizer = _spec_tokenizer(spec, base_dir)
         reader = ModelReader(_safe_path(base_dir, spec["weights"], "weights"))
         try:
             return cls(spec, reader, tokenizer, max_context=max_context, path=path, accel=accel)

@@ -21,6 +21,7 @@ motor externo.
 | `LanguageModel` + `NativeBackend` | Conversar con un modelo nativo (`chat`, `generate`, streaming) | Ninguna |
 | `ModelWriter` / `ModelReader` | Escribir y leer el formato de modelos de wsbuilder: un unico archivo NDJSON con el modelo y sus pesos | Ninguna |
 | `open_weights` | Leer pesos en safetensors o GGUF (mmap, sin copiar) | Ninguna |
+| `wsbuilder.models` | `import_gguf`, `import_model`, `import_weights` y `.save()`: importar un `.gguf` o un `model.json` + pesos `.ndjson` y guardarlo como `.json` + `.ndjson` | Ninguna |
 | `LanguageModel.from_file(ruta, format=)` | Cargar un modelo eligiendo el formato (`gguf`, `graph`, `ndjson`) y el fichero; un `.gguf` corre tal cual, sin convertir | Ninguna |
 | `convert_to_graph` + `GraphModel` | Ejecutar Qwen3, Qwen2, Llama o Mistral (Hugging Face o GGUF) y Gemma 1/2/3, Phi-3, Qwen2-MoE, Qwen3-MoE, Mixtral y los DeepSeek-R1 destilados (GGUF) | Ninguna |
 | `ollama_gguf_path` | Encontrar el GGUF de un modelo descargado con `ollama pull` | Ninguna |
@@ -357,6 +358,37 @@ ollama_gguf_path("qwen3:0.6b", layers=True)            # {"model": ..., "templat
   coincide con el calculo exacto de los pesos; llama.cpp cuantiza ademas las
   activaciones (`Q8_K`) en sus productos, asi que sus logits difieren un poco y,
   cuando dos tokens estan casi empatados, la eleccion greedy puede diferir.
+
+### Importar y guardar: `wsbuilder.models`
+
+```python
+from wsbuilder import models
+
+modelo = models.import_gguf("/modelos/qwen3-8b-q4_k_m.gguf")   # un .gguf
+print(modelo.chat([{"role": "user", "content": "hola"}]))
+modelo.save("/modelos/qwen3-8b")     # qwen3-8b.json + qwen3-8b.ndjson + qwen3-8b.tokenizer.json
+
+modelo = models.import_model("/modelos/qwen3-8b.json")           # pesos: los que nombra el .json
+modelo = models.import_model("/modelos/qwen3-8b.json",
+                             weights="/modelos/otros-pesos.ndjson")
+modelo.import_weights("/modelos/mas-pesos.ndjson")               # cambia los pesos
+pesos = models.import_weights("/modelos/qwen3-8b.ndjson")        # un ModelReader
+```
+
+- `import_gguf(ruta)`: el grafo sale de los metadatos del GGUF y los tensores
+  se quedan en el archivo mapeado hasta que el modelo se usa o se guarda.
+- `import_model(ruta_json, weights=None)`: un `model.json` (o su directorio)
+  con sus pesos NDJSON (ruta o lector de `import_weights`); por defecto los
+  que indica su campo `weights`. Si faltan tensores del grafo, `GraphFormatError`.
+- `modelo.save(ruta)` escribe `<ruta>.json` (el grafo), `<ruta>.ndjson` (los
+  pesos, en su dtype: los bloques cuantizados se copian byte a byte) y
+  `<ruta>.tokenizer.json`, de forma atomica y tensor a tensor, asi que un
+  modelo mas grande que la RAM tambien se guarda; `ruta` puede acabar en
+  `.json` o `.ndjson`. Devuelve la ruta del `.json`, que `import_model` lee de
+  vuelta.
+- `chat`, `generate`, `stream` y `stream_chat` ejecutan el modelo; las matrices
+  se cargan la primera vez (`modelo.graph(accel=..., max_context=...)` elige
+  como). `close()` o `with` liberan el archivo.
 
 ### Cargar un modelo: formato + fichero
 

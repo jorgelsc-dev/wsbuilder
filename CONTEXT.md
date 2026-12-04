@@ -80,6 +80,7 @@ src/wsbuilder/          paquete (layout src; setuptools package-dir "" = "src")
   ia_text.py ia_audio.py tokens UTF-8, vectores de texto y audio WAV PCM
   bpe.py                tokenizador BPE byte-level (Qwen2/Qwen3, Llama 3, GPT-2) y plantilla de chat Qwen3
   spm.py                tokenizador SentencePiece de GGUF (Gemma, Phi-3, Llama 2, Mistral), como llama.cpp
+  models.py             import_gguf/import_model/import_weights y Model.save (.json + .ndjson)
   ollama.py             ollama_gguf_path: blob GGUF de un modelo de `ollama pull` (manifiesto + blobs)
   graph.py graph_convert.py  motor genérico de modelos (model.json + weights.ndjson) y conversores HF/GGUF
   accel.py _accel_kernels.c  aceleración del motor de grafo (python, native en C propio, process)
@@ -112,7 +113,7 @@ tests, a `tests/`; los de docs, a `docs/`.
 | HTTP/3 y WebSocket sobre HTTP/3 | `http3.py`, `http3_server.py`, `http3_websocket.py`, `qpack.py` | `test_http3.py`, `test_http3_server.py`, `test_http3_streaming.py`, `test_http3_streaming_udp.py` | `http-versions.md` |
 | Transporte QUIC | `quic/` | `test_quic_protocol.py`, `test_quic_crypto.py`, `test_quic_tls.py`, `test_quic_recovery.py`, `test_quic_address.py` | `http-versions.md` |
 | Cliente QUIC/HTTP/3 y mTLS en QUIC | `quic/client.py`, `quic/tls.py`, `http3_client.py` | `test_quic_client.py` | `rpc.md` |
-| Modelos de lenguaje, motor nativo y de grafo, aceleración, formato NDJSON, lectores de pesos y tokenizador BPE | `llm.py`, `ia_lm.py`, `graph.py`, `graph_convert.py`, `accel.py`, `_accel_kernels.c`, `ndjson_model.py`, `weights.py`, `bpe.py`, `spm.py`, `ollama.py`, `ia.py` (`NeuralNetwork.save`/`load`) | `test_llm.py`, `test_ia_lm.py`, `test_graph.py`, `test_graph_gguf.py`, `test_accel.py`, `test_ndjson_model.py`, `test_weights.py`, `test_quants.py`, `test_bpe.py`, `test_ollama.py` | `llm.md`, `ia.md` |
+| Modelos de lenguaje, motor nativo y de grafo, aceleración, formato NDJSON, lectores de pesos y tokenizador BPE | `llm.py`, `ia_lm.py`, `graph.py`, `graph_convert.py`, `accel.py`, `_accel_kernels.c`, `ndjson_model.py`, `weights.py`, `bpe.py`, `spm.py`, `ollama.py`, `models.py`, `ia.py` (`NeuralNetwork.save`/`load`) | `test_llm.py`, `test_models.py`, `test_ia_lm.py`, `test_graph.py`, `test_graph_gguf.py`, `test_accel.py`, `test_ndjson_model.py`, `test_weights.py`, `test_quants.py`, `test_bpe.py`, `test_ollama.py` | `llm.md`, `ia.md` |
 | RPC entre servicios y codec CBOR | `rpc.py`, `codec.py`, `app.py` (`App.rpc`) | `test_rpc.py`, `test_codec.py`, `test_optional_extras.py` | `rpc.md` |
 | WebSocket y frames | `ws.py` | `test_ws.py`, `test_server.py` | `websocket.md` |
 | SQLite, ORM y réplicas | `orm.py`, `db_replicas.py` | `test_orm.py`, `test_orm_replicas.py` | `data-orm.md`, `persistence.md` |
@@ -438,6 +439,9 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   lee `manifests/<registro>/<espacio>/<modelo>/<tag>` y devuelve
   `blobs/sha256-<hex>` de la capa `application/vnd.ollama.image.model`
   (valida nombre, digest y tamaño); no ejecuta Ollama.
+- `models.py`: `import_gguf`, `import_model(json, weights=)`, `import_weights` y
+  `Model` (`save(path)` escribe `.json`, `.ndjson` y `.tokenizer.json`; `graph()`
+  crea el `GraphModel` perezoso; `_spec_tokenizer` de `graph.py`).
 - Carga por formato: `LanguageModel.from_file(path, format=None)` con
   `LOADABLE_FORMATS` (`gguf`, `graph`, `ndjson`; `_check_format` detecta y
   rechaza con `ValueError`); `import_file(format=)` y `POST import`
