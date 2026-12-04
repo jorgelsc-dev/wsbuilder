@@ -80,7 +80,7 @@ src/wsbuilder/          paquete (layout src; setuptools package-dir "" = "src")
   ia_text.py ia_audio.py tokens UTF-8, vectores de texto y audio WAV PCM
   bpe.py                tokenizador BPE byte-level (Qwen2/Qwen3, Llama 3, GPT-2) y plantilla de chat Qwen3
   spm.py                tokenizador SentencePiece de GGUF (Gemma, Phi-3, Llama 2, Mistral), como llama.cpp
-  ollama.py             ollama_gguf_path: blob GGUF de un modelo de `ollama pull` (manifiesto + blobs)
+  ollama.py             ollama_gguf_path (blob GGUF de `ollama pull`) y ollama_pull/ollama_manifest (descarga del registro OCI sin Ollama, también hf.co)
   graph.py graph_convert.py  motor genérico de modelos (model.json + weights.ndjson) y conversores HF/GGUF
   accel.py _accel_kernels.c  aceleración del motor de grafo (python, native en C propio, process)
 tests/                  suite unittest ejecutada con pytest (test_*.py)
@@ -437,11 +437,19 @@ console_level="warning")` con `log(level, event, message="", exc=None,
 - Ollama (`ollama.py`): `ollama_gguf_path(name, models_dir=None, layers=False)`
   lee `manifests/<registro>/<espacio>/<modelo>/<tag>` y devuelve
   `blobs/sha256-<hex>` de la capa `application/vnd.ollama.image.model`
-  (valida nombre, digest y tamaño); no ejecuta Ollama.
+  (valida nombre, digest y tamaño; capas que no sean el modelo pueden faltar);
+  no ejecuta Ollama. `ollama_pull(name, models_dir=None)` descarga del registro
+  (API OCI `/v2/.../manifests|blobs`, `_registry_base`; HTTP solo para
+  `localhost`/`127.0.0.1`) con SHA-256 por blob vía `download_file`, sin
+  proyectores ni adaptadores (`DEFAULT_PULL_LAYERS`), y escribe el manifiesto
+  al final; `ollama_manifest` lo lee. `ModelStore.download_ollama` descarga a
+  `<raíz>/.ollama`, convierte (generación desde la capa `params`) y borra los
+  blobs salvo `keep_gguf`; ruta HTTP `{"ollama": ...}` comprueba el host del
+  registro en `download_hosts`.
 - Modelos de grafo (`graph.py`, `graph_convert.py`): `model.json`
   (`"format": "wsbuilder-graph"`, `config`, `weights` y `tokenizer` relativos sin
   `..`, `tokenizer.type` `bpe`/`sentencepiece` (`load_tokenizer`),
-  `chat_template` `qwen3`/`chatml`/`llama3`/`gemma`/`phi3`, `graph` con `embed`,
+  `chat_template` `qwen3`/`chatml`/`llama3`/`gemma`/`phi3`/`deepseek`, `graph` con `embed`,
   `blocks` {`count`, `ops`} con nombres `blk.{i}.*` y `head`) más
   `weights.ndjson`. `GraphModel.load` valida el grafo (op, atributo, clave,
   tensor, forma o valor desconocidos → `GraphFormatError`) y ejecuta por token
@@ -449,15 +457,23 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   arquitectura. Ops v1 en `GRAPH_OPS` (rms_norm, layer_norm, linear, add, mul,
   scale, silu, gelu, gelu_tanh, relu, split, head_rms_norm, rope neox/interleaved
   con `freq_factors`, `scaling` linear/yarn y `mscale`, attention con
-  GQA/sliding_window/softcap, softcap); `"layers": [...]` limita una op de bloque
-  a esos bloques (SWA alterna de Gemma 2/3).
+  GQA/sliding_window/softcap, softcap, moe con router softmax/sigmoid, top-k,
+  `norm_topk`, `weights_scale`, `router_bias` y experto compartido; nombres de
+  experto con `{e}`, hasta `MAX_EXPERTS`); `"layers": [...]` limita una op de
+  bloque a esos bloques (SWA alterna de Gemma 2/3, capas densas de un MoE).
+  `OP_TENSOR_KEYS`/`MOE_EXPERT_KEYS` listan los atributos que nombran tensores
+  (`_graph_tensors(graph, limit=)` los expande).
   `generate`/`stream`/`chat`/`stream_chat`/`encode_chat` (sin inyección de
   control), `GraphBackend` (interfaz de `NativeBackend`) y
   `LanguageModel.from_graph`. `convert_to_graph(source, out_dir, dtype=None)`
   convierte un directorio HF o un GGUF de qwen3, qwen2, llama o mistral, y GGUF
-  de gemma/gemma2/gemma3/phi3 (`ARCHITECTURES`, `_GGUF_ONLY`); un tensor que el
-  grafo no usaría lanza `NotImplementedError` (MoE aún no), salvo los de visión
-  (`v.`, `mm.`). Conserva sin descuantizar los tipos de bloque del runtime.
+  de gemma/gemma2/gemma3/phi3/qwen2moe/qwen3moe (`ARCHITECTURES`, `_GGUF_ONLY`;
+  Mixtral es `llama` con expertos, `_moe_params`); los expertos 3-D
+  `ffn_*_exps` se parten en `blk.N.ffn_*_exps.E.weight` (`_ExpertSource`). Un
+  vocabulario con `<｜User｜>` usa la plantilla `deepseek` (R1 destilados); el
+  pre-tokenizador GGUF `deepseek-r1-qwen` es el de Qwen2. `deepseek2` (MLA) aún
+  no. Un tensor que el grafo no usaría lanza `NotImplementedError`, salvo los
+  de visión (`v.`, `mm.`). Conserva sin descuantizar los tipos de bloque del runtime.
   Llama en GGUF usa RoPE `interleaved` (Q/K permutados por llama.cpp); Qwen,
   Gemma y Phi-3, `neox`. Gemma en GGUF ya trae el +1 en las normas. `ModelStore` los guarda y carga (formato `graph`).
 - Aceleración (`accel.py`): `linear` y `attention` del grafo usan un backend

@@ -126,7 +126,7 @@ completa en [RPC entre servicios](rpc.md).
 | Tokenizador SentencePiece | `SentencePieceTokenizer` (`from_gguf_metadata`, `from_json`, `from_file`, `to_json`) |
 | HTTP | `install_llm`, `App.enable_llm` |
 | Formato NDJSON | `ModelReader`, `ModelWriter`, `ModelTensor`, `ModelFormatError`, `MODEL_FORMAT`, `is_model_file`, `read_model_header` |
-| Modelos de grafo | `GraphModel` (`accel=`, `accel_name`), `GraphBackend`, `GraphCache`, `GraphFormatError`, `GRAPH_FORMAT`, `GRAPH_OPS`, `convert_to_graph`, `ollama_gguf_path`, `LanguageModel.from_graph` |
+| Modelos de grafo | `GraphModel` (`accel=`, `accel_name`), `GraphBackend`, `GraphCache`, `GraphFormatError`, `GRAPH_FORMAT`, `GRAPH_OPS`, `convert_to_graph`, `ollama_gguf_path`, `ollama_pull`, `ollama_manifest`, `ModelStore.download_ollama`, `LanguageModel.from_graph` |
 | Pesos safetensors y GGUF | `open_weights`, `detect_weights_format`, `SafetensorsReader`, `ShardedSafetensors`, `GGUFReader`, `WeightTensor`, `WeightsFormatError` |
 
 Guia completa en [Modelos de lenguaje](llm.md).

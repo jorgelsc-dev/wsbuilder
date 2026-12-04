@@ -217,7 +217,7 @@ def _summarize_graph(directory):
         raise ValueError(f"graph.blocks.count must be an integer between 0 and the "
                          f"{len(names)} tensors of the weights")
     try:
-        used = _graph_tensors(spec["graph"])
+        used = _graph_tensors(spec["graph"], limit=4 * len(names) + 64)
     except (KeyError, TypeError, AttributeError) as exc:
         raise ValueError("model.json has a malformed graph") from exc
     missing = [name for name in used if name not in names]
@@ -835,12 +835,14 @@ class ModelStore:
         return self._convert_path(path, name=name, model_id=model_id, dtype=dtype,
                                   source=f"convert:{origin}", graph_name=name or label)
 
-    def _convert_path(self, path, *, name, model_id, dtype, source, graph_name=None):
+    def _convert_path(self, path, *, name, model_id, dtype, source, graph_name=None,
+                      generation=None):
         from .graph_convert import convert_to_graph
 
         staged_dir = self._staging_dir("convert")
         try:
-            convert_to_graph(path, staged_dir, dtype=dtype, name=graph_name)
+            convert_to_graph(path, staged_dir, dtype=dtype, name=graph_name,
+                             generation=generation)
             return self._register_graph(staged_dir, name=name, model_id=model_id, source=source)
         except BaseException:
             shutil.rmtree(staged_dir, ignore_errors=True)
@@ -926,6 +928,53 @@ class ModelStore:
                                       source=f"hf:{repo}@{revision}", graph_name=label)
         finally:
             shutil.rmtree(download_dir, ignore_errors=True)
+
+    def download_ollama(self, model, *, convert=True, name=None, model_id=None, dtype=None,
+                        models_dir=None, keep_gguf=None, token=None, progress=None,
+                        cancel_event=None, timeout=60.0, max_bytes=DEFAULT_MAX_DOWNLOAD_BYTES,
+                        allow_http=False):
+        """Download an Ollama model from its registry, without Ollama, and store it.
+
+        ``model`` is a name as ``ollama pull`` takes it: ``"deepseek-r1:7b"``,
+        ``"qwen3:30b"``, ``"qwen2.5-coder:14b"`` or, from any GGUF repository
+        of Hugging Face, ``"hf.co/<owner>/<repo>:<quant>"``. The blobs are
+        verified by SHA-256 (:func:`~wsbuilder.ollama.ollama_pull`) into
+        ``models_dir``, by default ``<store>/.ollama`` (pass
+        :func:`~wsbuilder.ollama.ollama_models_dir` to share Ollama's own
+        directory: a model it already has is not downloaded again).
+
+        With ``convert`` (the default) the GGUF is converted to a graph model,
+        with the sampling defaults of the model's Ollama ``params`` layer, and
+        that graph is returned; otherwise the GGUF itself is stored. The
+        downloaded blobs are deleted afterwards when they went to the default
+        directory, unless ``keep_gguf=True`` (an interrupted conversion can
+        then restart without downloading again).
+        """
+        from .ollama import ollama_gguf_path, ollama_pull
+
+        private = models_dir is None
+        directory = os.path.join(self.root, ".ollama") if private else os.fspath(models_dir)
+        keep = (not private) if keep_gguf is None else bool(keep_gguf)
+        path = ollama_pull(model, directory, token=token, progress=progress, timeout=timeout,
+                           max_bytes=max_bytes, allow_http=allow_http,
+                           cancel_event=cancel_event)
+        label = name or str(model).strip()
+        source = f"ollama:{str(model).strip()}"
+        layers = ollama_gguf_path(model, directory, layers=True)
+        try:
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadError("download cancelled")
+            if convert:
+                return self._convert_path(path, name=name, model_id=model_id, dtype=dtype,
+                                          source=source, graph_name=label,
+                                          generation=_ollama_generation(layers.get("params")))
+            record = self.import_file(path, name=label, model_id=model_id, move=not keep)
+            record.source = source
+            self._write_manifest(record)
+            return record
+        finally:
+            if not keep:
+                _remove_ollama_model(model, directory, layers)
 
     @staticmethod
     def _hf_shards(index_path, by_path):
@@ -1103,6 +1152,50 @@ class ModelStore:
             loaded, self._loaded = self._loaded, {}
         for model in loaded.values():
             _close(model)
+
+
+#: Ollama ``params`` keys -> graph generation keys.
+_OLLAMA_PARAMS = {"temperature": "temperature", "top_k": "top_k", "top_p": "top_p",
+                  "repeat_penalty": "repeat_penalty"}
+
+
+def _ollama_generation(params_path):
+    """Sampling defaults of an Ollama ``params`` layer (JSON); unknown keys are ignored."""
+    if params_path is None:
+        return {}
+    try:
+        with open(params_path, "rb") as handle:
+            params = json.loads(handle.read(1024 * 1024).decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {}
+    out = {}
+    for key, target in _OLLAMA_PARAMS.items():
+        value = params.get(key) if isinstance(params, dict) else None
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+            out[target] = int(value) if key == "top_k" else float(value)
+    return out
+
+
+def _remove_ollama_model(model, directory, layers):
+    """Delete the manifest and the blobs :meth:`ModelStore.download_ollama` fetched."""
+    from .ollama import _parse_name
+
+    registry, namespace, name, tag = _parse_name(model)
+    paths = list(layers.values())
+    manifest = os.path.join(directory, "manifests", registry, namespace, name, tag)
+    try:
+        with open(manifest, "rb") as handle:
+            config = (json.loads(handle.read(1024 * 1024).decode("utf-8")).get("config") or {})
+        digest = str(config.get("digest", ""))
+        if re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            paths.append(os.path.join(directory, "blobs", digest.replace(":", "-")))
+    except (OSError, UnicodeDecodeError, ValueError, AttributeError):
+        pass
+    for path in [manifest, *paths]:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
 
 
 def _native_loader(record, **options):
@@ -1391,7 +1484,10 @@ def install_llm(app, store=None, *, prefix="/api/llm", models=None, allow_downlo
     ``import`` also takes a graph ``model.json`` or its directory; ``convert``
     (``{"source", "name", "dtype"}``, with ``allow_import``) and ``download``
     with ``{"repo", "convert": true}`` (a whole Hub repository, see
-    :meth:`ModelStore.download_huggingface_model`) run as tasks. With ``openai_path`` (``"/v1"``),
+    :meth:`ModelStore.download_huggingface_model`) or ``{"ollama": "deepseek-r1:7b"}``
+    (an Ollama registry model, converted unless ``"convert": false``, see
+    :meth:`ModelStore.download_ollama`; ``download_hosts`` checks the
+    registry host, e.g. ``registry.ollama.ai`` or ``hf.co``) run as tasks. With ``openai_path`` (``"/v1"``),
     ``POST /v1/chat/completions`` and ``GET /v1/models`` speak the OpenAI API
     so existing clients can point at the app.
 
@@ -1501,11 +1597,20 @@ def install_llm(app, store=None, *, prefix="/api/llm", models=None, allow_downlo
                 payload = body_of(request)
             except ValueError as exc:
                 return error(400, str(exc))
+            ollama = payload.get("ollama")
+            if ollama is not None and (not isinstance(ollama, str) or payload.get("repo")
+                                       or payload.get("url")):
+                return error(400, "ollama must be a model name, without repo or url")
             whole_repo = bool(payload.get("repo") and payload.get("convert"))
             if whole_repo and payload.get("filename"):
                 return error(400, "convert downloads a whole repository; omit filename")
             try:
-                if payload.get("repo"):
+                if ollama is not None:
+                    from .ollama import _parse_name
+
+                    registry, namespace, model_name, tag = _parse_name(ollama, keep_case=True)
+                    url = f"https://{registry}/v2/{namespace}/{model_name}/manifests/{tag}"
+                elif payload.get("repo"):
                     url = huggingface_url(
                         payload["repo"],
                         "config.json" if whole_repo else str(payload.get("filename") or ""),
@@ -1529,7 +1634,13 @@ def install_llm(app, store=None, *, prefix="/api/llm", models=None, allow_downlo
                     progress["done"], progress["total"] = done, total
                     handle.metadata["progress"] = dict(progress)
 
-                if whole_repo:
+                if ollama is not None:
+                    record = store.download_ollama(
+                        ollama, convert=payload.get("convert", True) is not False,
+                        name=payload.get("name"), dtype=dtype, progress=report,
+                        cancel_event=handle.cancel_event,
+                    )
+                elif whole_repo:
                     record = store.download_huggingface_model(
                         payload["repo"], revision=str(payload.get("revision") or "main"),
                         name=payload.get("name"), dtype=dtype, progress=report,

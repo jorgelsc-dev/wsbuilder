@@ -55,6 +55,20 @@ next pull request moves those entries under the new version heading.
   into `LanguageModel`. `convert_to_graph` converts Hugging Face directories
   and GGUF files of Qwen3, Qwen2, Llama and Mistral. Pure Python, standard
   library only.
+- `ollama_pull`, `ollama_manifest` and `ModelStore.download_ollama`: download
+  models from the Ollama registry without Ollama installed (the OCI
+  distribution API `ollama pull` uses), every blob checked by SHA-256 and
+  written in Ollama's layout; `hf.co/<owner>/<repo>:<quant>` reaches any GGUF
+  repository of Hugging Face. `download_ollama` converts to a graph with the
+  sampling defaults of the model's `params` layer; `POST /api/llm/download`
+  takes `{"ollama": "deepseek-r1:7b"}`.
+- Graph op `moe` (mixture of experts: softmax or sigmoid router, top-k,
+  optional renormalisation, scale, router bias and shared expert) and GGUF
+  conversion of `qwen2moe`, `qwen3moe` and Mixtral, with stacked experts split
+  into one quantized matrix per expert.
+- DeepSeek-R1 distilled models (Ollama's `deepseek-r1` tags): the
+  `deepseek-r1-qwen` pre-tokenizer and the `deepseek` chat template, chosen
+  when the vocabulary has `<｜User｜>`/`<｜Assistant｜>`.
 - NDJSON model format version 2: base64-encoded tensors and `BF16`, `Q8_0`,
   `Q4_0` dtypes; version 1 files are still read and written.
 - `BPETokenizer.to_json()`; shared `sample_token` in `wsbuilder.ia_lm`.

@@ -963,7 +963,7 @@ class TestOps(_TempDir):
     def test_every_op_is_known(self):
         self.assertEqual(set(GRAPH_OPS), {
             "rms_norm", "layer_norm", "linear", "add", "mul", "scale", "silu", "gelu",
-            "gelu_tanh", "relu", "split", "head_rms_norm", "rope", "attention", "softcap"})
+            "gelu_tanh", "relu", "split", "head_rms_norm", "rope", "attention", "softcap", "moe"})
 
     def test_elementwise_ops(self):
         embed = self.values(5 * 6, 3.0)
@@ -991,6 +991,60 @@ class TestOps(_TempDir):
             logits = model.forward(token, 0, model.new_cache())
             for got, want in zip(logits, expected):
                 self.assertAlmostEqual(got, want, places=12)
+
+    def test_moe_sigmoid_gating_router_bias_and_scale(self):
+        hidden, count, inner, vocab = 6, 4, 5, 3
+        emb = self.values(vocab * hidden)
+        router = self.values(count * hidden, 2.0)
+        bias = [0.0, 0.9, -0.9, 0.2]
+        experts = {(kind, e): self.values(inner * hidden if kind != "down" else hidden * inner)
+                   for kind in ("gate", "up", "down") for e in range(count)}
+        shared = {kind: self.values(inner * hidden) for kind in ("gate", "up", "down")}
+        tensors = [("emb", emb, (vocab, hidden)), ("router", router, (count, hidden)),
+                   ("bias", bias, (count,))]
+        for (kind, e), values in experts.items():
+            shape = (hidden, inner) if kind == "down" else (inner, hidden)
+            tensors.append((f"{kind}.{e}", values, shape))
+        for kind, values in shared.items():
+            tensors.append((f"s{kind}", values, (hidden, inner) if kind == "down"
+                            else (inner, hidden)))
+        op = {"op": "moe", "in": ["x"], "out": "logits", "router": "router",
+              "router_bias": "bias", "experts": count, "top_k": 2, "gating": "sigmoid",
+              "norm_topk": True, "weights_scale": 2.5, "gate": "gate.{e}", "up": "up.{e}",
+              "down": "down.{e}", "shared_gate": "sgate", "shared_up": "sup",
+              "shared_down": "sdown"}
+        graph = {"embed": {"weight": "emb"}, "blocks": {"count": 0, "ops": []},
+                 "head": {"ops": [op]}}
+        model = self.load(_write_graph(self.directory, graph, tensors))
+
+        def mv(values, rows, x):
+            cols = len(x)
+            return [sum(values[r * cols + c] * x[c] for c in range(cols)) for r in range(rows)]
+
+        def mlp(gate, up, down, x):
+            g, u = mv(gate, inner, x), mv(up, inner, x)
+            return mv(down, hidden, [a / (1 + math.exp(-a)) * b for a, b in zip(g, u)])
+
+        for token in range(vocab):
+            x = emb[token * hidden:(token + 1) * hidden]
+            probs = [1 / (1 + math.exp(-v)) for v in mv(router, count, x)]
+            chosen = sorted(range(count), key=lambda e: -(probs[e] + bias[e]))[:2]
+            total = sum(probs[e] for e in chosen)
+            expected = mlp(shared["gate"], shared["up"], shared["down"], x)
+            for e in chosen:
+                out = mlp(experts["gate", e], experts["up", e], experts["down", e], x)
+                expected = [a + 2.5 * probs[e] / total * b for a, b in zip(expected, out)]
+            got = model.forward(token, 0, model.new_cache())
+            for a, b in zip(got, expected):
+                self.assertAlmostEqual(a, b, places=10)
+        for change, message in ((dict(top_k=5), "top_k"), (dict(gate="gate"), "{e}"),
+                                (dict(gating="relu"), "gating"),
+                                (dict(experts=3), "router"),
+                                (dict(shared_up=None), "shared_gate, shared_up")):
+            bad = {key: value for key, value in dict(op, **change).items() if value is not None}
+            graph["head"]["ops"] = [bad]
+            with self.assertRaisesRegex(GraphFormatError, message):
+                self.load(_write_graph(self.directory, graph, tensors))
 
     def test_fused_block_with_partial_interleaved_rope_and_sliding_window(self):
         hidden, heads, hd, rot, vocab = 8, 2, 4, 2, 7

@@ -595,6 +595,13 @@ class TestInstallLlm(unittest.TestCase):
         self.assertEqual(status, 403)
         status, _type, _body = self.call("POST", "/api/llm/download", {"url": "http://huggingface.co/x.ndjson"})
         self.assertEqual(status, 400)
+        # Ollama registry names: the registry host is checked like a URL host.
+        status, _type, body = self.call("POST", "/api/llm/download", {"ollama": "deepseek-r1:7b"})
+        self.assertEqual(status, 403)
+        self.assertIn("registry.ollama.ai", json.loads(body)["error"]["message"])
+        for payload in ({"ollama": "../x"}, {"ollama": 7},
+                        {"ollama": "qwen3", "url": "https://huggingface.co/x"}):
+            self.assertEqual(self.call("POST", "/api/llm/download", payload)[0], 400, payload)
 
     def test_download_task_reports_its_outcome(self):
         # huggingface.co is allowed but unreachable from tests: the task fails cleanly.

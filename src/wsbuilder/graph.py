@@ -73,9 +73,11 @@ __all__ = [
 
 GRAPH_FORMAT = "wsbuilder-graph"
 GRAPH_FORMAT_VERSION = 1
-CHAT_TEMPLATES = ("qwen3", "chatml", "llama3", "gemma", "phi3")
+CHAT_TEMPLATES = ("qwen3", "chatml", "llama3", "gemma", "phi3", "deepseek")
 TOKENIZER_TYPES = ("bpe", "sentencepiece")
 DEFAULT_MAX_CONTEXT = 4096
+#: Largest ``experts`` of a ``moe`` op (DeepSeek-V3 has 256, Kimi K2 384).
+MAX_EXPERTS = 1024
 DEFAULT_GENERATION = {"max_tokens": 256, "temperature": 0.8, "top_k": None, "top_p": None,
                       "repeat_penalty": None}
 _GENERATION_KEYS = ("max_tokens", "temperature", "top_k", "top_p", "repeat_penalty")
@@ -346,6 +348,20 @@ def _rms_norm(x, weight, eps):
 
 def _silu(value):
     return value / (1.0 + math.exp(-value)) if value > -700.0 else 0.0
+
+
+def _sigmoid(value):
+    if value >= 0.0:
+        return 1.0 / (1.0 + math.exp(-value))
+    exp = math.exp(value)
+    return exp / (1.0 + exp)
+
+
+def _gelu_value(value):
+    return 0.5 * value * (1.0 + math.erf(value * _INV_SQRT_2))
+
+
+_MOE_ACTIVATIONS = {"silu": _silu, "gelu": _gelu_value}
 
 
 def _number(value, where, key, *, positive=False):
@@ -684,6 +700,108 @@ class _Compiler:
                               scale, softcap)
         return run
 
+    def _moe(self, op, where, sizes, block):
+        """Mixture of experts: a router picks ``top_k`` of ``experts`` gated MLPs.
+
+        Like llama.cpp's ``build_moe_ffn``: router logits, ``softmax`` or
+        ``sigmoid`` gating, the ``top_k`` largest scores (``router_bias``
+        shifts the choice only, DeepSeek-V3), optional renormalisation
+        (``norm_topk``) and ``weights_scale``; each chosen expert computes
+        ``down(act(gate(x)) * up(x))``. ``shared_*`` adds an always-on expert,
+        scaled by ``sigmoid(shared_gate_inp . x)`` when given (Qwen2-MoE).
+        Expert tensor names hold ``{e}``, the expert number.
+        """
+        (source,) = self._inputs(op, where, sizes, 1)
+        out = self._output(op, where)
+        width = sizes[source]
+        count = _integer(self._attr(op, "experts", where), where, "experts")
+        if count > MAX_EXPERTS:
+            raise GraphFormatError(f"{where}: experts must be at most {MAX_EXPERTS}")
+        top_k = _integer(self._attr(op, "top_k", where), where, "top_k")
+        if top_k > count:
+            raise GraphFormatError(f"{where}: top_k ({top_k}) is larger than experts ({count})")
+        gating = self._attr(op, "gating", where, "softmax")
+        if gating not in ("softmax", "sigmoid"):
+            raise GraphFormatError(f"{where}: gating must be 'softmax' or 'sigmoid'")
+        act = self._attr(op, "act", where, "silu")
+        activation = _MOE_ACTIVATIONS.get(act) if isinstance(act, str) else None
+        if activation is None:
+            raise GraphFormatError(f"{where}: act must be one of {sorted(_MOE_ACTIVATIONS)}")
+        norm_topk = _flag(self._attr(op, "norm_topk", where, False), where, "norm_topk")
+        scale = _number(self._attr(op, "weights_scale", where, 1.0), where, "weights_scale",
+                        positive=True)
+        backend = self.weights.backend
+        matvec = backend.matvec
+
+        def mlp(names, what):
+            """(gate, up, down) matrices of one expert, shapes checked."""
+            gate_name, up_name, down_name = names
+            gate_shape = self.weights.matrix_shape(gate_name, where)
+            if gate_shape[1] != width or self.weights.matrix_shape(up_name, where) != gate_shape:
+                raise GraphFormatError(f"{where}: the {what} gate/up matrices must be "
+                                       f"[inner, {width}] and alike")
+            if self.weights.matrix_shape(down_name, where) != (width, gate_shape[0]):
+                raise GraphFormatError(f"{where}: the {what} down matrix must be "
+                                       f"[{width}, {gate_shape[0]}]")
+            return tuple(self.weights.matrix(name, where) for name in names)
+
+        router_name = self._tensor_name(op, "router", where, block)
+        if self.weights.matrix_shape(router_name, where) != (count, width):
+            raise GraphFormatError(f"{where}: the router {router_name!r} must be "
+                                   f"[{count}, {width}]")
+        router = self.weights.matrix(router_name, where)
+        bias_name = self._tensor_name(op, "router_bias", where, block, None)
+        router_bias = None if bias_name is None else self.weights.vector(bias_name, where, count)
+        templates = [self._tensor_name(op, key, where, block) for key in ("gate", "up", "down")]
+        if not all("{e}" in template for template in templates):
+            raise GraphFormatError(f"{where}: gate, up and down must hold {{e}}")
+        experts = [mlp([template.replace("{e}", str(expert)) for template in templates],
+                       f"expert {expert}") for expert in range(count)]
+        shared_names = [self._tensor_name(op, f"shared_{key}", where, block, None)
+                        for key in ("gate", "up", "down")]
+        shared = None
+        if any(shared_names):
+            if not all(shared_names):
+                raise GraphFormatError(f"{where}: give shared_gate, shared_up and shared_down")
+            shared = mlp(shared_names, "shared")
+        inp_name = self._tensor_name(op, "shared_gate_inp", where, block, None)
+        shared_inp = None if inp_name is None else self.weights.vector(inp_name, where, width)
+        if shared_inp is not None and shared is None:
+            raise GraphFormatError(f"{where}: shared_gate_inp needs a shared expert")
+        sizes[out] = width
+
+        def expert_out(matrices, x):
+            gate, up, down = matrices
+            hidden = list(map(_mul, map(activation, matvec(gate, x)), matvec(up, x)))
+            return matvec(down, hidden)
+
+        def run(env, _ctx):
+            x = env[source]
+            logits = matvec(router, x)
+            if gating == "softmax":
+                probs = _softmax(logits)
+            else:
+                probs = [_sigmoid(value) for value in logits]
+            choice = probs if router_bias is None else list(map(_add, probs, router_bias))
+            chosen = sorted(range(count), key=choice.__getitem__, reverse=True)[:top_k]
+            weights = [probs[index] for index in chosen]
+            if norm_topk:
+                total = sum(weights)
+                weights = [value / total for value in weights] if total > 0.0 else weights
+            result = [0.0] * width
+            for index, weight in zip(chosen, weights):
+                factor = weight * scale
+                result = [acc + factor * value
+                          for acc, value in zip(result, expert_out(experts[index], x))]
+            if shared is not None:
+                values = expert_out(shared, x)
+                if shared_inp is not None:
+                    gate = _sigmoid(sum(map(_mul, shared_inp, x)))
+                    values = [value * gate for value in values]
+                result = list(map(_add, result, values))
+            env[out] = result
+        return run
+
     _gelu = _unary(lambda value: 0.5 * value * (1.0 + math.erf(value * _INV_SQRT_2)))
     _gelu_tanh = _unary(lambda value: 0.5 * value * (
         1.0 + math.tanh(_SQRT_2_OVER_PI * (value + 0.044715 * value * value * value))))
@@ -710,6 +828,7 @@ _OP_BUILDERS = {
     "rope": _Compiler._rope,
     "attention": _Compiler._attention,
     "softcap": _Compiler._softcap,
+    "moe": _Compiler._moe,
 }
 #: The ops of graph version 1.
 GRAPH_OPS = tuple(_OP_BUILDERS)
@@ -726,7 +845,14 @@ _OP_ATTRIBUTES = {
     "split": {"sizes"},
     "rope": {"head_dim", "rotary_dim", "style", "theta", "scaling", "freq_factors", "mscale"},
     "attention": {"heads", "kv_heads", "head_dim", "scale", "sliding_window", "logit_softcap"},
+    "moe": {"router", "router_bias", "experts", "top_k", "gate", "up", "down", "act", "gating",
+            "norm_topk", "weights_scale", "shared_gate", "shared_up", "shared_down",
+            "shared_gate_inp"},
 }
+#: Tensor-name attributes of each op (``{i}`` expands per block, ``{e}`` per expert).
+OP_TENSOR_KEYS = ("weight", "bias", "freq_factors", "router", "router_bias", "shared_gate",
+                  "shared_up", "shared_down", "shared_gate_inp")
+MOE_EXPERT_KEYS = ("gate", "up", "down")
 _SPEC_KEYS = frozenset(("format", "version", "name", "architecture", "weights", "tokenizer",
                         "chat_template", "config", "generation", "graph", "metadata"))
 
@@ -838,7 +964,51 @@ def _encode_phi3(tokenizer, messages, system):
     return _encode_template(tokenizer, segments + [controls["assistant"], "\n"])
 
 
-_TEMPLATE_END_TOKENS = {"qwen3": ("<|im_end|>", "<|endoftext|>"),
+#: DeepSeek-R1 and V3 control tokens (fullwidth bars, ``\u2581`` for spaces).
+DEEPSEEK_USER = "<\uff5cUser\uff5c>"
+DEEPSEEK_ASSISTANT = "<\uff5cAssistant\uff5c>"
+DEEPSEEK_EOS = "<\uff5cend\u2581of\u2581sentence\uff5c>"
+
+
+def _added_id(tokenizer, token):
+    """Id of an added token, special or not (DeepSeek marks its turns as plain added tokens)."""
+    token_id = tokenizer.token_to_id(token)
+    if token_id is None:
+        raise ValueError(f"this chat template needs the token {token!r}")
+    return token_id
+
+
+def _encode_deepseek(tokenizer, messages, system, enable_thinking):
+    """DeepSeek-R1/V3: ``{system}<｜User｜>...<｜Assistant｜>...<｜end▁of▁sentence｜>``.
+
+    Like the official template (and Ollama's ``deepseek-r1``), system text
+    comes first without a marker, the reasoning before ``</think>`` of
+    earlier assistant turns is dropped, and the prompt ends with
+    ``<｜Assistant｜>``; ``enable_thinking=False`` appends an empty
+    ``<think>\n\n</think>\n\n`` block so the model answers directly.
+    """
+    user = _added_id(tokenizer, DEEPSEEK_USER)
+    assistant = _added_id(tokenizer, DEEPSEEK_ASSISTANT)
+    eos = _added_id(tokenizer, DEEPSEEK_EOS)
+    items = _chat_messages(messages, system)
+    segments = ["\n\n".join(content for role, content in items if role == "system")]
+    for role, content in items:
+        if role == "user":
+            segments += [user, content]
+        elif role == "assistant":
+            if "</think>" in content:
+                content = content.split("</think>", 1)[1].lstrip("\n")
+            segments += [assistant, content, eos]
+    segments.append(assistant)
+    if not enable_thinking:
+        think, end = tokenizer.token_to_id("<think>"), tokenizer.token_to_id("</think>")
+        segments += [think if think is not None else "<think>", "\n\n",
+                     end if end is not None else "</think>", "\n\n"]
+    return _encode_template(tokenizer, [segment for segment in segments if segment != ""])
+
+
+_TEMPLATE_END_TOKENS = {"deepseek": (DEEPSEEK_EOS,),
+                        "qwen3": ("<|im_end|>", "<|endoftext|>"),
                         "chatml": ("<|im_end|>", "<|endoftext|>"),
                         "llama3": ("<|eot_id|>", "<|eom_id|>", "<|end_of_text|>"),
                         "gemma": ("<end_of_turn>", "<eos>"),
@@ -1089,6 +1259,8 @@ class GraphModel:
             ids = _encode_chatml(self.tokenizer, messages, system)
         elif template == "phi3":
             ids = _encode_phi3(self.tokenizer, messages, system)
+        elif template == "deepseek":
+            ids = _encode_deepseek(self.tokenizer, messages, system, enable_thinking)
         elif template == "gemma":
             return _encode_gemma(self.tokenizer, messages, system,
                                  self.bos_token_id if self.add_bos_token else None)

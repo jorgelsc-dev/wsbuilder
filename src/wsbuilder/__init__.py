@@ -118,7 +118,7 @@ from .ndjson_model import (
     is_model_file,
     read_model_header,
 )
-from .ollama import ollama_gguf_path
+from .ollama import ollama_gguf_path, ollama_manifest, ollama_pull
 from .orm import (
     SQL,
     BlobField,
@@ -372,6 +372,8 @@ __all__ = [
     "GraphModel",
     "convert_to_graph",
     "ollama_gguf_path",
+    "ollama_manifest",
+    "ollama_pull",
     "SentencePieceTokenizer",
     "ModelRecord",
     "ModelStore",
