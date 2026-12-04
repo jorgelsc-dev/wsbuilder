@@ -112,6 +112,8 @@ class _Registry(http.server.BaseHTTPRequestHandler):
             return self.send(200, json.dumps(self.manifests[self.path]).encode())
         if "/blobs/sha256:" in self.path:
             digest = self.path.rsplit(":", 1)[1]
+            if digest not in self.blobs:  # only known hex digests reach the header
+                return self.send(404)
             return self.send(307, headers=[("Location", f"/cdn/{digest}")])
         if self.path.startswith("/cdn/") and self.path[5:] in self.blobs:
             return self.send(200, self.blobs[self.path[5:]])
