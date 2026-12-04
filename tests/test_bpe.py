@@ -12,11 +12,13 @@ from wsbuilder.bpe import (
     GPT2_PATTERN,
     LLAMA3_PATTERN,
     QWEN2_PATTERN,
+    TEKKEN_PATTERN,
     _merge_word,
     bytes_to_unicode,
     pretokenize_gpt2,
     pretokenize_llama3,
     pretokenize_qwen2,
+    pretokenize_tekken,
 )
 
 BYTE = bytes_to_unicode()
@@ -453,6 +455,50 @@ class TestPretokenizers(unittest.TestCase):
         self.assertIn(r" ?\p{N}+", GPT2_PATTERN)
         with self.assertRaises(TypeError):
             pretokenize_qwen2(None)
+
+
+def _tekken_reference(alphabet, spaces):
+    """TEKKEN_PATTERN for Python's re: each \\p class spelled out over ``alphabet``."""
+    def chars(*categories):
+        return _escape_class([c for c in alphabet if unicodedata.category(c) in categories
+                              or unicodedata.category(c)[0] in categories])
+    L, N, S = chars("L"), chars("N"), _escape_class(spaces)
+    upper, lower = chars("Lu", "Lt", "Lm", "Lo", "M"), chars("Ll", "Lm", "Lo", "M")
+    prefix = r"[^\r\n" + L + N + "]?"
+    return re.compile(
+        prefix + "[" + upper + "]*[" + lower + "]+|" + prefix + "[" + upper + "]+[" + lower
+        + "]*|[" + N + r"]| ?[^" + S + L + N + r"]+[\r\n/]*|[" + S + r"]*[\r\n]+|[" + S
+        + "]+(?![^" + S + "])|[" + S + "]+"
+    )
+
+
+class TestTekken(unittest.TestCase):
+    ALPHABET = ("aZeEHello019 \t\r\n/'.!-\u01c5\u02b0\u4e2d\u0301\u00e9\u00c9\u0663"
+                "\u00a0\u2167\U0001F600")
+
+    def test_matches_the_reference_regex(self):
+        rng = random.Random(77)
+        samples = ["HelloWorld", "XMLHttpRequest", "don't", "a/b\n/", "\u0301AB", " \u0301ab",
+                   "\u01c5a", "\u4e2dHello", "12ab", "  !!\r\n/x"]
+        alphabet = sorted(set(self.ALPHABET + "".join(samples)))
+        spaces = [c for c in alphabet if ord(c) in WHITE_SPACE]
+        pattern = _tekken_reference(alphabet, spaces)
+        samples += ["".join(rng.choice(self.ALPHABET) for _ in range(rng.randrange(25)))
+                    for _ in range(4000)]
+        for text in samples:
+            expected = [m.group() for m in pattern.finditer(text)]
+            self.assertEqual(pretokenize_tekken(text), expected, repr(text))
+
+    def test_known_examples_and_gguf_defaults(self):
+        self.assertEqual(pretokenize_tekken("HelloWorld XMLHttp 2024 ok!/\n"),
+                         ["Hello", "World", " XMLHttp", " ", "2", "0", "2", "4", " ok",
+                          "!/\n"])
+        self.assertIn(r"[\r\n/]*", TEKKEN_PATTERN)
+        metadata = dict(_gguf_metadata(), **{"tokenizer.ggml.pre": "tekken"})
+        metadata.pop("tokenizer.ggml.add_bos_token", None)
+        tok = BPETokenizer.from_gguf_metadata(metadata)
+        self.assertTrue(tok.ignore_merges)
+        self.assertEqual(tok._pretokenizer_name, "tekken")
 
 
 class TestQwen3Chat(unittest.TestCase):

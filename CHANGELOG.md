@@ -55,6 +55,29 @@ next pull request moves those entries under the new version heading.
   into `LanguageModel`. `convert_to_graph` converts Hugging Face directories
   and GGUF files of Qwen3, Qwen2, Llama and Mistral. Pure Python, standard
   library only.
+- `wsbuilder.models`: `import_gguf(path)`, `import_model(model.json,
+  weights=)`, `import_weights(path)` and `Model.save(path)`, which writes
+  `<path>.json`, `<path>.ndjson` and `<path>.tokenizer.json` tensor by tensor
+  (quantized blocks byte for byte), so a GGUF can be saved in wsbuilder's
+  format and imported back. That `.json` also loads with
+  `LanguageModel.from_file(..., format="graph")` and `ModelStore.import_file`.
+- Load a model by format and file: `LanguageModel.from_file(path, format=)`
+  (`"gguf"`, `"graph"`, `"ndjson"`), `ModelStore.import_file(..., format=)`
+  and `POST /api/llm/import` with `{"path", "format"}`. A `.gguf` file now
+  runs as it is (`GraphModel.load`, `store.load`): the graph comes from its
+  metadata and the matrices are read from the mapped file in their dtype,
+  without a conversion step.
+- Graph op `moe` (mixture of experts: softmax or sigmoid router, top-k,
+  optional renormalisation, scale, router bias and shared expert) and GGUF
+  conversion of `qwen2moe`, `qwen3moe` and Mixtral, with stacked experts split
+  into one quantized matrix per expert.
+- DeepSeek-R1 distilled models (Qwen 1.5B/7B/14B/32B, Llama 8B/70B): the
+  `deepseek-r1-qwen` pre-tokenizer and the `deepseek` chat template, chosen
+  when the vocabulary has `<｜User｜>`/`<｜Assistant｜>`.
+- Mistral chat: the `mistral-v1`, `mistral-v3`, `mistral-v3-tekken`,
+  `mistral-v7` and `mistral-v7-tekken` templates (`[INST]`/`[SYSTEM_PROMPT]`,
+  stop on `</s>`), chosen from the GGUF vocabulary like llama.cpp, and the
+  `tekken` pre-tokenizer of Mistral Nemo and Small 3 (no `regex` module).
 - NDJSON model format version 2: base64-encoded tensors and `BF16`, `Q8_0`,
   `Q4_0` dtypes; version 1 files are still read and written.
 - `BPETokenizer.to_json()`; shared `sample_token` in `wsbuilder.ia_lm`.
@@ -93,6 +116,20 @@ next pull request moves those entries under the new version heading.
 - `ollama_gguf_path(name, models_dir=None, layers=False)` finds the GGUF blob
   (and optionally the template and params layers) of a model pulled with
   Ollama.
+
+### Removed
+
+- Model sources other than a file: the LLM modules (experimental) now load a
+  model from a file in a given format (`.gguf`, `model.json` + `.ndjson`,
+  NDJSON) and nothing else. Removed `ollama_gguf_path` and the
+  `wsbuilder.ollama` module, the Hugging Face Hub helpers
+  (`huggingface_files`, `huggingface_url`, `DEFAULT_HF_ENDPOINT`,
+  `ModelStore.download_huggingface`, `ModelStore.download_huggingface_model`,
+  `POST /api/llm/download` with `"repo"`), and the conversion of Hugging Face
+  directories: `convert_to_graph` and `ModelStore.convert` take GGUF files
+  only. Migration: pass the `.gguf` file path (an Ollama blob is a plain GGUF
+  file), and download files with `ModelStore.download(url, sha256=...)`.
+  `wsbuilder.weights` still reads safetensors files.
 
 ### Changed
 

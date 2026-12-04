@@ -196,7 +196,7 @@ class _NativeMatrix:
         self.rows = rows
         self.cols = cols
         dtype = getattr(source, "dtype", None)
-        if (_LITTLE and dtype in _DTYPE_CODES and getattr(source, "encoding", None) == "base64"
+        if (_LITTLE and dtype in _DTYPE_CODES and getattr(source, "encoding", None) in ("base64", "raw")
                 and callable(getattr(source, "raw_chunks", None))):
             self._from_raw(source, dtype)
         else:

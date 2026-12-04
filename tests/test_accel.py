@@ -23,7 +23,6 @@ from test_graph import (
     graph_logits,
     random_weights,
     write_gguf,
-    write_hf_dir,
 )
 from wsbuilder import GraphModel, ModelReader, ModelWriter, accel, convert_to_graph
 
@@ -382,9 +381,9 @@ class TestGraphModels(_Close):
         self.addCleanup(directory.cleanup)
         self.directory = directory.name
         weights = random_weights(QWEN3)
-        hf = write_hf_dir(os.path.join(self.directory, "hf"), QWEN3, weights)
-        self.f32 = convert_to_graph(hf, os.path.join(self.directory, "f32"))
-        self.f16 = convert_to_graph(hf, os.path.join(self.directory, "f16"), dtype="F16")
+        plain = write_gguf(os.path.join(self.directory, "f32.gguf"), QWEN3, weights)
+        self.f32 = convert_to_graph(plain, os.path.join(self.directory, "f32"))
+        self.f16 = convert_to_graph(plain, os.path.join(self.directory, "f16"), dtype="F16")
         gguf = write_gguf(os.path.join(self.directory, "m.gguf"), QWEN3, weights,
                           q8_tensor="blk.0.ffn_down.weight")
         self.q8 = convert_to_graph(gguf, os.path.join(self.directory, "q8"))

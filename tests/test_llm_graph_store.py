@@ -1,7 +1,6 @@
 """Graph models (model.json + weights.ndjson + tokenizer.json) in ModelStore."""
 
 import hashlib
-import http.server
 import json
 import os
 import shutil
@@ -13,19 +12,9 @@ import urllib.error
 import urllib.request
 from unittest import mock
 
-from test_graph import (
-    QWEN3,
-    _f32,
-    _flat,
-    _shape,
-    random_weights,
-    safetensors_bytes,
-    write_gguf,
-    write_hf_dir,
-)
+from test_graph import QWEN3, random_weights, write_gguf
 from wsbuilder import (
     App,
-    DownloadError,
     GraphBackend,
     GraphFormatError,
     GraphModel,
@@ -67,11 +56,11 @@ class _StoreCase(unittest.TestCase):
     def path(self, *parts):
         return os.path.join(self.directory, *parts)
 
-    def hf_dir(self, name="hf", cfg=QWEN3):
-        return write_hf_dir(self.path(name), cfg, random_weights(cfg))
+    def gguf(self, name="tiny", cfg=QWEN3):
+        return write_gguf(self.path(f"{name}.gguf"), cfg, random_weights(cfg))
 
     def graph_dir(self, name="graph"):
-        convert_to_graph(self.hf_dir(f"{name}-hf"), self.path(name), name=name)
+        convert_to_graph(self.gguf(f"{name}-source"), self.path(name), name=name)
         return self.path(name)
 
     def assertStoreClean(self):
@@ -262,8 +251,8 @@ class TestImportGraph(_StoreCase):
 
 
 class TestConvert(_StoreCase):
-    def test_convert_a_hugging_face_directory(self):
-        source = self.hf_dir()
+    def test_convert_a_gguf_file_with_a_name_and_dtype(self):
+        source = self.gguf()
         record = self.store.convert(source, name="Tiny Qwen3", dtype="F16")
         self.assertEqual((record.id, record.format, record.name), ("tiny-qwen3", "graph",
                                                                    "Tiny Qwen3"))
@@ -281,25 +270,36 @@ class TestConvert(_StoreCase):
     def test_convert_a_stored_gguf_model(self):
         path = write_gguf(self.path("tiny.gguf"), QWEN3, random_weights(QWEN3))
         gguf = self.store.import_file(path, model_id="tiny-gguf")
-        with self.assertRaises(NotImplementedError) as caught:
-            self.store.load(gguf.id)
-        self.assertIn("store.convert('tiny-gguf')", str(caught.exception))
+        # The GGUF runs as it is, and like its conversion.
+        direct = self.store.load(gguf.id, accel="python")
         record = self.store.convert(gguf.id, model_id="tiny-graph")
         self.assertEqual((record.id, record.source), ("tiny-graph", "convert:tiny-gguf"))
         model = self.store.load(record.id, accel="python")
-        self.assertIsInstance(model.generate("hello", max_tokens=3, temperature=0), str)
+        text = model.generate("hello", max_tokens=3, temperature=0)
+        self.assertIsInstance(text, str)
+        self.assertEqual(direct.generate("hello", max_tokens=3, temperature=0), text)
         with self.assertRaisesRegex(ValueError, "already a graph"):
             self.store.convert(record.id)
 
-    def test_a_stored_safetensors_file_cannot_be_converted(self):
-        source = self.hf_dir()
-        record = self.store.import_file(os.path.join(source, "model.safetensors"))
+    def test_only_gguf_files_are_converted(self):
+        header = json.dumps({"x": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}})
+        header += " " * (-len(header) % 8)
+        safetensors = self.path("w.safetensors")
+        with open(safetensors, "wb") as handle:
+            handle.write(len(header).to_bytes(8, "little") + header.encode() + b"\0" * 4)
+        record = self.store.import_file(safetensors)
         self.assertEqual(record.format, "safetensors")
-        with self.assertRaisesRegex(ValueError, "config.json"):
+        with self.assertRaisesRegex(ValueError, "only GGUF"):
             self.store.convert(record.id)
+        self.store.remove(record.id)
+        with self.assertRaisesRegex(ValueError, "not a GGUF"):
+            self.store.convert(safetensors)
+        with self.assertRaisesRegex(ValueError, "not a GGUF"):
+            self.store.convert(self.directory)
+        self.assertStoreClean()
 
     def test_unsupported_architectures_and_missing_sources(self):
-        source = self.hf_dir(cfg=dict(QWEN3, architecture="gemma"))
+        source = self.gguf(cfg=dict(QWEN3, architecture="falcon"))
         with self.assertRaises(NotImplementedError):
             self.store.convert(source)
         with self.assertRaises(FileNotFoundError):
@@ -373,170 +373,13 @@ class TestStoredGraphs(_StoreCase):
 # -- a stand-in for the Hub serving whole model repositories ----------------
 
 
-def _git_oid(data):
-    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
-
-
-class _RepoHandler(http.server.BaseHTTPRequestHandler):
-    files = {}
-    lfs = set()
-    listed = {}  # overrides of the listed checksum, by path
-    seen = []
-
-    def log_message(self, *args):
-        pass
-
-    def do_GET(self):
-        type(self).seen.append(self.path)
-        if self.path.startswith("/api/models/owner/model/tree/main"):
-            entries = []
-            for path, data in self.files.items():
-                entry = {"type": "file", "path": path, "size": len(data), "oid": _git_oid(data)}
-                if path in self.lfs:
-                    entry["lfs"] = {"oid": hashlib.sha256(data).hexdigest(), "size": len(data)}
-                if path in self.listed:
-                    entry.update(self.listed[path])
-                entries.append(entry)
-            return self._send(200, json.dumps(entries).encode())
-        prefix = "/owner/model/resolve/main/"
-        if self.path.startswith(prefix):
-            data = self.files.get(urllib.parse.unquote(self.path[len(prefix):]))
-            if data is not None:
-                return self._send(200, data)
-        return self._send(404, b"missing")
-
-    def _send(self, status, body):
-        self.send_response(status)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-
-def _read(path):
-    with open(path, "rb") as handle:
-        return handle.read()
-
-
-class TestDownloadHuggingFaceModel(_StoreCase):
-    def setUp(self):
-        super().setUp()
-        source = self.hf_dir()
-        self.weights = random_weights(QWEN3)
-        _RepoHandler.files = {name: _read(os.path.join(source, name))
-                              for name in ("config.json", "tokenizer.json",
-                                           "tokenizer_config.json", "model.safetensors")}
-        _RepoHandler.files.update({"README.md": b"# readme", "pytorch_model.bin": b"x" * 64,
-                                   "extra.safetensors": b"y" * 64})
-        _RepoHandler.lfs = {"model.safetensors", "pytorch_model.bin", "extra.safetensors"}
-        _RepoHandler.listed = {}
-        _RepoHandler.seen = []
-        self.hub = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RepoHandler)
-        threading.Thread(target=self.hub.serve_forever, daemon=True).start()
-        self.addCleanup(self.hub.server_close)
-        self.addCleanup(self.hub.shutdown)
-        self.endpoint = f"http://127.0.0.1:{self.hub.server_port}"
-
-    def download(self, **options):
-        return self.store.download_huggingface_model("owner/model", endpoint=self.endpoint,
-                                                     allow_http=True, **options)
-
-    def downloaded(self):
-        prefix = "/owner/model/resolve/main/"
-        return sorted(path[len(prefix):] for path in _RepoHandler.seen if path.startswith(prefix))
-
-    def test_downloads_only_what_the_conversion_needs(self):
-        seen = []
-        record = self.download(name="Tiny", progress=lambda done, total: seen.append((done, total)))
-        self.assertEqual(self.downloaded(), ["config.json", "model.safetensors", "tokenizer.json",
-                                             "tokenizer_config.json"])
-        self.assertEqual((record.id, record.format, record.source), ("tiny", "graph",
-                                                                     "hf:owner/model@main"))
-        total = sum(len(_RepoHandler.files[name]) for name in self.downloaded())
-        self.assertEqual(seen[-1], (total, total))
-        self.assertTrue(self.store.verify(record.id))
-        self.assertEqual(os.listdir(os.path.join(self.store.root, ".staging")), [])
-        model = self.store.load(record.id, accel="python")
-        self.assertIsInstance(model.generate("hello", max_tokens=2, temperature=0), str)
-
-    def test_sharded_checkpoints(self):
-        items = list(self.weights.items())
-        half = len(items) // 2
-        shards = {"model-00001-of-00002.safetensors": items[:half],
-                  "model-00002-of-00002.safetensors": items[half:]}
-        del _RepoHandler.files["model.safetensors"]
-        weight_map = {}
-        for shard, tensors in shards.items():
-            _RepoHandler.files[shard] = safetensors_bytes(
-                [(name, "F32", _shape(value), _f32(_flat(value))) for name, value in tensors])
-            _RepoHandler.lfs.add(shard)
-            weight_map.update({name: shard for name, _value in tensors})
-        _RepoHandler.files["model.safetensors.index.json"] = json.dumps(
-            {"metadata": {}, "weight_map": weight_map}).encode()
-        record = self.download()
-        self.assertEqual(record.id, "model")
-        self.assertIn("model-00002-of-00002.safetensors", self.downloaded())
-        self.assertNotIn("extra.safetensors", self.downloaded())
-
-    def test_odd_shard_names_are_refused(self):
-        _RepoHandler.files["model.safetensors.index.json"] = json.dumps(
-            {"weight_map": {"a": "../escape.safetensors"}}).encode()
-        with self.assertRaisesRegex(DownloadError, "shard"):
-            self.download()
-        self.assertStoreClean()
-
-    def test_checksum_mismatches_fail_and_clean_up(self):
-        for path, override in (("model.safetensors", {"lfs": {"oid": "0" * 64, "size": 1}}),
-                               ("config.json", {"oid": "0" * 40})):
-            with self.subTest(path=path):
-                _RepoHandler.listed = {path: override}
-                with self.assertRaises(DownloadError):
-                    self.download()
-                self.assertStoreClean()
-
-    def test_files_without_a_checksum_need_verify_false(self):
-        _RepoHandler.listed = {"config.json": {"oid": None}}
-        with self.assertRaisesRegex(DownloadError, "verify=False"):
-            self.download()
-        self.assertStoreClean()
-        self.assertEqual(self.download(verify=False).format, "graph")
-
-    def test_a_cancel_at_the_end_of_the_download_registers_nothing(self):
-        cancel = threading.Event()
-        total = sum(len(data) for name, data in _RepoHandler.files.items()
-                    if name in ("config.json", "tokenizer.json", "tokenizer_config.json",
-                                "model.safetensors"))
-
-        def progress(done, _total):
-            if done == total:
-                cancel.set()
-
-        with self.assertRaisesRegex(DownloadError, "cancelled"):
-            self.download(progress=progress, cancel_event=cancel)
-        self.assertTrue(cancel.is_set())
-        self.assertStoreClean()
-
-    def test_missing_files_and_size_limit(self):
-        with self.assertRaisesRegex(DownloadError, "max_bytes"):
-            self.download(max_bytes=1000)
-        del _RepoHandler.files["model.safetensors"]
-        with self.assertRaisesRegex(DownloadError, "model.safetensors"):
-            self.download()
-        del _RepoHandler.files["tokenizer.json"]
-        with self.assertRaisesRegex(DownloadError, "tokenizer.json"):
-            self.download()
-        self.assertStoreClean()
-
-
-# -- HTTP ---------------------------------------------------------------------
-
-
 class TestHttpGraphRoutes(_StoreCase):
     def setUp(self):
         super().setUp()
         self.app = App()
         self.addCleanup(self.app.close)
         self.app.enable_llm(self.store, allow_download=True, allow_import=True,
-                            download_hosts=["huggingface.co"],
+                            download_hosts=["models.example"],
                             backend_options={"accel": "python", "max_tokens": 3})
         self.server = HTTPServer("127.0.0.1", 0, self.app)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -581,7 +424,7 @@ class TestHttpGraphRoutes(_StoreCase):
 
     def test_convert_runs_as_a_task(self):
         status, body = self.call("POST", "/api/llm/convert",
-                                 {"source": self.hf_dir(), "name": "Over HTTP", "dtype": "F32"})
+                                 {"source": self.gguf(), "name": "Over HTTP", "dtype": "F32"})
         self.assertEqual(status, 202)
         snapshot = self.finished(body["task"])
         self.assertEqual(snapshot["status"], "completed", snapshot.get("error"))
@@ -594,32 +437,12 @@ class TestHttpGraphRoutes(_StoreCase):
             with self.subTest(bad=bad):
                 self.assertEqual(self.call("POST", "/api/llm/convert", bad)[0], 400)
 
-    def test_download_with_convert_uses_the_whole_repository(self):
-        record = self.store.import_graph(self.graph_dir())
-        with mock.patch.object(self.store, "download_huggingface_model",
-                               return_value=record) as fetch:
-            status, body = self.call("POST", "/api/llm/download",
-                                     {"repo": "owner/model", "convert": True, "dtype": "F16",
-                                      "name": "Mine"})
-            self.assertEqual(status, 202)
-            snapshot = self.finished(body["task"])
-        self.assertEqual(snapshot["status"], "completed", snapshot.get("error"))
-        self.assertEqual(snapshot["result"]["id"], record.id)
-        args, kwargs = fetch.call_args
-        self.assertEqual(args, ("owner/model",))
-        self.assertEqual((kwargs["dtype"], kwargs["name"], kwargs["revision"]),
-                         ("F16", "Mine", "main"))
-        self.assertEqual(self.call("POST", "/api/llm/download",
-                                   {"repo": "owner/model", "convert": True,
-                                    "filename": "model.safetensors"})[0], 400)
-        self.assertEqual(self.call("POST", "/api/llm/download",
-                                   {"repo": "bad", "convert": True})[0], 400)
-
-    def test_download_with_convert_respects_hosts(self):
-        with mock.patch.dict(os.environ, {"HF_ENDPOINT": "https://mirror.example"}):
-            status, _body = self.call("POST", "/api/llm/download",
-                                      {"repo": "owner/model", "convert": True})
-        self.assertEqual(status, 403)
+    def test_downloads_take_an_https_url_of_an_allowed_host(self):
+        for body, status in (({"url": "https://elsewhere.example/m.gguf"}, 403),
+                             ({"url": "http://models.example/m.gguf"}, 400),
+                             ({"repo": "owner/model"}, 403)):
+            with self.subTest(body=body):
+                self.assertEqual(self.call("POST", "/api/llm/download", body)[0], status)
 
 
 if __name__ == "__main__":

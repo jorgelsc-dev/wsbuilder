@@ -21,6 +21,7 @@ __all__ = [
     "BPEStreamDecoder",
     "BPETokenizer",
     "GPT2_PATTERN",
+    "TEKKEN_PATTERN",
     "LLAMA3_PATTERN",
     "PRETOKENIZERS",
     "QWEN2_PATTERN",
@@ -29,6 +30,7 @@ __all__ = [
     "pretokenize_gpt2",
     "pretokenize_llama3",
     "pretokenize_qwen2",
+    "pretokenize_tekken",
 ]
 
 QWEN2_PATTERN = (
@@ -40,6 +42,13 @@ LLAMA3_PATTERN = (
     r"| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
 GPT2_PATTERN = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"
+#: Mistral's Tekken tokenizer (Mistral Nemo, Mistral Small 3): words split at
+#: case changes, digits one by one, no contractions.
+TEKKEN_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
 
 _NORMALIZATION_FORMS = ("NFC", "NFD", "NFKC", "NFKD")
 _LETTER, _NUMBER, _SPACE, _OTHER = range(4)
@@ -156,6 +165,71 @@ def _match_gpt2(text, index, end):
     return _run(text, index + 1, end, kind)
 
 
+#: Tekken's letter classes: "upper" [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}] and
+#: "lower" [\p{Ll}\p{Lm}\p{Lo}\p{M}] (Lm, Lo and marks are both).
+_TEKKEN_UPPER = frozenset(("Lu", "Lt", "Lm", "Lo", "Mn", "Mc", "Me"))
+_TEKKEN_LOWER = frozenset(("Ll", "Lm", "Lo", "Mn", "Mc", "Me"))
+
+
+@functools.lru_cache(maxsize=65536)
+def _tekken_class(char):
+    category = unicodedata.category(char)
+    return category in _TEKKEN_UPPER, category in _TEKKEN_LOWER
+
+
+def _tekken_upper_run(text, start, end):
+    while start < end and _tekken_class(text[start])[0]:
+        start += 1
+    return start
+
+
+def _tekken_upper_lower(text, start, end):
+    """End of ``U*L+`` from ``start``, or None."""
+    upper_end = _tekken_upper_run(text, start, end)
+    if upper_end < end and _tekken_class(text[upper_end])[1]:
+        stop = upper_end
+        while stop < end and _tekken_class(text[stop])[1]:
+            stop += 1
+        return stop
+    # L+ needs a lower letter: U* gives back its last lower-capable character
+    # (Lm, Lo or a mark), which L+ then takes alone.
+    for index in range(upper_end - 1, start - 1, -1):
+        if _tekken_class(text[index])[1]:
+            return index + 1
+    return None
+
+
+def _match_tekken(text, index, end):
+    char = text[index]
+    kind = _char_class(char)
+    # [^\r\n\p{L}\p{N}]? before the letters is tried first with, then without.
+    starts = [index]
+    if kind != _LETTER and kind != _NUMBER and char not in _NEWLINES and index + 1 < end:
+        starts.insert(0, index + 1)
+    for start in starts:  # first alternative: U*L+
+        stop = _tekken_upper_lower(text, start, end)
+        if stop is not None:
+            return stop
+    for start in starts:  # second: U+L*, where L* is empty once U*L+ failed
+        stop = _tekken_upper_run(text, start, end)
+        if stop > start:
+            return stop
+    if kind == _NUMBER:
+        return index + 1
+    # ' ?[^\s\p{L}\p{N}]+[\r\n/]*'
+    start = None
+    if kind == _OTHER:
+        start = index
+    elif char == " " and index + 1 < end and _char_class(text[index + 1]) == _OTHER:
+        start = index + 1
+    if start is not None:
+        stop = _run(text, start + 1, end, _OTHER)
+        while stop < end and text[stop] in "\r\n/":
+            stop += 1
+        return stop
+    return _match_whitespace(text, index, end, True)
+
+
 def _scan(text, matcher, *args):
     if not isinstance(text, str):
         raise TypeError("text must be a string")
@@ -179,6 +253,11 @@ def pretokenize_llama3(text):
     return _scan(text, _match_llama_style, 3)
 
 
+def pretokenize_tekken(text):
+    """Split text like Mistral's Tekken regex (``TEKKEN_PATTERN``)."""
+    return _scan(text, _match_tekken)
+
+
 def pretokenize_gpt2(text):
     """Split text like the GPT-2 regex (``GPT2_PATTERN``)."""
     return _scan(text, _match_gpt2)
@@ -188,13 +267,19 @@ PRETOKENIZERS = {
     "qwen2": pretokenize_qwen2,
     "llama3": pretokenize_llama3,
     "gpt2": pretokenize_gpt2,
+    "tekken": pretokenize_tekken,
 }
-_PATTERN_NAMES = {QWEN2_PATTERN: "qwen2", LLAMA3_PATTERN: "llama3", GPT2_PATTERN: "gpt2"}
+_PATTERN_NAMES = {QWEN2_PATTERN: "qwen2", LLAMA3_PATTERN: "llama3", GPT2_PATTERN: "gpt2",
+                  TEKKEN_PATTERN: "tekken"}
 _GGUF_PRE_NAMES = {
     "qwen2": "qwen2",
+    # DeepSeek-R1 distilled into Qwen2.5 (1.5B/7B/14B/32B):
+    # llama.cpp splits it with the Qwen2 pattern.
+    "deepseek-r1-qwen": "qwen2",
     "llama-bpe": "llama3",
     "llama3": "llama3",
     "gpt-2": "gpt2",
+    "tekken": "tekken",
     "gpt2": "gpt2",
 }
 
@@ -639,7 +724,8 @@ class BPETokenizer:
             options.setdefault(key, metadata.get(f"tokenizer.ggml.{name}_token_id"))
         # llama.cpp's defaults for Llama 3 vocabularies when the file is silent:
         # BOS first and whole-word tokens before merges (like tokenizer.json).
-        llama3 = pretokenizer == "llama3"
+        # llama.cpp does the same for Tekken (Mistral Nemo, Small 3).
+        llama3 = pretokenizer in ("llama3", "tekken")
         for key in ("add_bos_token", "add_eos_token"):
             value = metadata.get(f"tokenizer.ggml.{key}")
             if value is None:
@@ -664,8 +750,9 @@ class BPETokenizer:
         name = self._pretokenizer_name
         byte_level = {"type": "ByteLevel", "add_prefix_space": self.add_prefix_space,
                       "trim_offsets": False, "use_regex": name == "gpt2"}
-        if name in ("qwen2", "llama3"):
-            pattern = QWEN2_PATTERN if name == "qwen2" else LLAMA3_PATTERN
+        if name in ("qwen2", "llama3", "tekken"):
+            pattern = {"qwen2": QWEN2_PATTERN, "llama3": LLAMA3_PATTERN,
+                       "tekken": TEKKEN_PATTERN}[name]
             pre_tokenizer = {"type": "Sequence", "pretokenizers": [
                 {"type": "Split", "pattern": {"Regex": pattern}, "behavior": "Isolated",
                  "invert": False},

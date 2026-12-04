@@ -21,10 +21,11 @@ motor externo.
 | `LanguageModel` + `NativeBackend` | Conversar con un modelo nativo (`chat`, `generate`, streaming) | Ninguna |
 | `ModelWriter` / `ModelReader` | Escribir y leer el formato de modelos de wsbuilder: un unico archivo NDJSON con el modelo y sus pesos | Ninguna |
 | `open_weights` | Leer pesos en safetensors o GGUF (mmap, sin copiar) | Ninguna |
-| `convert_to_graph` + `GraphModel` | Convertir Qwen3, Qwen2, Llama o Mistral (Hugging Face o GGUF) y Gemma 1/2/3 o Phi-3 (GGUF) a `model.json` + pesos NDJSON y ejecutarlos | Ninguna |
-| `ollama_gguf_path` | Encontrar el GGUF de un modelo descargado con `ollama pull` | Ninguna |
-| `ModelStore` | Directorio de modelos: importar, descargar, convertir a grafo, ejecutar, exportar, verificar y borrar | Ninguna |
-| `download_file`, `huggingface_files` | Descargas reanudables y verificadas con SHA-256 | Ninguna |
+| `wsbuilder.models` | `import_gguf`, `import_model`, `import_weights` y `.save()`: importar un `.gguf` o un `model.json` + pesos `.ndjson` y guardarlo como `.json` + `.ndjson` | Ninguna |
+| `LanguageModel.from_file(ruta, format=)` | Cargar un modelo eligiendo el formato (`gguf`, `graph`, `ndjson`) y el fichero; un `.gguf` corre tal cual, sin convertir | Ninguna |
+| `GraphModel` + `convert_to_graph` | Ejecutar un GGUF de Qwen3, Qwen2, Llama, Mistral (7B, Nemo, Small 3), Gemma 1/2/3, Phi-3, Qwen2-MoE, Qwen3-MoE, Mixtral o DeepSeek-R1 destilado, y guardarlo como `model.json` + `weights.ndjson` | Ninguna |
+| `ModelStore` | Directorio de modelos: importar, descargar, guardar un GGUF como grafo, ejecutar, exportar, verificar y borrar | Ninguna |
+| `download_file` | Descargar un fichero de modelo por HTTPS: reanudable y verificado con SHA-256 | Ninguna |
 | `LanguageModel` + `OpenAICompatibleBackend` | Opcional: usar un modelo que ya sirve otro programa por HTTP (API de OpenAI) | Ninguna |
 | `install_llm` / `App.enable_llm` | Exponer los modelos por HTTP | Ninguna |
 
@@ -90,11 +91,12 @@ Opciones de generacion: `max_tokens` (en bytes, 256 por defecto),
 ## El formato de modelos: NDJSON
 
 wsbuilder usa un solo formato para los modelos y sus pesos: un archivo
-**NDJSON** (JSON con un objeto por linea, extension `.ndjson`). Los pesos en
-safetensors o GGUF se pueden leer e importar al almacen (ver
-[Leer pesos safetensors y GGUF](#leer-pesos-safetensors-y-gguf)) y, para las
-arquitecturas soportadas, convertir a un modelo de grafo que si se ejecuta (ver
-[Modelos de grafo](#modelos-de-grafo-modeljson)).
+**NDJSON** (JSON con un objeto por linea, extension `.ndjson`). Un archivo
+GGUF de una arquitectura soportada se ejecuta tal cual y se puede guardar
+como modelo de grafo (`model.json` + pesos NDJSON, ver
+[Modelos de grafo](#modelos-de-grafo-modeljson)). Los pesos safetensors y GGUF
+tambien se pueden leer (ver
+[Leer pesos safetensors y GGUF](#leer-pesos-safetensors-y-gguf)).
 
 - **Linea 1, el modelo.** Formato, version, arquitectura, nombre, metadatos
   libres y el numero de tensores que siguen.
@@ -166,16 +168,15 @@ arquitectura. Es un directorio con tres archivos:
 - `weights.ndjson`: los tensores en el [formato NDJSON](#el-formato-de-modelos-ndjson)
   (normalmente base64, con los nombres de GGUF: `token_embd.weight`,
   `blk.0.attn_q.weight`...).
-- `tokenizer.json`: el tokenizador BPE (formato de Hugging Face) o, para los
+- `tokenizer.json`: el tokenizador BPE (formato `tokenizer.json` estandar) o, para los
   GGUF con vocabulario SentencePiece (Gemma, Phi-3, Llama 2, Mistral), el de
   [`SentencePieceTokenizer`](#tokenizador-sentencepiece-gguf).
 
 ```python
-from wsbuilder import GraphModel, LanguageModel, convert_to_graph, ollama_gguf_path
+from wsbuilder import GraphModel, LanguageModel, convert_to_graph
 
-path = convert_to_graph("Qwen3-0.6B", "qwen3-graph")      # directorio de Hugging Face
-# path = convert_to_graph("qwen3-0.6b-q8_0.gguf", "qwen3-graph")
-# path = convert_to_graph(ollama_gguf_path("qwen3:0.6b"), "qwen3-graph")  # blob de Ollama
+model = GraphModel.load("qwen3-0.6b-q8_0.gguf", max_context=2048)   # el GGUF, tal cual
+path = convert_to_graph("qwen3-0.6b-q8_0.gguf", "qwen3-graph")      # o guardado como grafo
 model = GraphModel.load(path, max_context=2048)
 print(model.chat("Hola", enable_thinking=False, max_tokens=32, temperature=0))
 
@@ -183,21 +184,22 @@ llm = LanguageModel.from_graph("qwen3-graph", temperature=0.6)   # backend Graph
 llm.chat_completion([{"role": "user", "content": "Hola"}])        # usage con tokens reales
 ```
 
-### Convertir
+### Guardar un GGUF como grafo
 
-`convert_to_graph(source, out_dir, dtype=None, name=None)` acepta un
-directorio de Hugging Face (`config.json`, `model.safetensors` o
-`model.safetensors.index.json`, `tokenizer.json`, `tokenizer_config.json` y,
-si existe, `generation_config.json`) o un archivo GGUF, y escribe los tres
-archivos. Arquitecturas soportadas: `qwen3`, `qwen2`, `llama` y `mistral`
-(Hugging Face o GGUF) y `gemma`, `gemma2`, `gemma3` y `phi3` (solo GGUF); con
-otra lanza `NotImplementedError` con la lista. Cada arquitectura es solo una
+`convert_to_graph(source, out_dir, dtype=None, name=None)` lee un archivo
+GGUF y escribe los tres archivos (un GGUF no necesita convertirse:
+`GraphModel.load` lo ejecuta tal cual, ver
+[Cargar un modelo](#cargar-un-modelo-formato-fichero);
+`models.import_gguf(ruta).save(destino)` hace lo mismo que esta funcion).
+Arquitecturas GGUF soportadas: `qwen3`, `qwen2`, `llama` (tambien Mistral y
+Mixtral), `mistral`, `gemma`, `gemma2`, `gemma3`, `phi3`, `qwen2moe` y
+`qwen3moe`; con otra lanza `NotImplementedError` con la lista. Un directorio
+lanza `ValueError`. Cada arquitectura es solo una
 funcion que construye el JSON del grafo. Tambien se rechaza
 (`NotImplementedError`) un modelo con tensores que el grafo no usaria (por
-ejemplo biases del MLP o los expertos de un MoE como `mixtral` o `qwen3moe`,
-que necesitarian un op de enrutado) o con un escalado de RoPE no soportado
+ejemplo biases del MLP) o con un escalado de RoPE no soportado
 (dinamico): mejor un error que logits incorrectos. Los tensores de vision de
-un GGUF multimodal (prefijos `v.` y `mm.`, como el Gemma 3 de Ollama) se
+un GGUF multimodal (prefijos `v.` y `mm.`, como algunos Gemma 3) se
 omiten: el grafo solo genera texto.
 
 - Las matrices conservan su tipo si el motor lo lee (`F32`, `F16`, `BF16`,
@@ -210,7 +212,7 @@ omiten: el grafo solo genera texto.
 - El tokenizador de un GGUF se genera desde sus metadatos:
   `tokenizer.ggml.model == "gpt2"` con `BPETokenizer` (`{"type": "bpe"}`) y
   `"llama"` con `SentencePieceTokenizer` (`{"type": "sentencepiece"}`).
-- Gemma: los conversores de llama.cpp y de Ollama guardan las normas con el
+- Gemma: los GGUF guardan las normas con el
   `+1` ya sumado, asi que los grafos no usan `add_unit_offset`; los embeddings
   se multiplican por `sqrt(hidden)` (`embed.scale`), el MLP usa `gelu_tanh` y
   la escala de atencion es la de llama.cpp (`1/sqrt(head_dim)`, o
@@ -224,16 +226,32 @@ omiten: el grafo solo genera texto.
   LongRoPE cortos (`rope_factors_short.weight`) se usan como `freq_factors` y
   `rope.scaling.attn_factor` como `mscale`. Como llama.cpp, no aplica la
   ventana deslizante de Phi-3.
-- RoPE: los checkpoints de Hugging Face rotan los pares `(i, i + d/2)` (estilo
-  `neox`). El conversor de llama.cpp permuta las filas de Q y K (y sus biases)
-  de los modelos **llama** para rotar pares vecinos `(2i, 2i + 1)`: esos grafos
-  usan el estilo `interleaved` con los pesos permutados. Qwen2/Qwen3 en GGUF no
-  se permutan y usan `neox`. El escalado `llama3` de Llama 3.1 se guarda como
-  `rope_freqs.weight` (divisores por frecuencia, en F32 como en llama.cpp).
-  YaRN (`rope.scaling.type = "yarn"` en GGUF, `rope_type: "yarn"` en Hugging
-  Face) se guarda como `scaling: {"type": "yarn", ...}`.
-- `generation_config.json` aporta los valores por defecto (`temperature`,
-  `top_k`, `top_p`, `repetition_penalty`) y los ids de fin de secuencia.
+- RoPE: los GGUF de modelos **llama** traen las filas de Q y K (y sus biases)
+  permutadas para rotar pares vecinos `(2i, 2i + 1)`: esos grafos usan el
+  estilo `interleaved` con los pesos tal cual. Qwen2/Qwen3 y los demas rotan
+  los pares `(i, i + d/2)` (estilo `neox`). El escalado `llama3` de Llama 3.1
+  llega como `rope_freqs.weight` (divisores por frecuencia). YaRN
+  (`rope.scaling.type = "yarn"`) se guarda como
+  `scaling: {"type": "yarn", ...}`.
+- Mezcla de expertos (GGUF `qwen2moe`, `qwen3moe` y Mixtral, que llega como
+  `llama` con `expert_count`): los bloques con router (`ffn_gate_inp`) usan el
+  op `moe`; los expertos apilados en tensores 3-D (`ffn_*_exps`) se separan en
+  una matriz por experto (`blk.N.ffn_gate_exps.E.weight`) en su cuantizacion;
+  los GGUF antiguos de Mixtral, con un tensor por experto, se usan tal cual.
+  Como llama.cpp: softmax del router, los `top_k` mejores, renormalizados en
+  Qwen3-MoE y Mixtral y no en Qwen2-MoE, cuyo experto compartido se multiplica
+  por `sigmoid(ffn_gate_inp_shexp . x)`.
+- DeepSeek-R1 destilado (en Qwen2.5 1.5B/7B/14B/32B, Llama 8B/70B o Qwen3 8B):
+  la arquitectura es la del modelo base, pero el tokenizador trae
+  `<｜User｜>`/`<｜Assistant｜>` y el grafo usa la plantilla `deepseek`. El
+  pre-tokenizador `deepseek-r1-qwen` es el de Qwen2, como en llama.cpp.
+- Mistral (arquitectura `llama`): la plantilla sale del vocabulario, con las
+  reglas de llama.cpp. Con `[SYSTEM_PROMPT]`: `mistral-v7` (Small 3, Large
+  2411) o `mistral-v7-tekken`; con el tokenizador Tekken (Nemo):
+  `mistral-v3-tekken`; con el token `[INST]`: `mistral-v3` (7B v0.3);
+  sin el token pero con `[INST]` en la plantilla Jinja del GGUF (y sin
+  `<<SYS>>`, que es Llama 2): `mistral-v1` (7B v0.1/v0.2). El pre-tokenizador
+  GGUF `tekken` reproduce la regex de Tekken sin el modulo `regex`.
 
 ### El formato `model.json`
 
@@ -264,12 +282,20 @@ omiten: el grafo solo genera texto.
 - `chat_template`: `"qwen3"` (con `enable_thinking`), `"chatml"` (Qwen2),
   `"llama3"`, `"gemma"` (`<start_of_turn>user`/`model`; el mensaje de sistema
   abre el primer turno de usuario, como en Gemma 3), `"phi3"`
-  (`<|user|>`/`<|assistant|>`/`<|end|>`) o `null` (solo `generate`). El texto de los mensajes nunca se
+  (`<|user|>`/`<|assistant|>`/`<|end|>`), `"deepseek"` (DeepSeek-R1:
+  `{sistema}<｜User｜>...<｜Assistant｜>...<｜end▁of▁sentence｜>`; quita el
+  razonamiento hasta `</think>` de los turnos anteriores del asistente y, con
+  `enable_thinking=False`, anade un bloque `<think>` vacio), `"mistral-v1"`,
+  `"mistral-v3"`, `"mistral-v3-tekken"`, `"mistral-v7"`, `"mistral-v7-tekken"`
+  (`[INST]...[/INST]`, como las plantillas de llama.cpp; las v7 con
+  `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]`, las v1/v3 ponen el sistema al principio
+  del turno de usuario) o `null` (solo `generate`). El texto de los mensajes nunca se
   convierte en tokens de control. Las plantillas son las basicas: no anaden el
   mensaje de sistema por defecto de Qwen2.5 ni la fecha de corte de Llama 3.1.
 - `config.eos_token_ids`, junto con `<|im_end|>`/`<|endoftext|>` (Qwen),
   `<|eot_id|>`/`<|eom_id|>`/`<|end_of_text|>` (Llama 3), `<end_of_turn>`/`<eos>`
-  (Gemma) o `<|end|>`/`<|endoftext|>` (Phi-3), detiene la generacion. `add_bos_token` antepone `bos_token_id` al prompt.
+  (Gemma), `<|end|>`/`<|endoftext|>` (Phi-3), `<｜end▁of▁sentence｜>`
+  (DeepSeek) o `</s>` (Mistral), detiene la generacion. `add_bos_token` antepone `bos_token_id` al prompt.
 - `generation` fija las opciones por defecto (`max_tokens`, `temperature`,
   `top_k`, `top_p`, `repeat_penalty`).
 - El grafo se ejecuta una vez por token con cache de claves y valores. `embed`
@@ -300,43 +326,105 @@ Ops de la version 1 (`GRAPH_OPS`); cada una es
 | `rope` | 1 | `head_dim`, `style` (`neox`/`interleaved`), `theta`, `rotary_dim` (parcial), `scaling` (`null`, `{"type": "linear", "factor"}` o `{"type": "yarn", "factor", "original_context", "beta_fast" (32), "beta_slow" (1), "ext_factor" (1), "attn_factor" (1)}` como `rope_yarn` de llama.cpp), `freq_factors` (tensor), `mscale` (multiplica cosenos y senos) | Rotary embeddings en la posicion del token |
 | `attention` | 3 (q, k, v) | `heads`, `kv_heads` (GQA), `head_dim`, `scale` (`1/sqrt(head_dim)`), `sliding_window`, `logit_softcap` | Atencion causal con la cache KV |
 | `softcap` | 1 | `cap` | `tanh(x / cap) * cap` (logits finales de Gemma 2) |
+| `moe` | 1 | `router` `[experts, entradas]`, `experts`, `top_k`, `gate`/`up`/`down` (nombres con `{e}`, el numero de experto), `act` (`silu`/`gelu`), `gating` (`softmax`/`sigmoid`), `norm_topk`, `weights_scale` (1), `router_bias` (solo elige, DeepSeek-V3), `shared_gate`/`shared_up`/`shared_down` y `shared_gate_inp` opcionales | Mezcla de expertos: suma de `peso * down(act(gate(x)) * up(x))` de los `top_k` expertos elegidos, mas el experto compartido |
 
 Cualquier arquitectura expresable con estas ops funciona sin tocar el motor;
-otras (mezcla de expertos, atencion con estado, normas distintas) necesitan
-ops nuevas y una nueva version del formato.
+otras (atencion latente multi-cabeza de DeepSeek-V2/V3, atencion con estado,
+normas distintas) necesitan ops nuevas. `experts` admite hasta 1024
+(`MAX_EXPERTS`).
 
-### Modelos de Ollama
-
-Ollama guarda cada modelo como un manifiesto
-(`$OLLAMA_MODELS/manifests/registry.ollama.ai/library/<modelo>/<etiqueta>`,
-por defecto bajo `~/.ollama/models`) que apunta a blobs
-(`blobs/sha256-<digest>`); la capa `application/vnd.ollama.image.model` es un
-GGUF normal. `ollama_gguf_path(nombre, models_dir=None, layers=False)` lee el
-manifiesto y devuelve la ruta del blob, sin ejecutar ni contactar a Ollama:
+### Importar y guardar: `wsbuilder.models`
 
 ```python
-from wsbuilder import GraphModel, convert_to_graph, ollama_gguf_path
+from wsbuilder import models
 
-blob = ollama_gguf_path("qwen3:0.6b")                  # o "llama3.2:1b", "usuario/modelo:tag"
-model = GraphModel.load(convert_to_graph(blob, "qwen3-graph"))
-print(model.generate("El cielo es", max_tokens=16, temperature=0))
-ollama_gguf_path("qwen3:0.6b", layers=True)            # {"model": ..., "template": ..., "params": ...}
+modelo = models.import_gguf("/modelos/qwen3-8b-q4_k_m.gguf")   # un .gguf
+print(modelo.chat([{"role": "user", "content": "hola"}]))
+modelo.save("/modelos/qwen3-8b")     # qwen3-8b.json + qwen3-8b.ndjson + qwen3-8b.tokenizer.json
+
+modelo = models.import_model("/modelos/qwen3-8b.json")           # pesos: los que nombra el .json
+modelo = models.import_model("/modelos/qwen3-8b.json",
+                             weights="/modelos/otros-pesos.ndjson")
+modelo.import_weights("/modelos/mas-pesos.ndjson")               # cambia los pesos
+pesos = models.import_weights("/modelos/qwen3-8b.ndjson")        # un ModelReader
 ```
 
-- El nombre sigue a `ollama pull`: `[registro/][espacio/]modelo[:etiqueta]`
-  (`registry.ollama.ai`, `library` y `latest` por defecto). Sin `models_dir` se
-  busca en `$OLLAMA_MODELS` o `~/.ollama/models` y en los directorios del
-  servicio de Linux (`/usr/share/ollama/.ollama/models`).
-- `layers=True` devuelve la ruta de cada capa presente: `model`, `template`,
-  `params` (JSON con las opciones por defecto), `system`, `license`,
-  `projector`, `adapter`. Falta el modelo o su blob: `FileNotFoundError`;
-  nombre o digest invalido, o un blob con un tamano distinto del manifiesto
-  (descarga interrumpida): `ValueError`.
-- Las cuantizaciones por defecto de Ollama (`Q4_K_M`: `Q4_K` y `Q6_K`, a veces
+- `import_gguf(ruta)`: el grafo sale de los metadatos del GGUF y los tensores
+  se quedan en el archivo mapeado hasta que el modelo se usa o se guarda.
+- `import_model(ruta_json, weights=None)`: un `model.json` (o su directorio)
+  con sus pesos NDJSON (ruta o lector de `import_weights`); por defecto los
+  que indica su campo `weights`. Si faltan tensores del grafo, `GraphFormatError`.
+- `modelo.save(ruta)` escribe `<ruta>.json` (el grafo), `<ruta>.ndjson` (los
+  pesos, en su dtype: los bloques cuantizados se copian byte a byte) y
+  `<ruta>.tokenizer.json`, de forma atomica y tensor a tensor, asi que un
+  modelo mas grande que la RAM tambien se guarda; `ruta` puede acabar en
+  `.json` o `.ndjson`. Devuelve la ruta del `.json`, que `import_model` lee de
+  vuelta (tambien `LanguageModel.from_file(ruta, format="graph")`,
+  `GraphModel.load` y `ModelStore.import_file`).
+- Guardar y volver a importar da el mismo modelo: mismos tensores (byte a
+  byte), mismo tokenizador y misma plantilla de chat, asi que las respuestas
+  con `temperature=0` son identicas a las del `.gguf` original.
+- `chat`, `generate`, `stream` y `stream_chat` ejecutan el modelo; las matrices
+  se cargan la primera vez (`modelo.graph(accel=..., max_context=...)` elige
+  como). `close()` o `with` liberan el archivo.
+
+### Cargar un modelo: formato + fichero
+
+Eliges el formato, das el fichero y se carga. Un `.gguf` se ejecuta tal cual:
+el grafo sale de sus metadatos y las matrices se leen del propio archivo (con
+`mmap`) en su cuantizacion, sin paso de conversion ni archivos nuevos.
+
+```python
+from wsbuilder import LanguageModel, ModelStore
+
+model = LanguageModel.from_file("/modelos/qwen3-8b-q4_k_m.gguf", format="gguf")
+print(model.chat([{"role": "user", "content": "Cuanto es 17 * 23?"}], max_tokens=512))
+
+# O dentro del almacen:
+store = ModelStore()
+record = store.import_file("/modelos/deepseek-r1-qwen-7b-q4_k_m.gguf", format="gguf")
+model = store.load(record.id)
+```
+
+| `format` | Fichero | Como corre |
+| --- | --- | --- |
+| `"gguf"` | Un archivo `.gguf` | Directo con el motor de grafos (`GraphModel.load` lo reconoce por su firma `GGUF`) |
+| `"graph"` | `model.json`, su directorio o el `.json` que escribe `Model.save` | Motor de grafos |
+| `"ndjson"` | Un modelo `wsbuilder.bytelm` | Motor nativo |
+| `None` | Cualquiera de los anteriores | Se detecta |
+
+- Un fichero de otro formato que el indicado, o un formato desconocido, lanza
+  `ValueError`. `store.import_file(ruta, format=...)` y `POST /api/llm/import`
+  con `{"path", "format"}` hacen la misma comprobacion.
+- `accel` y `max_context` se pasan a `GraphModel`; el resto son opciones de
+  generacion por defecto (`temperature`, `max_tokens`...).
+- Un safetensors suelto no trae configuracion ni tokenizador y no se puede
+  ejecutar (`NotImplementedError`).
+- Las cuantizaciones habituales (`Q4_K_M`: `Q4_K` y `Q6_K`, a veces
   `Q5_0`/`Q8_0`) se ejecutan sin descuantizar. Con temperatura 0 el resultado
   coincide con el calculo exacto de los pesos; llama.cpp cuantiza ademas las
   activaciones (`Q8_K`) en sus productos, asi que sus logits difieren un poco y,
   cuando dos tokens estan casi empatados, la eleccion greedy puede diferir.
+
+### Que modelos funcionan
+
+| Familia | Arquitectura GGUF | Estado |
+| --- | --- | --- |
+| Qwen3, Qwen2.5, Qwen2.5-Coder, QwQ | `qwen3` / `qwen2` | Funciona |
+| Qwen3-30B-A3B, Qwen3-235B-A22B | `qwen3moe` | Funciona (op `moe`) |
+| Qwen2-57B-A14B, Qwen1.5-MoE | `qwen2moe` | Funciona (op `moe`, experto compartido) |
+| DeepSeek-R1 destilado (Qwen 1.5B/7B/14B/32B, Llama 8B/70B, R1-0528 Qwen3 8B) | `qwen2` / `llama` / `qwen3` | Funciona, plantilla `deepseek` con `<think>` |
+| Mixtral 8x7B, 8x22B | `llama` con expertos | Funciona (op `moe`) |
+| Llama 2/3, Mistral 7B, Gemma 1/2/3, Phi-3 | varias | Funciona (Mistral con plantilla `mistral-v1`/`v3`) |
+| DeepSeek-V2, V2.5, Coder-V2, V3, R1 671B | `deepseek2` (atencion latente MLA + MoE) | Aun no: `NotImplementedError` |
+| Mistral Nemo, Mistral Small 3 | `llama`, tokenizador `tekken` | Funciona (plantilla `mistral-v3-tekken`/`mistral-v7-tekken`) |
+| Cuantizaciones `IQ*`, `TQ*`, `MXFP4` | | Aun no: `NotImplementedError` |
+
+Tamano y velocidad: el motor corre en CPU. Con `native`, las matrices ocupan
+en RAM lo mismo que en el GGUF (un 7B en `Q4_K_M`: ~4,7 GB; Qwen3-30B-A3B:
+~19 GB) y cada token recorre los parametros activos: un 7B denso tarda del
+orden de segundos por token y un MoE como Qwen3-30B-A3B (3B activos) va mas
+rapido que un denso de su tamano.
 
 ### Ejecutar
 
@@ -351,22 +439,21 @@ detiene con `finish_reason="length"` al llegar al limite.
 - `generate`/`stream(prompt, **opciones)` continuan un texto o una lista de
   ids; `chat`/`stream_chat(messages, enable_thinking=True, system=None,
   **opciones)` usan la plantilla. Opciones: `max_tokens` (tokens reales),
-  `temperature` (0 = greedy), `top_k`, `top_p`, `repeat_penalty` (como Hugging
-  Face y llama.cpp: divide los logits positivos de los ultimos 64 tokens y
+  `temperature` (0 = greedy), `top_k`, `top_p`, `repeat_penalty` (como
+  llama.cpp: divide los logits positivos de los ultimos 64 tokens y
   multiplica los negativos), `stop` y `seed`.
 - `generate` respeta los tokens de control escritos en el prompt (es la API de
-  completado en crudo, como en Hugging Face): si lo expones por HTTP a usuarios
+  completado en crudo): si lo expones por HTTP a usuarios
   no confiables, usa `chat`.
 - `GraphBackend(model, **defaults)` tiene la interfaz de los demas backends
   (`complete`, `chat`, `close`; `usage` cuenta tokens) y
   `LanguageModel.from_graph(path)` lo envuelve. Las filas de logits que el
   tokenizador no sabe decodificar (relleno del vocabulario) nunca se eligen.
-- `ModelStore` guarda y ejecuta modelos de grafo: `store.convert()`,
-  `store.import_graph()` y `store.download_huggingface_model()` los registran y
+- `ModelStore` guarda y ejecuta modelos de grafo: `store.convert()` (un GGUF)
+  y `store.import_graph()` los registran y
   `store.load(id)` los ejecuta (ver [Modelos de grafo en el
-  almacen](#modelos-de-grafo-en-el-almacen)). Un safetensors o GGUF suelto del
-  almacen sigue lanzando `NotImplementedError`, con la sugerencia de
-  convertirlo.
+  almacen](#modelos-de-grafo-en-el-almacen)). Un GGUF del almacen se ejecuta tal
+  cual; un safetensors suelto lanza `NotImplementedError`.
 
 ### Aceleracion
 
@@ -477,7 +564,7 @@ F16/BF16 2, F32 4; los tensores con `encoding` json se guardan como F32 o F64).
 ## Leer pesos safetensors y GGUF
 
 `wsbuilder.weights` lee los pesos publicados en los dos formatos mas comunes
-sin dependencias: **safetensors** (Hugging Face, tambien repartido en varios
+sin dependencias: **safetensors** (tambien repartido en varios
 archivos con `model.safetensors.index.json`) y **GGUF** versiones 2 y 3
 (llama.cpp). El archivo se abre con `mmap` de solo lectura y cada tensor se lee
 cuando se pide.
@@ -546,8 +633,9 @@ store.remove(record.id)
   un indice compartido, no hay nada comun que se pueda corromper. Las
   escrituras pasan por archivos temporales y `os.replace`.
 - Se aceptan modelos NDJSON de wsbuilder y archivos de pesos safetensors y
-  GGUF (formato `safetensors` o `gguf`; `store.open()` devuelve su lector y
-  `store.load()` lanza `NotImplementedError`). Otros archivos se rechazan salvo
+  GGUF (formato `safetensors` o `gguf`; `store.open()` devuelve su lector;
+  `store.load()` ejecuta un GGUF tal cual y lanza `NotImplementedError` con un
+  safetensors). Otros archivos se rechazan salvo
   que se pase `require_known_format=False` (quedan guardados con formato
   `unknown`, pero no se pueden abrir). Con la opcion por defecto un archivo
   malformado nunca entra al almacen; con `require_known_format=False` se guarda
@@ -562,17 +650,16 @@ El resumen incluye `name`, `architecture`, `parameters`, `tensors`, `dtypes`
 ### Modelos de grafo en el almacen
 
 Un modelo de grafo (`model.json` mas los pesos y el tokenizador que referencia)
-se guarda con formato `graph`, para cualquier arquitectura convertida:
+se guarda con formato `graph`:
 
 ```python
 from wsbuilder import ModelStore
 
 store = ModelStore()
-record = store.convert("Qwen3-0.6B")             # directorio de Hugging Face o archivo .gguf
-gguf = store.import_file("qwen3-0.6b-q8_0.gguf")
+record = store.convert("qwen3-0.6b-q8_0.gguf")  # un archivo .gguf, guardado como grafo
+gguf = store.import_file("qwen3-0.6b-q8_0.gguf") # o el GGUF tal cual (tambien se ejecuta)
 graph = store.convert(gguf.id, dtype="F16")      # un GGUF ya guardado, por su id
 local = store.import_graph("qwen3-graph/")       # un model.json o su directorio
-hub = store.download_huggingface_model("Qwen/Qwen3-0.6B")   # descarga, convierte y guarda
 
 bot = store.load(record.id, accel="auto", max_context=2048, temperature=0.7)
 print(bot.chat("Hola"))
@@ -596,23 +683,10 @@ store.verify(record.id)                          # comprueba todos los archivos
   fallo no deja nada en el almacen ni en `.staging`, y con `move=True`
   devuelve los archivos a su sitio.
 - **`convert(source, name=None, model_id=None, dtype=None)`.** `source` es el
-  id de un GGUF guardado o una ruta local (directorio de Hugging Face o
-  `.gguf`); un texto que coincide con un id se toma como id. Un safetensors
-  suelto del almacen no tiene `config.json` ni tokenizador: lanza
-  `ValueError` (convierte su directorio de Hugging Face). Una arquitectura no
-  soportada lanza el `NotImplementedError` del conversor. El origen queda como
-  `convert:<id o ruta>`.
-- **`download_huggingface_model(repo, revision="main", dtype=None, ...)`.**
-  Descarga solo `config.json`, `tokenizer.json`, `generation_config.json` y
-  `tokenizer_config.json` si existen, y `model.safetensors` o
-  `model.safetensors.index.json` con sus shards (nombres simples
-  `*.safetensors` que esten en el listado). Cada archivo se verifica con el
-  listado del Hub: los de LFS por su SHA-256 y los demas por su id de objeto
-  git (SHA-1 de `blob <tamano>\0` + contenido); sin ninguno de los dos se
-  rechaza salvo `verify=False`. `max_bytes` acota el total y
-  `progress(done, total)` cuenta bytes de todos los archivos. La descarga va a
-  un directorio temporal del almacen que se borra al terminar o fallar; luego
-  se convierte y se guarda con origen `hf:<repo>@<revision>`.
+  id de un GGUF guardado o la ruta de un archivo `.gguf`; un texto que
+  coincide con un id se toma como id. Otro formato lanza `ValueError`; una
+  arquitectura no soportada, el `NotImplementedError` del conversor. El
+  origen queda como `convert:<id o ruta>`.
 - **`load(id, accel=None, max_context=None, **opciones)`.** Usa
   `LanguageModel.from_graph`; `accel` y `max_context` van a `GraphModel` y el
   resto son opciones de generacion por defecto.
@@ -620,39 +694,26 @@ store.verify(record.id)                          # comprueba todos los archivos
 
 ## Descargar modelos
 
-Desde Hugging Face:
+Un fichero de modelo (`.gguf`, `.ndjson`) desde una URL HTTPS:
 
 ```python
-from wsbuilder import ModelStore, huggingface_files
-
-files = huggingface_files("usuario/mi-modelo", suffix=".ndjson")
-# [{"path": "mi-modelo.ndjson", "size": 1048576, "sha256": "..."}, ...]
+from wsbuilder import ModelStore
 
 store = ModelStore()
-record = store.download_huggingface(
-    "usuario/mi-modelo",
-    "mi-modelo.ndjson",
-    progress=lambda done, total: print(done, total),
-)
+record = store.download("https://example.com/qwen3-0.6b-q8_0.gguf", sha256="...",
+                        progress=lambda done, total: print(done, total))
 ```
 
-Desde cualquier URL HTTPS:
-
-```python
-record = store.download("https://example.com/modelo.ndjson", sha256="...")
-```
-
-- **Verificacion.** `download_huggingface` toma de la API del Hub el SHA-256
-  publicado y lo comprueba. Si no coincide, el archivo se borra y se lanza
-  `DownloadError`.
+- **Verificacion.** Con `sha256=` el resultado se comprueba; si no coincide,
+  el archivo se borra y se lanza `DownloadError`.
 - **Reanudacion.** Si la descarga se corta, el siguiente intento continua desde
   el archivo `.part` con una peticion `Range`. Solo se reanuda cuando hay un
   SHA-256 con el que verificar el resultado.
 - **Limites.** Solo se aceptan URLs `https://`. `max_bytes` acota el tamano
   (200 GiB por defecto) y `cancel_event` permite cancelar la descarga.
-- **Repositorios privados.** El token se toma de `token=` o de `HF_TOKEN` y se
-  envia solo al host original: si el Hub redirige a su CDN, la cabecera
-  `Authorization` no viaja. `HF_ENDPOINT` permite usar un mirror.
+- **Token.** `token=` se envia como `Authorization: Bearer` solo al host
+  original: si el servidor redirige a otro host (un CDN), la cabecera no
+  viaja.
 
 ## Ejecutar modelos
 
@@ -674,7 +735,8 @@ modelo. Un modelo guardado que no es de lenguaje (por ejemplo una red
 `wsbuilder.dense`) no se puede usar para conversar: `store.load` lanza
 `NotImplementedError` y la API HTTP responde 501. Tambien puedes crear un
 `LanguageModel` directamente con `LanguageModel.native(modelo)` o
-`LanguageModel.from_file("bot.ndjson")`.
+`LanguageModel.from_file("bot.ndjson")` (o `from_file("modelo.gguf",
+format="gguf")`).
 
 Opcionalmente, un modelo que ya sirve otro programa con la API de OpenAI se usa
 con `LanguageModel.from_openai("http://localhost:11434/v1", "nombre")`.
@@ -717,17 +779,15 @@ app.run("0.0.0.0", 8765)
 
 Las rutas que modifican el disco del servidor estan desactivadas por defecto:
 
-- `allow_download=True` activa `POST /api/llm/download` (`{"repo", "filename"}`
-  o `{"url", "sha256"}`). La descarga corre como tarea en segundo plano y su
-  progreso se consulta en `GET /api/llm/tasks?id=`. `download_hosts`
+- `allow_download=True` activa `POST /api/llm/download` (`{"url", "sha256",
+  "name"}`, solo `https://`). La descarga corre como tarea en segundo plano y
+  su progreso se consulta en `GET /api/llm/tasks?id=`. `download_hosts`
   restringe los hosts permitidos.
-- `allow_download=True` con `{"repo", "convert": true}` (sin `filename`)
-  descarga el repositorio completo con `download_huggingface_model`, lo
-  convierte y lo guarda como grafo; acepta `revision`, `name` y `dtype`.
-- `allow_import=True` activa `POST /api/llm/import` (`{"path"}`; tambien un
-  `model.json` o su directorio) y `POST /api/llm/convert`
-  (`{"source", "name", "dtype"}`, con un id del almacen o una ruta del
-  servidor), que corre como tarea consultable en `GET /api/llm/tasks?id=`.
+- `allow_import=True` activa `POST /api/llm/import` (`{"path", "format"}`;
+  `format` opcional: `gguf`, `graph` o `ndjson`; tambien un `model.json` o su
+  directorio) y `POST /api/llm/convert`
+  (`{"source", "name", "dtype"}`: un GGUF, por su id del almacen o una ruta
+  del servidor, guardado como grafo), que corre como tarea consultable en `GET /api/llm/tasks?id=`.
 - `allow_delete=True` activa `POST /api/llm/delete` (`{"id"}`).
 - `allow_train=True` activa `POST /api/llm/train`: entrena un modelo nativo en
   segundo plano y lo guarda en el almacen. Recibe `{"name", "texts"}` o
@@ -742,7 +802,7 @@ Las rutas que modifican el disco del servidor estan desactivadas por defecto:
 
 `wsbuilder.bpe` incluye `BPETokenizer`, un tokenizador BPE a nivel de bytes
 compatible con los de GPT-2, Qwen2/Qwen3 y Llama 3, escrito solo con la
-biblioteca estandar. Lee el `tokenizer.json` de Hugging Face o los metadatos
+biblioteca estandar. Lee un `tokenizer.json` (el formato estandar de tokenizadores BPE) o los metadatos
 `tokenizer.ggml.*` de un GGUF (ya leidos como `dict`):
 
 ```python
@@ -771,8 +831,8 @@ pieces = [stream.push(token_id) for token_id in ids]
   ultimo tampoco reconoce los tokens anadidos no especiales). `decode(ids,
   skip_special_tokens=False)` sustituye el UTF-8 invalido por U+FFFD.
 - Normalizadores soportados: ninguno, `NFC`, `NFD`, `NFKC`, `NFKD` y `Sequence`
-  de ellos. Pretokenizadores reconocidos: los patrones de Qwen2/Qwen3, Llama 3
-  y GPT-2, implementados sin el modulo `regex`; con otro patron se lanza
+  de ellos. Pretokenizadores reconocidos: los patrones de Qwen2/Qwen3, Llama 3,
+  GPT-2 y Tekken (Mistral Nemo/Small 3), implementados sin el modulo `regex`; con otro patron se lanza
   `ValueError`, salvo que se pase `pretokenizer=` (un nombre o una funcion).
 - `to_json()` devuelve el `tokenizer.json` equivalente (ida y vuelta con
   `from_json`); los ids sin uso de un GGUF se guardan en la clave de extension

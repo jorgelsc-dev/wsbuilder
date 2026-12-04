@@ -118,15 +118,15 @@ completa en [RPC entre servicios](rpc.md).
 
 | Grupo | Exportaciones |
 | --- | --- |
-| Almacen | `ModelStore` (`import_file`, `import_graph`, `convert`, `download`, `download_huggingface`, `download_huggingface_model`, `load`, `open`, `export`, `verify`), `ModelRecord` |
-| Descargas | `download_file`, `huggingface_files`, `huggingface_url`, `DownloadError` |
+| Almacen | `ModelStore` (`import_file`, `import_graph`, `convert`, `download`, `load`, `open`, `export`, `verify`), `ModelRecord` |
+| Descargas | `download_file`, `DownloadError` |
 | Motor nativo | `ByteLanguageModel`, `NativeBackend`, `format_chat`, `submit_lm_training_task`, `BYTELM_ARCHITECTURE` |
 | Ejecucion | `LanguageModel` (`native`, `from_file`, `from_graph`, `from_openai`), `OpenAICompatibleBackend`, `ModelStore(loader=...)` |
 | Tokenizador BPE | `BPETokenizer` (`from_file`, `from_json`, `from_pretrained_dir`, `from_gguf_metadata`, `encode_chat`, `to_json`), `BPEStreamDecoder`, `format_qwen3_chat` |
 | Tokenizador SentencePiece | `SentencePieceTokenizer` (`from_gguf_metadata`, `from_json`, `from_file`, `to_json`) |
 | HTTP | `install_llm`, `App.enable_llm` |
 | Formato NDJSON | `ModelReader`, `ModelWriter`, `ModelTensor`, `ModelFormatError`, `MODEL_FORMAT`, `is_model_file`, `read_model_header` |
-| Modelos de grafo | `GraphModel` (`accel=`, `accel_name`), `GraphBackend`, `GraphCache`, `GraphFormatError`, `GRAPH_FORMAT`, `GRAPH_OPS`, `convert_to_graph`, `ollama_gguf_path`, `LanguageModel.from_graph` |
+| Modelos de grafo | `GraphModel` (`accel=`, `accel_name`), `GraphBackend`, `GraphCache`, `GraphFormatError`, `GRAPH_FORMAT`, `GRAPH_OPS`, `convert_to_graph`, `open_gguf`, `LanguageModel.from_graph`, `LanguageModel.from_file(path, format=)`, `models.import_gguf`, `models.import_model`, `models.import_weights`, `models.Model.save` |
 | Pesos safetensors y GGUF | `open_weights`, `detect_weights_format`, `SafetensorsReader`, `ShardedSafetensors`, `GGUFReader`, `WeightTensor`, `WeightsFormatError` |
 
 Guia completa en [Modelos de lenguaje](llm.md).

@@ -20,8 +20,6 @@ from wsbuilder import (
     NeuralNetwork,
     OpenAICompatibleBackend,
     download_file,
-    huggingface_files,
-    huggingface_url,
     install_llm,
 )
 from wsbuilder.llm import detect_model_format, summarize_model_file
@@ -82,7 +80,7 @@ class _EchoBackend:
         pass
 
 
-# -- a stand-in for the Hugging Face Hub and its CDN ------------------------
+# -- a stand-in model host that redirects to a CDN on another host ----------
 
 
 class _HubHandler(http.server.BaseHTTPRequestHandler):
@@ -95,26 +93,13 @@ class _HubHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         type(self).seen.append((self.path, self.headers.get("Authorization"), self.headers.get("Range")))
-        if self.path.startswith("/api/models/owner/repo/tree/main"):
-            body = json.dumps(
-                [
-                    {"type": "directory", "path": "sub"},
-                    {"type": "file", "path": "README.md", "size": 10},
-                    *[
-                        {"type": "file", "path": name, "size": len(data),
-                         "lfs": {"oid": hashlib.sha256(data).hexdigest(), "size": len(data)}}
-                        for name, data in self.files.items()
-                    ],
-                ]
-            ).encode()
-            return self._send(200, body, "application/json")
         if self.path.startswith("/owner/repo/resolve/main/"):
             # Only known files are redirected, and the name written into the
             # Location header is ours, not the one the request carried.
             name = {known: known for known in self.files}.get(self.path.rsplit("/", 1)[-1])
             if name is None:
                 return self._send(404, b"missing", "text/plain")
-            # The Hub redirects weights to a CDN on another host.
+            # Model hosts often redirect weights to a CDN on another host.
             self.send_response(302)
             self.send_header("Location", f"http://localhost:{self.server.server_port}/cdn/{name}")
             self.send_header("Content-Length", "0")
@@ -219,29 +204,11 @@ class TestDownloads(HubFixture):
             download_file(f"{self.endpoint}/files/tiny.ndjson", os.path.join(self.directory, "x"))
 
     def test_the_token_does_not_follow_a_redirect_to_another_host(self):
-        url = huggingface_url("owner/repo", "tiny.ndjson", endpoint=self.endpoint)
+        url = f"{self.endpoint}/owner/repo/resolve/main/tiny.ndjson"
         download_file(url, os.path.join(self.directory, "t.ndjson"), token="secret", allow_http=True)
         by_path = {path: auth for path, auth, _range in _HubHandler.seen}
         self.assertEqual(by_path["/owner/repo/resolve/main/tiny.ndjson"], "Bearer secret")
         self.assertIsNone(by_path["/cdn/tiny.ndjson"])
-
-    def test_hub_listing_reports_sizes_and_checksums(self):
-        files = huggingface_files("owner/repo", endpoint=self.endpoint, allow_http=True)
-        by_path = {entry["path"]: entry for entry in files}
-        self.assertNotIn("sub", by_path)
-        self.assertIsNone(by_path["README.md"]["sha256"])
-        data = _HubHandler.files["tiny.ndjson"]
-        self.assertEqual(by_path["tiny.ndjson"], {"path": "tiny.ndjson", "size": len(data),
-                                                "sha256": hashlib.sha256(data).hexdigest(),
-                                                "oid": None})
-        only = huggingface_files("owner/repo", endpoint=self.endpoint, allow_http=True, suffix=".ndjson")
-        self.assertEqual([entry["path"] for entry in only], ["tiny.ndjson"])
-
-    def test_bad_repository_names(self):
-        for repo in ("noslash", "a/b/c", "../etc"):
-            with self.subTest(repo=repo), self.assertRaises(ValueError):
-                huggingface_url(repo, "x.ndjson")
-
 
 class TestStore(HubFixture):
     def test_import_list_get_export_verify_remove(self):
@@ -320,29 +287,6 @@ class TestStore(HubFixture):
         self.assertEqual(record.size, len(data))
         self.assertTrue(self.store.verify(record.id))
 
-    def test_hub_download_takes_the_checksum_from_the_listing(self):
-        record = self.store.download_huggingface(
-            "owner/repo", "tiny.ndjson", endpoint=self.endpoint, allow_http=True
-        )
-        self.assertEqual(record.source, "hf:owner/repo@main/tiny.ndjson")
-        self.assertEqual(record.sha256, hashlib.sha256(_HubHandler.files["tiny.ndjson"]).hexdigest())
-        with self.assertRaises(DownloadError):
-            self.store.download_huggingface("owner/repo", "absent.ndjson", endpoint=self.endpoint,
-                                            allow_http=True)
-        with self.assertRaises(DownloadError):
-            self.store.download_huggingface("owner/repo", "README.md", endpoint=self.endpoint,
-                                            allow_http=True)
-
-    def test_hub_download_detects_a_tampered_file(self):
-        listing_data = _HubHandler.files["tiny.ndjson"]
-        record_sha = hashlib.sha256(listing_data).hexdigest()
-        with self.assertRaises(DownloadError):
-            self.store.download_huggingface(
-                "owner/repo", "tiny.ndjson", endpoint=self.endpoint, allow_http=True,
-                sha256=record_sha[::-1],
-            )
-        self.assertEqual(self.store.list(), [])
-
     def test_format_detection(self):
         self.assertEqual(detect_model_format(_write(self.directory, "a", _model_bytes())), "ndjson")
         self.assertEqual(detect_model_format(_write(self.directory, "c", b"{}")), "unknown")
@@ -388,9 +332,8 @@ class TestStore(HubFixture):
 
     def test_gguf_download_into_the_store(self):
         _HubHandler.files["tiny.gguf"] = data = _gguf_bytes()
-        record = self.store.download_huggingface(
-            "owner/repo", "tiny.gguf", endpoint=self.endpoint, allow_http=True
-        )
+        record = self.store.download(f"{self.endpoint}/files/tiny.gguf", allow_http=True,
+                                     sha256=hashlib.sha256(data).hexdigest())
         self.assertEqual(record.format, "gguf")
         self.assertEqual(record.sha256, hashlib.sha256(data).hexdigest())
 
@@ -406,16 +349,47 @@ class TestStoreLoader(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             store.load(record.id)
 
-    def test_weight_files_cannot_be_run_yet(self):
+    def test_safetensors_cannot_be_run_and_incomplete_gguf_is_refused(self):
         directory = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
         store = ModelStore(os.path.join(directory, "models"))
         self.addCleanup(store.close)
-        for name, data in (("m.gguf", _gguf_bytes()), ("m.safetensors", _safetensors_bytes())):
-            record = store.import_file(_write(directory, name, data))
-            with self.assertRaises(NotImplementedError) as caught:
-                store.load(record.id)
-            self.assertIn(record.format, str(caught.exception))
+        record = store.import_file(_write(directory, "m.safetensors", _safetensors_bytes()))
+        with self.assertRaises(NotImplementedError) as caught:
+            store.load(record.id)
+        self.assertIn("safetensors", str(caught.exception))
+        # A GGUF without the metadata of a language model cannot run.
+        record = store.import_file(_write(directory, "m.gguf", _gguf_bytes()))
+        with self.assertRaises(ValueError):
+            store.load(record.id)
+
+    def test_pick_the_format_give_the_file_and_load_it(self):
+        from test_graph_gguf import DS_EOS, write_deepseek_r1_gguf
+
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        path, _cfg, _weights = write_deepseek_r1_gguf(os.path.join(directory, "r1.gguf"))
+        model = LanguageModel.from_file(path, format="gguf", temperature=0)
+        self.addCleanup(model.close)
+        self.assertIsInstance(model.chat([{"role": "user", "content": "hello"}],
+                                         max_tokens=2), str)
+        self.assertEqual(LanguageModel.from_file(path).backend.model.chat_template, "deepseek")
+        with self.assertRaisesRegex(ValueError, "not a ndjson model"):
+            LanguageModel.from_file(path, format="ndjson")
+        with self.assertRaisesRegex(ValueError, "unknown format"):
+            LanguageModel.from_file(path, format="onnx")
+        store = ModelStore(os.path.join(directory, "models"))
+        self.addCleanup(store.close)
+        record = store.import_file(path, format="gguf")
+        self.assertEqual(record.format, "gguf")
+        loaded = store.load(record.id, accel="python")
+        self.assertIn(DS_EOS, loaded.backend.model.tokenizer.decode(
+            [loaded.backend.model.tokenizer.token_to_id(DS_EOS)]))
+        self.assertEqual(store.list()[0].format, "gguf")
+        # The GGUF file runs as it is: nothing converted next to it.
+        self.assertEqual(sorted(os.listdir(record.directory)), ["manifest.json", "r1.gguf"])
+        with self.assertRaisesRegex(ValueError, "not a graph model"):
+            store.import_file(path, format="graph")
 
     def test_a_loader_runs_stored_models_and_is_cached_and_unloaded(self):
         directory = tempfile.mkdtemp()
@@ -534,7 +508,7 @@ class TestInstallLlm(unittest.TestCase):
         self.app.enable_llm(
             self.store, models={"eco": LanguageModel(_EchoBackend())},
             allow_download=True, allow_import=True, allow_delete=True, allow_train=True,
-            download_hosts=["huggingface.co"], backend_options={"temperature": 0},
+            download_hosts=["models.example"], backend_options={"temperature": 0},
         )
         self.server = HTTPServer("127.0.0.1", 0, self.app)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -593,13 +567,13 @@ class TestInstallLlm(unittest.TestCase):
     def test_download_endpoint_checks_hosts_and_scheme(self):
         status, _type, body = self.call("POST", "/api/llm/download", {"url": "https://evil.example/x.ndjson"})
         self.assertEqual(status, 403)
-        status, _type, _body = self.call("POST", "/api/llm/download", {"url": "http://huggingface.co/x.ndjson"})
+        status, _type, _body = self.call("POST", "/api/llm/download", {"url": "http://models.example/x.ndjson"})
         self.assertEqual(status, 400)
 
     def test_download_task_reports_its_outcome(self):
-        # huggingface.co is allowed but unreachable from tests: the task fails cleanly.
+        # models.example is allowed but unreachable from tests: the task fails cleanly.
         status, _type, body = self.call("POST", "/api/llm/download",
-                                        {"url": "https://huggingface.co/owner/repo/resolve/main/x.ndjson"})
+                                        {"url": "https://models.example/owner/repo/resolve/main/x.ndjson"})
         self.assertEqual(status, 202)
         task_id = json.loads(body)["task"]
         deadline = time.monotonic() + 30
@@ -616,6 +590,9 @@ class TestInstallLlm(unittest.TestCase):
         status, _type, body = self.call("POST", "/api/llm/import", {"path": path})
         self.assertEqual((status, json.loads(body)["id"]), (201, "another"))
         self.assertEqual(self.call("POST", "/api/llm/import", {"path": "/no/such/file"})[0], 400)
+        for fmt in ("gguf", "onnx", 3):
+            self.assertEqual(self.call("POST", "/api/llm/import",
+                                       {"path": path, "format": fmt})[0], 400, fmt)
         self.assertEqual(json.loads(self.call("POST", "/api/llm/delete", {"id": "another"})[2]),
                          {"deleted": "another"})
         self.assertEqual(self.call("POST", "/api/llm/delete", {"id": "another"})[0], 404)
