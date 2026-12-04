@@ -727,6 +727,121 @@ class TestDeepSeekR1Distill(_Case):
         self.assert_logits(model, cfg, weights, ids[:6])
 
 
+MISTRAL_V1_JINJA = ("{{ bos_token }}{% for message in messages %}{% if message['role'] == 'user' %}"
+                    "{{ '[INST] ' + message['content'] + ' [/INST]' }}{% else %}"
+                    "{{ message['content'] + eos_token }}{% endif %}{% endfor %}")
+MISTRAL_CHAT = [{"role": "system", "content": "be brief"}, {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": " hi "}, {"role": "user", "content": "world"}]
+
+
+def write_tekken_gguf(path, specials):
+    """A tiny Mistral-Nemo-like GGUF: llama architecture with a Tekken BPE vocabulary."""
+    from test_graph import MERGES, VOCAB
+
+    tokens = ["<unk>", "<s>", "</s>"] + [text for text in specials]
+    kinds = [2, 3, 3] + [3] * len(specials)
+    tokens += sorted(VOCAB, key=VOCAB.get)
+    kinds += [1] * len(VOCAB)
+    tokenizer_kv = [
+        ("tokenizer.ggml.model", GGUF_STRING, "gpt2"),
+        ("tokenizer.ggml.pre", GGUF_STRING, "tekken"),
+        ("tokenizer.ggml.tokens", GGUF_ARRAY, (GGUF_STRING, tokens)),
+        ("tokenizer.ggml.token_type", GGUF_ARRAY, (GGUF_INT32, kinds)),
+        ("tokenizer.ggml.merges", GGUF_ARRAY, (GGUF_STRING, [f"{a} {b}" for a, b in MERGES])),
+        ("tokenizer.ggml.bos_token_id", GGUF_UINT32, 1),
+        ("tokenizer.ggml.eos_token_id", GGUF_UINT32, 2),
+    ]
+    cfg = base_cfg("llama")
+    weights = make_weights(cfg, len(tokens))
+    return write_model_gguf(path, cfg, weights, tokenizer_kv), cfg, weights
+
+
+class TestMistral(_Case):
+    """Mistral's [INST] formats, chosen from the vocabulary like llama.cpp does."""
+
+    direct = True
+
+    def spm(self, specials, extra=()):
+        tokenizer_kv, vocab = spm_metadata(specials)
+        cfg = base_cfg("llama")
+        weights = make_weights(cfg, vocab)
+        path = write_model_gguf(self.path("m.gguf"), cfg, weights, [*tokenizer_kv, *extra])
+        return self.convert(path), cfg, weights
+
+    def test_v1_from_the_jinja_template(self):
+        model, cfg, weights = self.spm(
+            [], [("tokenizer.chat_template", GGUF_STRING, MISTRAL_V1_JINJA)])
+        self.assertEqual(model.chat_template, "mistral-v1")
+        tok = model.tokenizer
+        self.assertIn(tok.token_to_id("</s>"), model._stop_ids)
+        ids = model.encode_chat(MISTRAL_CHAT)
+        eos = tok.token_to_id("</s>")
+        self.assertEqual(ids.count(eos), 1)
+        text = tok.encode
+        self.assertEqual(ids, [tok.token_to_id("<s>")]
+                         + text(" [INST] be brief\n\nhello [/INST]  hi ", add_special_tokens=False)
+                         + [eos] + text(" [INST] world [/INST]", add_special_tokens=False))
+        self.assert_logits(model, cfg, weights, ids[:6])
+
+    def test_llama2_jinja_is_not_mistral(self):
+        model, _cfg, _weights = self.spm(
+            [], [("tokenizer.chat_template", GGUF_STRING, "[INST] <<SYS>> {{ x }} [/INST]")])
+        self.assertNotIn(model.chat_template, ("mistral-v1", "mistral-v3"))
+
+    def test_v3_with_inst_tokens(self):
+        model, _cfg, _weights = self.spm([("[INST]", 3), ("[/INST]", 3)])
+        self.assertEqual(model.chat_template, "mistral-v3")
+        tok = model.tokenizer
+        ids = model.encode_chat(MISTRAL_CHAT)
+        inst, end_inst = tok.token_to_id("[INST]"), tok.token_to_id("[/INST]")
+        self.assertEqual(ids.count(inst), 2)
+        self.assertEqual(ids.count(end_inst), 2)
+        self.assertEqual(ids[1], inst)
+        self.assertEqual(ids[-1], end_inst)
+        eos = tok.token_to_id("</s>")
+        text = tok.encode
+        self.assertEqual(ids, [tok.token_to_id("<s>"), inst, *text(" be brief\n\nhello",
+                         add_special_tokens=False), end_inst, *text(" hi", add_special_tokens=False),
+                         eos, inst, *text(" world", add_special_tokens=False), end_inst])
+        # A message cannot open a turn by writing the marker.
+        self.assertEqual(model.encode_chat("[INST] x [/INST]").count(inst), 1)
+
+    def test_v7_with_system_prompt_tokens(self):
+        model, _cfg, _weights = self.spm(
+            [("[INST]", 3), ("[/INST]", 3), ("[SYSTEM_PROMPT]", 3), ("[/SYSTEM_PROMPT]", 3)])
+        self.assertEqual(model.chat_template, "mistral-v7")
+        tok = model.tokenizer
+        ids = model.encode_chat(MISTRAL_CHAT)
+        names = [tok.id_to_token(i) for i in ids
+                 if tok.id_to_token(i) in ("[INST]", "[/INST]", "[SYSTEM_PROMPT]",
+                                           "[/SYSTEM_PROMPT]", "</s>")]
+        self.assertEqual(names, ["[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[INST]", "[/INST]",
+                                 "</s>", "[INST]", "[/INST]"])
+
+    def test_tekken_v3_and_v7(self):
+        for specials, template in ((["[INST]", "[/INST]"], "mistral-v3-tekken"),
+                                   (["[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]"],
+                                    "mistral-v7-tekken")):
+            with self.subTest(template=template):
+                path, cfg, weights = write_tekken_gguf(self.path(f"{template}.gguf"), specials)
+                model = self.convert(path)
+                self.assertEqual(model.chat_template, template)
+                self.assertEqual(model.tokenizer._pretokenizer_name, "tekken")
+                ids = model.encode_chat([{"role": "user", "content": "hello"}])
+                tok = model.tokenizer
+                self.assertEqual(ids[:2], [tok.token_to_id("<s>"), tok.token_to_id("[INST]")])
+                self.assertEqual(tok.decode(ids[2:-1]), "hello")
+                self.assertEqual(ids[-1], tok.token_to_id("[/INST]"))
+                self.assert_logits(model, cfg, weights, ids)
+                self.assertIsInstance(model.chat("hello", max_tokens=2, temperature=0), str)
+
+
+class TestMistralConverted(TestMistral):
+    """The same, through model.json + weights.ndjson + tokenizer.json."""
+
+    direct = False
+
+
 @unittest.skipUnless(os.environ.get("WSBUILDER_OLLAMA_MODELS"), "set WSBUILDER_OLLAMA_MODELS to "
                      "an Ollama models directory with qwen3:0.6b")
 class TestRealOllamaModel(_Case):

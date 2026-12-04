@@ -73,7 +73,12 @@ __all__ = [
 
 GRAPH_FORMAT = "wsbuilder-graph"
 GRAPH_FORMAT_VERSION = 1
-CHAT_TEMPLATES = ("qwen3", "chatml", "llama3", "gemma", "phi3", "deepseek")
+#: Mistral's chat formats, as llama.cpp names them: v1 (Mistral 7B v0.1/v0.2),
+#: v3 (v0.3, ``[INST]`` is a token), v3-tekken (Nemo) and v7 (Small 3, with
+#: ``[SYSTEM_PROMPT]``; the Tekken variant without spaces).
+MISTRAL_TEMPLATES = ("mistral-v1", "mistral-v3", "mistral-v3-tekken", "mistral-v7",
+                     "mistral-v7-tekken")
+CHAT_TEMPLATES = ("qwen3", "chatml", "llama3", "gemma", "phi3", "deepseek", *MISTRAL_TEMPLATES)
 TOKENIZER_TYPES = ("bpe", "sentencepiece")
 DEFAULT_MAX_CONTEXT = 4096
 #: Largest ``experts`` of a ``moe`` op (DeepSeek-V3 has 256, Kimi K2 384).
@@ -1032,7 +1037,56 @@ def _encode_deepseek(tokenizer, messages, system, enable_thinking):
     return _encode_template(tokenizer, [segment for segment in segments if segment != ""])
 
 
+def _marker(tokenizer, text):
+    """The id of ``text`` when it is a token of the vocabulary, else the text itself."""
+    token_id = tokenizer.token_to_id(text)
+    return text if token_id is None else token_id
+
+
+def _encode_mistral(tokenizer, messages, system, variant):
+    """Mistral's ``[INST] ... [/INST]`` prompts, like llama.cpp's mistral-v1/v3/v7 templates.
+
+    v1/v3: the system text opens the next user turn, followed by a blank
+    line; v1 puts spaces around the markers, v3 after ``[INST]`` and before
+    the answer (trimmed), v3-tekken none. v7 has ``[SYSTEM_PROMPT]`` turns
+    (with a space after each marker; none in the Tekken variant).
+    """
+    inst, end_inst = _marker(tokenizer, "[INST]"), _marker(tokenizer, "[/INST]")
+    eos = _added_id(tokenizer, "</s>")
+    items = _chat_messages(messages, system)
+    segments = []
+    if variant.startswith("mistral-v7"):
+        space = "" if variant.endswith("tekken") else " "
+        open_system = _marker(tokenizer, "[SYSTEM_PROMPT]")
+        close_system = _marker(tokenizer, "[/SYSTEM_PROMPT]")
+        for role, content in items:
+            if role == "system":
+                segments += [open_system, space + content, close_system]
+            elif role == "user":
+                segments += [inst, space + content, end_inst]
+            else:
+                segments += [space + content, eos]
+        return _encode_template(tokenizer, [part for part in segments if part != ""])
+    leading = " " if variant == "mistral-v1" else ""
+    trailing = "" if variant == "mistral-v3-tekken" else " "
+    inside = False
+    for role, content in items:
+        if not inside:
+            segments += [leading, inst, trailing]
+            inside = True
+        if role == "system":
+            segments.append(content + "\n\n")
+        elif role == "user":
+            segments += [content + leading, end_inst]
+        else:
+            text = content.strip() if variant == "mistral-v3" else content
+            segments += [trailing + text, eos]
+            inside = False
+    return _encode_template(tokenizer, [part for part in segments if part != ""])
+
+
 _TEMPLATE_END_TOKENS = {"deepseek": (DEEPSEEK_EOS,),
+                        **{name: ("</s>",) for name in MISTRAL_TEMPLATES},
                         "qwen3": ("<|im_end|>", "<|endoftext|>"),
                         "chatml": ("<|im_end|>", "<|endoftext|>"),
                         "llama3": ("<|eot_id|>", "<|eom_id|>", "<|end_of_text|>"),
@@ -1290,6 +1344,8 @@ class GraphModel:
             ids = _encode_phi3(self.tokenizer, messages, system)
         elif template == "deepseek":
             ids = _encode_deepseek(self.tokenizer, messages, system, enable_thinking)
+        elif template in MISTRAL_TEMPLATES:
+            ids = _encode_mistral(self.tokenizer, messages, system, template)
         elif template == "gemma":
             return _encode_gemma(self.tokenizer, messages, system,
                                  self.bos_token_id if self.add_bos_token else None)

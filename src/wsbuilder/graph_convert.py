@@ -828,6 +828,7 @@ def _from_gguf(source):
         "tokenizer": tokenizer, "tokenizer_json": tokenizer.to_json(), "eos": eos,
         "add_bos": tokenizer.add_bos_token and tokenizer.bos_token_id is not None,
         "generation": {}, "name": reader.name or os.path.splitext(os.path.basename(source))[0],
+        "chat_jinja": metadata.get("tokenizer.chat_template"),
     }
 
 
@@ -835,7 +836,23 @@ _TEMPLATE_TOKENS = {"qwen3": "<|im_start|>", "chatml": "<|im_start|>",
                     "gemma": "<start_of_turn>", "phi3": "<|assistant|>"}
 
 
-def _chat_template(architecture, tokenizer):
+def _mistral_template(tokenizer, jinja):
+    """The Mistral chat format of a llama-architecture vocabulary, or None (llama.cpp's rules)."""
+    tekken = getattr(tokenizer, "_pretokenizer_name", None) == "tekken"
+    if tokenizer.token_to_id("[SYSTEM_PROMPT]") is not None:
+        return "mistral-v7-tekken" if tekken else "mistral-v7"
+    if tekken:
+        return "mistral-v3-tekken"
+    if tokenizer.token_to_id("[INST]") is not None:
+        return "mistral-v3"
+    # Mistral 7B v0.1/v0.2: [INST] is plain text, known from the GGUF's Jinja
+    # template (Llama 2 uses [INST] too, with <<SYS>>: not this format).
+    if isinstance(jinja, str) and "[INST]" in jinja and "<<SYS>>" not in jinja:
+        return "mistral-v1"
+    return None
+
+
+def _chat_template(architecture, tokenizer, jinja=None):
     from .graph import DEEPSEEK_ASSISTANT, DEEPSEEK_USER
 
     # DeepSeek-R1 distilled into Qwen2.5, Qwen3 or Llama keeps the base
@@ -846,6 +863,8 @@ def _chat_template(architecture, tokenizer):
     template = ARCHITECTURES[architecture][1]
     if template is None and tokenizer.token_to_id("<|start_header_id|>") is not None:
         template = "llama3"
+    if template is None and architecture in ("llama", "mistral"):
+        template = _mistral_template(tokenizer, jinja)
     needed = _TEMPLATE_TOKENS.get(template)
     if needed is not None and tokenizer.token_to_id(needed) is None:
         template = None
@@ -926,7 +945,7 @@ def _spec(loaded, graph, name):
         "architecture": architecture,
         "weights": "weights.ndjson",
         "tokenizer": {"type": loaded["tokenizer_type"], "file": "tokenizer.json"},
-        "chat_template": _chat_template(architecture, tokenizer),
+        "chat_template": _chat_template(architecture, tokenizer, loaded.get("chat_jinja")),
         "config": config,
         "generation": loaded["generation"],
         "graph": graph,

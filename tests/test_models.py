@@ -12,6 +12,7 @@ from test_graph_gguf import (
     spm_metadata,
     write_deepseek_r1_gguf,
     write_model_gguf,
+    write_tekken_gguf,
 )
 from wsbuilder import GraphFormatError, ModelReader, ModelWriter, models
 
@@ -97,6 +98,22 @@ class TestModels(unittest.TestCase):
         self.assertIsInstance(model.generate("hello", max_tokens=2), str)
         with self.assertRaisesRegex(ValueError, "being read"):
             model.save(self.path("a.json"))
+
+    def test_tekken_mistral_saved_and_imported_again(self):
+        path, _cfg, _weights = write_tekken_gguf(
+            self.path("nemo.gguf"), ["[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]"])
+        messages = [{"role": "system", "content": "be brief"},
+                    {"role": "user", "content": "HelloWorld 2024 ok!"}]
+        with models.import_gguf(path) as model:
+            ids = model.graph().encode_chat(messages)
+            answer = model.chat(messages, max_tokens=3, temperature=0)
+            saved = model.save(self.path("nemo"))
+        with models.import_model(saved) as again:
+            graph = again.graph()
+            self.assertEqual(graph.chat_template, "mistral-v7-tekken")
+            self.assertEqual(again.tokenizer._pretokenizer_name, "tekken")
+            self.assertEqual(graph.encode_chat(messages), ids)
+            self.assertEqual(again.chat(messages, max_tokens=3, temperature=0), answer)
 
 
 if __name__ == "__main__":

@@ -419,9 +419,9 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   Es la base para ejecutar arquitecturas externas (Qwen3) en fases siguientes.
 - Tokenizador (`bpe.py`): `BPETokenizer` byte-level desde `tokenizer.json`
   (`from_json`, `from_file`, `from_pretrained_dir`) o metadatos GGUF
-  (`from_gguf_metadata(dict)`, model `gpt2`, pre `qwen2`/`llama-bpe`/`gpt-2`);
+  (`from_gguf_metadata(dict)`, model `gpt2`, pre `qwen2`/`llama-bpe`/`gpt-2`/`tekken`);
   `encode`, `decode`, `stream_decoder()` (`BPEStreamDecoder`, UTF-8 incremental).
-  Los pretokenizadores Qwen2, Llama 3 y GPT-2 replican sus regex sin el módulo
+  Los pretokenizadores Qwen2, Llama 3, GPT-2 y Tekken replican sus regex sin el módulo
   `regex` (`unicodedata`; `\s` = White_Space, sin U+001C..U+001F); otro patrón
   lanza `ValueError` salvo `pretokenizer=`. Merges con heap (rango, posición),
   O(n log n). `format_qwen3_chat` reproduce la plantilla ChatML de Qwen3 sin
@@ -453,7 +453,7 @@ console_level="warning")` con `log(level, event, message="", exc=None,
 - Modelos de grafo (`graph.py`, `graph_convert.py`): `model.json`
   (`"format": "wsbuilder-graph"`, `config`, `weights` y `tokenizer` relativos sin
   `..`, `tokenizer.type` `bpe`/`sentencepiece` (`load_tokenizer`),
-  `chat_template` `qwen3`/`chatml`/`llama3`/`gemma`/`phi3`/`deepseek`, `graph` con `embed`,
+  `chat_template` `qwen3`/`chatml`/`llama3`/`gemma`/`phi3`/`deepseek`/`mistral-*`, `graph` con `embed`,
   `blocks` {`count`, `ops`} con nombres `blk.{i}.*` y `head`) más
   `weights.ndjson`. `GraphModel.load` valida el grafo (op, atributo, clave,
   tensor, forma o valor desconocidos → `GraphFormatError`) y ejecuta por token
@@ -475,7 +475,10 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   Mixtral es `llama` con expertos, `_moe_params`); los expertos 3-D
   `ffn_*_exps` se parten en `blk.N.ffn_*_exps.E.weight` (`_ExpertSource`). Un
   vocabulario con `<｜User｜>` usa la plantilla `deepseek` (R1 destilados); el
-  pre-tokenizador GGUF `deepseek-r1-qwen` es el de Qwen2. `deepseek2` (MLA) aún
+  pre-tokenizador GGUF `deepseek-r1-qwen` es el de Qwen2. Mistral (`llama`):
+  `_mistral_template` elige `mistral-v7[-tekken]` (`[SYSTEM_PROMPT]`),
+  `mistral-v3-tekken`, `mistral-v3` (token `[INST]`) o `mistral-v1` (Jinja del
+  GGUF con `[INST]` y sin `<<SYS>>`). `deepseek2` (MLA) aún
   no. Un tensor que el grafo no usaría lanza `NotImplementedError`, salvo los
   de visión (`v.`, `mm.`). Conserva sin descuantizar los tipos de bloque del runtime.
   Llama en GGUF usa RoPE `interleaved` (Q/K permutados por llama.cpp); Qwen,

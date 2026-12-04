@@ -73,6 +73,10 @@ next pull request moves those entries under the new version heading.
 - DeepSeek-R1 distilled models (Ollama's `deepseek-r1` tags): the
   `deepseek-r1-qwen` pre-tokenizer and the `deepseek` chat template, chosen
   when the vocabulary has `<｜User｜>`/`<｜Assistant｜>`.
+- Mistral chat: the `mistral-v1`, `mistral-v3`, `mistral-v3-tekken`,
+  `mistral-v7` and `mistral-v7-tekken` templates (`[INST]`/`[SYSTEM_PROMPT]`,
+  stop on `</s>`), chosen from the GGUF vocabulary like llama.cpp, and the
+  `tekken` pre-tokenizer of Mistral Nemo and Small 3 (no `regex` module).
 - NDJSON model format version 2: base64-encoded tensors and `BF16`, `Q8_0`,
   `Q4_0` dtypes; version 1 files are still read and written.
 - `BPETokenizer.to_json()`; shared `sample_token` in `wsbuilder.ia_lm`.

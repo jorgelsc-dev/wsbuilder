@@ -249,6 +249,13 @@ omiten: el grafo solo genera texto.
   la arquitectura es la del modelo base, pero el tokenizador trae
   `<｜User｜>`/`<｜Assistant｜>` y el grafo usa la plantilla `deepseek`. El
   pre-tokenizador `deepseek-r1-qwen` es el de Qwen2, como en llama.cpp.
+- Mistral (arquitectura `llama`): la plantilla sale del vocabulario, con las
+  reglas de llama.cpp. Con `[SYSTEM_PROMPT]`: `mistral-v7` (Small 3, Large
+  2411) o `mistral-v7-tekken`; con el tokenizador Tekken (Nemo):
+  `mistral-v3-tekken`; con el token `[INST]`: `mistral-v3` (7B v0.3);
+  sin el token pero con `[INST]` en la plantilla Jinja del GGUF (y sin
+  `<<SYS>>`, que es Llama 2): `mistral-v1` (7B v0.1/v0.2). El pre-tokenizador
+  GGUF `tekken` reproduce la regex de Tekken sin el modulo `regex`.
 
 ### El formato `model.json`
 
@@ -282,13 +289,17 @@ omiten: el grafo solo genera texto.
   (`<|user|>`/`<|assistant|>`/`<|end|>`), `"deepseek"` (DeepSeek-R1:
   `{sistema}<｜User｜>...<｜Assistant｜>...<｜end▁of▁sentence｜>`; quita el
   razonamiento hasta `</think>` de los turnos anteriores del asistente y, con
-  `enable_thinking=False`, anade un bloque `<think>` vacio) o `null` (solo `generate`). El texto de los mensajes nunca se
+  `enable_thinking=False`, anade un bloque `<think>` vacio), `"mistral-v1"`,
+  `"mistral-v3"`, `"mistral-v3-tekken"`, `"mistral-v7"`, `"mistral-v7-tekken"`
+  (`[INST]...[/INST]`, como las plantillas de llama.cpp; las v7 con
+  `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]`, las v1/v3 ponen el sistema al principio
+  del turno de usuario) o `null` (solo `generate`). El texto de los mensajes nunca se
   convierte en tokens de control. Las plantillas son las basicas: no anaden el
   mensaje de sistema por defecto de Qwen2.5 ni la fecha de corte de Llama 3.1.
 - `config.eos_token_ids`, junto con `<|im_end|>`/`<|endoftext|>` (Qwen),
   `<|eot_id|>`/`<|eom_id|>`/`<|end_of_text|>` (Llama 3), `<end_of_turn>`/`<eos>`
-  (Gemma), `<|end|>`/`<|endoftext|>` (Phi-3) o `<｜end▁of▁sentence｜>`
-  (DeepSeek), detiene la generacion. `add_bos_token` antepone `bos_token_id` al prompt.
+  (Gemma), `<|end|>`/`<|endoftext|>` (Phi-3), `<｜end▁of▁sentence｜>`
+  (DeepSeek) o `</s>` (Mistral), detiene la generacion. `add_bos_token` antepone `bos_token_id` al prompt.
 - `generation` fija las opciones por defecto (`max_tokens`, `temperature`,
   `top_k`, `top_p`, `repeat_penalty`).
 - El grafo se ejecuta una vez por token con cache de claves y valores. `embed`
@@ -432,9 +443,9 @@ model = store.load(record.id)
 | Qwen2-57B-A14B, Qwen1.5-MoE | `qwen2moe` | Funciona (op `moe`, experto compartido) |
 | DeepSeek-R1 destilado (Qwen 1.5B/7B/14B/32B, Llama 8B/70B, R1-0528 Qwen3 8B) | `qwen2` / `llama` / `qwen3` | Funciona, plantilla `deepseek` con `<think>` |
 | Mixtral 8x7B, 8x22B | `llama` con expertos | Funciona (op `moe`) |
-| Llama 2/3, Mistral 7B, Gemma 1/2/3, Phi-3 | varias | Funciona (Mistral sin plantilla de chat `[INST]`: solo `generate`) |
+| Llama 2/3, Mistral 7B, Gemma 1/2/3, Phi-3 | varias | Funciona (Mistral con plantilla `mistral-v1`/`v3`) |
 | DeepSeek-V2, V2.5, Coder-V2, V3, R1 671B | `deepseek2` (atencion latente MLA + MoE) | Aun no: `NotImplementedError` |
-| Mistral Nemo, Mistral Small 3 | tokenizador `tekken` | Aun no |
+| Mistral Nemo, Mistral Small 3 | `llama`, tokenizador `tekken` | Funciona (plantilla `mistral-v3-tekken`/`mistral-v7-tekken`) |
 | Cuantizaciones `IQ*`, `TQ*`, `MXFP4` | | Aun no: `NotImplementedError` |
 
 Tamano y velocidad: el motor corre en CPU. Con `native`, las matrices ocupan
@@ -878,8 +889,8 @@ pieces = [stream.push(token_id) for token_id in ids]
   ultimo tampoco reconoce los tokens anadidos no especiales). `decode(ids,
   skip_special_tokens=False)` sustituye el UTF-8 invalido por U+FFFD.
 - Normalizadores soportados: ninguno, `NFC`, `NFD`, `NFKC`, `NFKD` y `Sequence`
-  de ellos. Pretokenizadores reconocidos: los patrones de Qwen2/Qwen3, Llama 3
-  y GPT-2, implementados sin el modulo `regex`; con otro patron se lanza
+  de ellos. Pretokenizadores reconocidos: los patrones de Qwen2/Qwen3, Llama 3,
+  GPT-2 y Tekken (Mistral Nemo/Small 3), implementados sin el modulo `regex`; con otro patron se lanza
   `ValueError`, salvo que se pase `pretokenizer=` (un nombre o una funcion).
 - `to_json()` devuelve el `tokenizer.json` equivalente (ida y vuelta con
   `from_json`); los ids sin uso de un GGUF se guardan en la clave de extension
