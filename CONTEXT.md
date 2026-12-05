@@ -452,10 +452,17 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   tensor, forma o valor desconocidos → `GraphFormatError`) y ejecuta por token
   con caché KV (`GraphCache`, `array("d")`); el runtime no tiene código por
   arquitectura. El prompt va por lotes (`_prefill`, `PREFILL_BATCH` = 32
-  tokens): `linear` tiene un runner por lotes (atributo `run.batch`, un
-  `matmul` por lote) y el resto de ops corre token a token en orden (la
-  atención añade K/V y mira posiciones ≤ la suya); logits y caché idénticos
-  bit a bit a `_step` por token.
+  tokens): `linear` y `attention` tienen un runner por lotes
+  (`run.batch(envs, contexts)`: un `matmul` por lote; la atención añade las
+  K/V de todo el lote con `append_kv` y atiende las queries con
+  `attend_batch`, cada una sobre las posiciones ≤ la suya) y el resto de ops
+  corre token a token en orden; logits y caché idénticos bit a bit a `_step`
+  por token. `AccelBackend.attend_batch(qs, keys, values, heads, kv_heads,
+  head_dim, starts, lengths, scale, softcap)` y `append_kv(keys, values, ks,
+  vs, kv_heads, head_dim)` tienen versión por defecto (bucle sobre `attend`,
+  `extend` por cabeza); `native` usa `wsb_attend_heads` (ABI 6: items
+  (query, cabeza KV) en rangos `item_start`/`item_end` para hilos, cada uno con
+  `wsb_attend`, también para `attend` de un token) y `wsb_kv_scatter`.
   Ops v1 en `GRAPH_OPS` (rms_norm, layer_norm, linear, add, mul,
   scale, silu, gelu, gelu_tanh, relu, split, head_rms_norm, rope neox/interleaved
   con `freq_factors`, `scaling` linear/yarn y `mscale`, attention con

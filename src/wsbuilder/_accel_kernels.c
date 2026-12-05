@@ -56,7 +56,7 @@
 #define WSB_SIMD_NONE 0
 #define WSB_SIMD_AVX2 1
 
-#define WSB_ABI_VERSION 5
+#define WSB_ABI_VERSION 6
 
 static float f16_table[65536];
 static int f16_ready = 0;
@@ -1522,4 +1522,67 @@ int64_t wsb_argmax(const double *x, int64_t n)
         if (x[i] > x[best])
             best = i;
     return best;
+}
+
+/*
+ * Attention of a whole layer in one call (ABI 6): `count` queries (a prompt
+ * batch, or one token) over the `kv_heads` KV heads of the cache. Work item
+ * w = query * kv_heads + KV head; items [item_start, item_end) are computed,
+ * each by wsb_attend (one query, the `group` query heads of one KV head), so
+ * the arithmetic and its order are those of one wsb_attend call per query
+ * and KV head, and disjoint ranges can run on different threads.
+ *   q, out:          count x heads x head_dim
+ *   keys[h]/values[h]: the cache rows of KV head h, head_dim values per position
+ *   query j attends positions [starts[j], lengths[j]) (causal mask, window).
+ */
+int wsb_attend_heads(const double *q, const double *const *keys, const double *const *values,
+                     double *out, int64_t count, int64_t heads, int64_t kv_heads,
+                     int64_t head_dim, const int64_t *starts, const int64_t *lengths,
+                     double scale, double softcap, int64_t item_start, int64_t item_end)
+{
+    int64_t group, item, longest = 1;
+    double *scores;
+    int code = 0;
+    if (count < 1 || heads < 1 || kv_heads < 1 || heads % kv_heads || head_dim < 1
+        || item_start < 0 || item_start > item_end || item_end > count * kv_heads
+        || !q || !keys || !values || !out || !starts || !lengths)
+        return -1;
+    group = heads / kv_heads;
+    for (item = item_start; item < item_end; item++) {
+        int64_t query = item / kv_heads;
+        int64_t span = lengths[query] - starts[query];
+        if (span > longest)
+            longest = span;
+    }
+    scores = malloc((size_t)longest * sizeof *scores);
+    if (!scores)
+        return -2;
+    for (item = item_start; item < item_end && !code; item++) {
+        int64_t query = item / kv_heads;
+        int64_t head = item % kv_heads;
+        int64_t offset = (query * heads + head * group) * head_dim;
+        code = wsb_attend(q + offset, keys[head], values[head], out + offset, scores, group,
+                          head_dim, starts[query], lengths[query], scale, softcap);
+    }
+    free(scores);
+    return code;
+}
+
+/*
+ * Copies `count` rows of kv_heads x head_dim values (the K or V of each
+ * token) into the cache rows of each KV head, from position `offset` on:
+ * dest[h] must already hold room for offset + count positions.
+ */
+int wsb_kv_scatter(const double *rows, double *const *dest, int64_t count, int64_t kv_heads,
+                   int64_t head_dim, int64_t offset)
+{
+    int64_t token, head;
+    if (count < 0 || kv_heads < 1 || head_dim < 1 || offset < 0 || !dest || (count && !rows))
+        return -1;
+    for (token = 0; token < count; token++)
+        for (head = 0; head < kv_heads; head++)
+            memcpy(dest[head] + (offset + token) * head_dim,
+                   rows + (token * kv_heads + head) * head_dim,
+                   (size_t)head_dim * sizeof *rows);
+    return 0;
 }

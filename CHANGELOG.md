@@ -29,6 +29,16 @@ next pull request moves those entries under the new version heading.
 
 ### Added
 
+- Graph models attend a whole prompt batch per layer in one call: the
+  `attention` op has a batched runner that appends the keys and values of the
+  batch and attends every query to the positions up to its own (sliding
+  window and softcap included), and decoding attends all the heads of a token
+  in one call. `AccelBackend.attend_batch` and `append_kv` (defaults loop over
+  `attend`); the native backend runs them in C (`wsb_attend_heads`, split over
+  threads by (query, KV head), and `wsb_kv_scatter`). Results are identical bit
+  for bit. Qwen3-0.6B Q8_0, 742-token prompt: prefill about 1.7x faster and
+  decoding at that context about 1.4x faster.
+- `benchmarks/graph_llm.py --system-repeat N` for longer prompts.
 - Native graph backend: `rms_norm`, `head_rms_norm`, `silu`, `mul`, `add`,
   `scale`, `rope`, a fused `silu`+`mul` (SwiGLU, detected by pattern when the
   intermediate value is not used again) and the greedy argmax run in C, and

@@ -694,7 +694,7 @@ class _Compiler:
         def run(env, _ctx):
             env[out] = matvec(matrix, env[source], bias)
 
-        def run_batch(envs):
+        def run_batch(envs, _contexts):
             for env, result in zip(envs, matmul(matrix, [env[source] for env in envs], bias)):
                 env[out] = result
         # GraphModel._prefill runs the op once for the tokens of a batch.
@@ -837,19 +837,36 @@ class _Compiler:
         slot = len(self.attention_heads)
         self.attention_heads.append(kv_heads)
         self.attention_dims.append(head_dim)
-        attend = self.weights.backend.attend
+        backend = self.weights.backend
+        attend = backend.attend
+        attend_batch = getattr(backend, "attend_batch", None)
+        append_kv = getattr(backend, "append_kv", None) or _append_kv
         sizes[out] = heads * head_dim
 
         def run(env, ctx):
+            # One array("d") per KV head, a row of head_dim values per position.
             keys, values = ctx.cache.slots[slot]
-            k, v = env[k_name], env[v_name]
-            for head in range(kv_heads):
-                # One array("d") per KV head, a row of head_dim values per position.
-                keys[head].extend(k[head * head_dim:(head + 1) * head_dim])
-                values[head].extend(v[head * head_dim:(head + 1) * head_dim])
+            append_kv(keys, values, [env[k_name]], [env[v_name]], kv_heads, head_dim)
             start = 0 if window is None else max(0, ctx.position + 1 - window)
             env[out] = attend(env[q_name], keys, values, heads, kv_heads, head_dim, start,
                               scale, softcap)
+
+        def run_batch(envs, contexts):
+            # The keys and values of every token first, then each query looks
+            # at the positions up to its own: what one run() per token sees.
+            keys, values = contexts[0].cache.slots[slot]
+            append_kv(keys, values, [env[k_name] for env in envs],
+                      [env[v_name] for env in envs], kv_heads, head_dim)
+            positions = [ctx.position for ctx in contexts]
+            starts = [0 if window is None else max(0, position + 1 - window)
+                      for position in positions]
+            lengths = [position + 1 for position in positions]
+            results = attend_batch([env[q_name] for env in envs], keys, values, heads, kv_heads,
+                                   head_dim, starts, lengths, scale, softcap)
+            for env, result in zip(envs, results):
+                env[out] = result
+        if attend_batch is not None:
+            run.batch = run_batch
         return run
 
     def _moe(self, op, where, sizes, block):
@@ -1018,6 +1035,14 @@ OP_TENSOR_KEYS = ("weight", "bias", "freq_factors", "router", "router_bias", "sh
 MOE_EXPERT_KEYS = ("gate", "up", "down")
 _SPEC_KEYS = frozenset(("format", "version", "name", "architecture", "weights", "tokenizer",
                         "chat_template", "config", "generation", "graph", "metadata"))
+
+
+def _append_kv(keys, values, ks, vs, kv_heads, head_dim):
+    """Append keys and values to the cache rows (for backends without ``append_kv``)."""
+    for rows, vectors in ((keys, ks), (values, vs)):
+        for vector in vectors:
+            for head in range(kv_heads):
+                rows[head].extend(vector[head * head_dim:(head + 1) * head_dim])
 
 
 def _check_keys(value, allowed, where):
@@ -1464,10 +1489,11 @@ class GraphModel:
 
         The results equal one :meth:`_step` per token, bit for bit. Tokens go
         :data:`PREFILL_BATCH` at a time: an op with a batched runner
-        (``linear``: one ``matmul`` reads each matrix once for the batch) runs
-        once for all of them; the other ops run token by token, in order, so
-        each attention appends its keys and values and attends to the
-        positions up to its own, as when stepping.
+        (``run.batch(envs, contexts)``) runs once for all of them: ``linear``
+        (one ``matmul`` reads each matrix once for the batch) and
+        ``attention`` (appends the keys and values of every token, then each
+        query attends to the positions up to its own, as when stepping, in
+        one ``attend_batch``). The other ops run token by token, in order.
         """
         if self._closed:
             raise ValueError("the model is closed")
@@ -1490,7 +1516,7 @@ class GraphModel:
                     for run in ops:
                         batch = getattr(run, "batch", None)
                         if batch is not None:
-                            batch(envs)
+                            batch(envs, contexts)
                         else:
                             for env, ctx in zip(envs, contexts):
                                 run(env, ctx)

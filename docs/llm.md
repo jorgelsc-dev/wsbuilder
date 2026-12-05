@@ -496,11 +496,13 @@ model.chat(messages, system="Responde breve", cache=cache)  # system + turno 1 y
   `state["cached_tokens"]` cuantos tokens se reutilizaron.
 
 `python benchmarks/graph_llm.py MODELO [--accel native] [--decode 16]
-[--turns 2] [--max-context N] [--json out.json]` mide la carga, el prefill, el
+[--turns 2] [--max-context N] [--system-repeat N] [--json out.json]` mide la
+carga, el prefill, el
 primer token y la decodificacion de un chat fijo en espanol, y con `--turns 2`
 o mas el primer token de los turnos siguientes con `cache=` frente a desde cero.
 `--src RUTA` elige el codigo de wsbuilder que se mide (por defecto el `src`
 junto al script); con el `src` de otro checkout se mide el "antes".
+`--system-repeat N` repite el system prompt para medir prompts largos.
 
 ### Aceleracion
 
@@ -629,7 +631,17 @@ para todo el lote, con los mismos resultados bit a bit que token a token
 ~1,6); el resto de ops corre por token. Con las ops elementales en C,
 Qwen3-0.6B Q8_0 pasa de ~12,5 a ~25 tokens de prompt/s y de ~3,1 a ~3,6
 tokens/s al generar (`benchmarks/graph_llm.py`, carga media ~5 por otros
-procesos); el tiempo por token fuera de las matrices baja de ~66 a ~21 ms. Los
+procesos); el tiempo por token fuera de las matrices baja de ~66 a ~21 ms.
+La atencion tambien va por lotes: en el prefill cada capa anade las K/V de
+todo el lote a la cache y atiende las queries del lote en una sola llamada C
+(`attend_batch`, mascara causal: cada query ve hasta su posicion, con ventana
+deslizante y softcap); al generar, todas las cabezas de un token van en una
+llamada. Cada par (query, cabeza KV) usa el mismo kernel que antes, asi que
+los resultados son identicos bit a bit, y los pares se reparten entre hilos
+cuando el trabajo supera `NATIVE_CHUNK_MACS`. Qwen3-0.6B Q8_0 con carga media
+6-9: prompt de 742 tokens de ~14 a ~24 tokens/s y generacion a ~770 de
+contexto de ~2,9 a ~4,1 tokens/s; con el prompt de 229 tokens, de ~19 a ~22
+tokens/s de prompt. Los
 hilos solo compensan en matrices grandes: cada hilo
 recibe al menos 2^18 multiplicaciones-suma (`NATIVE_CHUNK_MACS`); `process`
 deja en el proceso principal las matrices de menos de 2^18 (`PROCESS_MIN_MACS`),

@@ -1377,21 +1377,29 @@ class TestCacheReuse(_Model):
         self.assertEqual(self.snapshot(cache), before)
 
     def fail_after(self, calls):
-        """Make the last attention of block 1 raise on call ``calls``, after it
-        has appended its keys and values."""
+        """Make the last attention of block 1 raise on call ``calls`` (a token
+        stepped or a prefill batch), after it has appended its keys and values."""
         ops = self.model._blocks[1]
         index = max(i for i, op in enumerate(self.model.spec["graph"]["blocks"]["ops"])
                     if op["op"] == "attention")
         original = ops[index]
-        self.assertIsNone(getattr(original, "batch", None))
         count = [0]
 
-        def run(env, ctx):
-            original(env, ctx)
+        def counted():
             count[0] += 1
             if count[0] == calls:
                 raise _Failure("backend failed")
 
+        def run(env, ctx):
+            original(env, ctx)
+            counted()
+
+        def run_batch(envs, contexts):
+            original.batch(envs, contexts)
+            counted()
+
+        if getattr(original, "batch", None) is not None:
+            run.batch = run_batch
         ops[index] = run
         self.addCleanup(ops.__setitem__, index, original)
         return lambda: ops.__setitem__(index, original)
@@ -1399,7 +1407,7 @@ class TestCacheReuse(_Model):
     def test_a_failing_prefill_keeps_the_finished_batches(self):
         with mock.patch("wsbuilder.graph.PREFILL_BATCH", 4):
             cache = self.model.new_cache()
-            restore = self.fail_after(6)  # second token of the second batch
+            restore = self.fail_after(2)  # the second batch, after appending its K/V
             with self.assertRaises(_Failure):
                 self.run_ids(self.model, PROMPT, cache, **GREEDY)
             self.assertEqual(cache.tokens, PROMPT[:4])

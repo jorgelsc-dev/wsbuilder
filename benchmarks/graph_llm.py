@@ -63,11 +63,12 @@ def _prefill(model, token_ids, cache):
             model.forward(token_id, cache.length, cache)
 
 
-def _encode(model, messages):
+def _encode(model, messages, repeat=1):
+    system = "\n\n".join([SYSTEM] * repeat)
     if model.chat_template is None:
-        text = SYSTEM + "\n\n" + "\n\n".join(message["content"] for message in messages)
+        text = system + "\n\n" + "\n\n".join(message["content"] for message in messages)
         return model.encode(text)
-    options = {"system": SYSTEM}
+    options = {"system": system}
     if "enable_thinking" in inspect.signature(model.encode_chat).parameters:
         options["enable_thinking"] = False
     return model.encode_chat(messages, **options)
@@ -160,7 +161,7 @@ def run(args):
         report["accel"] = getattr(model, "accel_name", None)
         report["max_context"] = model.max_context
         messages = [{"role": "user", "content": QUESTIONS[0]}]
-        ids = _encode(model, messages)
+        ids = _encode(model, messages, args.system_repeat)
         cache, answer, report["turn1"] = first_turn(model, ids, args.decode)
         report["turns"] = []
         supports_cache = "cache" in inspect.signature(model._pieces).parameters
@@ -172,7 +173,7 @@ def run(args):
                 {"role": "assistant", "content": text},
                 {"role": "user", "content": QUESTIONS[(turn - 1) % len(QUESTIONS)]},
             ]
-            ids = _encode(model, messages)
+            ids = _encode(model, messages, args.system_repeat)
             if len(ids) + args.decode > model.max_context:
                 report["note"] = f"turn {turn} would exceed max_context; stopped"
                 break
@@ -209,14 +210,16 @@ def main(argv=None):
     parser.add_argument("--decode", type=int, default=16, help="tokens to generate per turn")
     parser.add_argument("--turns", type=int, default=1, help="chat turns (2+ uses cache=)")
     parser.add_argument("--max-context", type=int, default=None, help="max_context of the model")
+    parser.add_argument("--system-repeat", type=int, default=1, metavar="N",
+                        help="repeat the system prompt N times (longer prompts)")
     parser.add_argument("--skip-cold", action="store_true",
                         help="do not time the later turns from scratch")
     parser.add_argument("--src", default=ROOT,
                         help="wsbuilder sources to import (default: ../src of this script)")
     parser.add_argument("--json", metavar="PATH", help="also write the results as JSON")
     args = parser.parse_args(argv)
-    if args.decode < 1 or args.turns < 1:
-        parser.error("--decode and --turns must be at least 1")
+    if args.decode < 1 or args.turns < 1 or args.system_repeat < 1:
+        parser.error("--decode, --turns and --system-repeat must be at least 1")
     report = run(args)
     print_report(report)
     if args.json:

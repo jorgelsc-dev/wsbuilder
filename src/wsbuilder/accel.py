@@ -109,7 +109,10 @@ MATMUL_RANGES_PER_THREAD = 4
 #: Matrices with fewer multiply-adds stay in the parent process.
 PROCESS_MIN_MACS = 1 << 18
 MAX_THREADS = 32
-_ABI_VERSION = 5
+_ABI_VERSION = 6
+#: ``array`` typecode of a C pointer (the KV head addresses passed to C).
+_POINTER_TYPECODE = next(code for code in "QLI" if array.array(code).itemsize
+                         == ctypes.sizeof(ctypes.c_void_p))
 _SIMD_CODES = {"none": 0, "avx2": 1}
 _DTYPE_CODES = {"F32": 0, "F64": 1, "F16": 2, "BF16": 3, "Q8_0": 4, "Q4_0": 5, "Q4_1": 6,
                 "Q5_0": 7, "Q5_1": 8, "Q2_K": 9, "Q3_K": 10, "Q4_K": 11, "Q5_K": 12,
@@ -247,6 +250,25 @@ def _check_attention(q, keys, values, heads, kv_heads, head_dim, start):
     if type(start) is not int or not 0 <= start < length:
         raise ValueError(f"start must be in [0, {length})")
     return length
+
+
+def _check_batch(qs, keys, values, head_dim, starts, lengths):
+    """Check the positions of an :meth:`AccelBackend.attend_batch` call; returns
+    the positions held by the cache."""
+    if type(head_dim) is not int or head_dim < 1:
+        raise ValueError("head_dim must be a positive integer")
+    if not keys or len(keys) != len(values):
+        raise ValueError("the cache must have as many key rows as value rows")
+    held = len(keys[0]) // head_dim
+    for rows in (*keys, *values):
+        if len(rows) != held * head_dim:
+            raise ValueError("every KV head must hold the same positions of head_dim values")
+    if not len(qs) == len(starts) == len(lengths):
+        raise ValueError("give one start and one length per query")
+    for start, length in zip(starts, lengths):
+        if type(start) is not int or type(length) is not int or not 0 <= start < length <= held:
+            raise ValueError(f"each query must attend positions within [0, {held})")
+    return held
 
 
 def _rows_of(source):
@@ -482,6 +504,43 @@ class AccelBackend:
                        for column in range(head_dim)]
         return result
 
+    def attend_batch(self, qs, keys, values, heads, kv_heads, head_dim, starts, lengths, scale,
+                     softcap):
+        """:meth:`attend` of each query of ``qs`` (a prompt batch), in one call.
+
+        Query ``j`` attends the cached positions ``starts[j]`` to
+        ``lengths[j] - 1`` (its own position): the cache may already hold
+        the positions of the later queries. Returns one result per query,
+        the same doubles as :meth:`attend` over a cache of ``lengths[j]``
+        positions; this default calls it once per query.
+        """
+        held = _check_batch(qs, keys, values, head_dim, starts, lengths)
+        results = []
+        for q, start, length in zip(qs, starts, lengths):
+            if length == held:
+                visible_keys, visible_values = keys, values
+            else:
+                size = length * head_dim
+                visible_keys = [rows[:size] for rows in keys]
+                visible_values = [rows[:size] for rows in values]
+            results.append(self.attend(q, visible_keys, visible_values, heads, kv_heads,
+                                       head_dim, start, scale, softcap))
+        return results
+
+    def append_kv(self, keys, values, ks, vs, kv_heads, head_dim):
+        """Append the keys ``ks`` and values ``vs`` of some tokens (``kv_heads x
+        head_dim`` floats each) to the cache rows ``keys[h]``/``values[h]``."""
+        for vector in (*ks, *vs):  # all checked first: a refused call appends nothing
+            if len(vector) != kv_heads * head_dim:
+                raise ValueError(f"a key or value has {len(vector)} values, expected "
+                                 f"{kv_heads * head_dim}")
+        if len(ks) != len(vs):
+            raise ValueError("give one key and one value per token")
+        for rows, vectors in ((keys, ks), (values, vs)):
+            for vector in vectors:
+                for head in range(kv_heads):
+                    rows[head].extend(vector[head * head_dim:(head + 1) * head_dim])
+
     def describe(self):
         return {"name": self.name}
 
@@ -542,6 +601,8 @@ class NativeAccel(AccelBackend):
         self._matvec = functools.partial(library.wsb_matvec, code)
         self._matmul = functools.partial(library.wsb_matmul, code)
         self._attend = library.wsb_attend
+        self._attend_heads = library.wsb_attend_heads
+        self._kv_scatter = library.wsb_kv_scatter
         self._rms = library.wsb_rms_norm
         self._silu = library.wsb_silu
         self._elementwise = library.wsb_elementwise
@@ -750,25 +811,89 @@ class NativeAccel(AccelBackend):
 
     def attend(self, q, keys, values, heads, kv_heads, head_dim, start, scale, softcap):
         length = _check_attention(q, keys, values, heads, kv_heads, head_dim, start)
-        group = heads // kv_heads
-        queries = _doubles(q)
-        out = array.array("d", bytes(8 * heads * head_dim))
-        scores = array.array("d", bytes(8 * max(1, length - start)))
-        stride = group * head_dim * queries.itemsize
-        q_address = queries.buffer_info()[0]
-        out_address = out.buffer_info()[0]
-        scores_address = scores.buffer_info()[0]
-        cap = 0.0 if softcap is None else float(softcap)
-        for kv in range(kv_heads):
-            key_rows, value_rows = keys[kv], values[kv]
-            if key_rows.typecode != "d" or value_rows.typecode != "d":
+        return self._attention([q], keys, values, heads, kv_heads, head_dim, [start],
+                               [length], scale, softcap)[0]
+
+    def attend_batch(self, qs, keys, values, heads, kv_heads, head_dim, starts, lengths, scale,
+                     softcap):
+        qs = list(qs)
+        _check_batch(qs, keys, values, head_dim, starts, lengths)
+        for q in qs:
+            _check_attention(q, keys, values, heads, kv_heads, head_dim, 0)
+        return self._attention(qs, keys, values, heads, kv_heads, head_dim, starts, lengths,
+                               scale, softcap)
+
+    @staticmethod
+    def _addresses(rows):
+        for row in rows:
+            if not (isinstance(row, array.array) and row.typecode == "d"):
                 raise ValueError("the KV cache must hold array('d') rows")
-            code = self._attend(q_address + kv * stride, key_rows.buffer_info()[0],
-                                value_rows.buffer_info()[0], out_address + kv * stride,
-                                scores_address, group, head_dim, start, length, float(scale), cap)
-            if code:
-                raise AccelError("the native attention kernel refused its arguments")
-        return out
+        return array.array(_POINTER_TYPECODE, [row.buffer_info()[0] for row in rows])
+
+    def _attention(self, qs, keys, values, heads, kv_heads, head_dim, starts, lengths, scale,
+                   softcap):
+        """All the (query, KV head) pairs in one C call, split over threads when
+        the work is large; the shapes are checked by the caller."""
+        count = len(qs)
+        width = heads * head_dim
+        if count == 1:
+            packed = _doubles(qs[0])
+        else:
+            packed = array.array("d")
+            for q in qs:
+                packed.extend(_doubles(q))
+        out = array.array("d", bytes(8 * count * width))
+        key_addresses, value_addresses = self._addresses(keys), self._addresses(values)
+        first = array.array("q", starts)
+        ends = array.array("q", lengths)
+        cap = 0.0 if softcap is None else float(softcap)
+        args = (packed.buffer_info()[0], key_addresses.buffer_info()[0],
+                value_addresses.buffer_info()[0], out.buffer_info()[0], count, heads, kv_heads,
+                head_dim, first.buffer_info()[0], ends.buffer_info()[0], float(scale), cap)
+        items = count * kv_heads
+        # Multiply-adds: scores and weighted values of every query head.
+        work = 2 * heads * head_dim * sum(end - start for start, end in zip(starts, lengths))
+        parts = min(self.threads, items, work // self.chunk_macs)
+        if parts > 1:
+            codes = self._split_rows(self._attend_heads, args, items, parts)
+        else:
+            codes = [self._attend_heads(*args, 0, items)]
+        if any(codes):
+            raise AccelError("the native attention kernel refused its arguments")
+        if count == 1:
+            return [out]
+        return [out[index * width:(index + 1) * width] for index in range(count)]
+
+    def append_kv(self, keys, values, ks, vs, kv_heads, head_dim):
+        count = len(ks)
+        width = kv_heads * head_dim
+        if len(vs) != count or len(keys) != kv_heads or len(values) != kv_heads:
+            raise ValueError("give one key and one value per token, and kv_heads cache rows")
+        held = len(keys[0]) // head_dim
+        for rows in (*keys, *values):
+            if not (isinstance(rows, array.array) and rows.typecode == "d"):
+                raise ValueError("the KV cache must hold array('d') rows")
+            if len(rows) != held * head_dim:
+                raise ValueError("every KV head must hold the same positions of head_dim values")
+        packed = []
+        for vectors in (ks, vs):
+            rows = array.array("d")
+            for vector in vectors:
+                if len(vector) != width:
+                    raise ValueError(f"a key or value has {len(vector)} values, expected "
+                                     f"{width}")
+                rows.extend(_doubles(vector))
+            packed.append(rows)
+        if not count:
+            return
+        room = array.array("d", bytes(8 * count * head_dim))
+        for rows in (*keys, *values):
+            rows.extend(room)  # may move the buffer: addresses are taken afterwards
+        for rows, cache in zip(packed, (keys, values)):
+            addresses = self._addresses(cache)  # kept alive during the call
+            if self._kv_scatter(rows.buffer_info()[0], addresses.buffer_info()[0], count,
+                                kv_heads, head_dim, held):
+                raise AccelError("the native KV kernel refused its arguments")
 
     def describe(self):
         return {"name": self.name, "threads": self.threads, "simd": self.simd,
@@ -1294,6 +1419,12 @@ def _open_library(path):
     library.wsb_attend.restype = ctypes.c_int
     library.wsb_attend.argtypes = [pointer, pointer, pointer, pointer, pointer, int64, int64,
                                    int64, int64, ctypes.c_double, ctypes.c_double]
+    library.wsb_attend_heads.restype = ctypes.c_int
+    library.wsb_attend_heads.argtypes = [pointer, pointer, pointer, pointer, int64, int64, int64,
+                                         int64, pointer, pointer, ctypes.c_double,
+                                         ctypes.c_double, int64, int64]
+    library.wsb_kv_scatter.restype = ctypes.c_int
+    library.wsb_kv_scatter.argtypes = [pointer, pointer, int64, int64, int64, int64]
     double, flag = ctypes.c_double, ctypes.c_int
     library.wsb_sum.restype = double
     library.wsb_sum.argtypes = [pointer, int64, flag]

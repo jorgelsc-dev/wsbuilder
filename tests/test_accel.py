@@ -235,6 +235,61 @@ class _BackendCases:
             else:
                 self.assertVectorClose(actual, expected, relative=1e-12)
 
+    def test_attend_batch_equals_attend_per_query(self):
+        """Query j over a cache cut at lengths[j]: the backend's attend, bit for bit."""
+        for heads, kv_heads, head_dim, softcap in ((6, 3, 16, None), (4, 1, 8, 2.5),
+                                                   (2, 2, 4, None), (8, 2, 8, 0.7)):
+            length = 13
+            _rows, keys = kv_cache(kv_heads, head_dim, length, heads)
+            _rows, values = kv_cache(kv_heads, head_dim, length, heads + 1)
+            positions = [0, 1, 4, 7, 8, 12]
+            for window in (None, 3, 1):
+                with self.subTest(heads=heads, kv_heads=kv_heads, window=window):
+                    qs = [random_vector(heads * head_dim, 20 + p) for p in positions]
+                    starts = [0 if window is None else max(0, p + 1 - window)
+                              for p in positions]
+                    lengths = [p + 1 for p in positions]
+                    expected = [self.backend.attend(
+                        q, [rows[:n * head_dim] for rows in keys],
+                        [rows[:n * head_dim] for rows in values], heads, kv_heads, head_dim,
+                        start, 0.3, softcap) for q, start, n in zip(qs, starts, lengths)]
+                    actual = self.backend.attend_batch(qs, keys, values, heads, kv_heads,
+                                                       head_dim, starts, lengths, 0.3, softcap)
+                    self.assertEqual([list(row) for row in actual],
+                                     [list(row) for row in expected])
+
+    def test_attend_batch_checks_the_positions(self):
+        q = random_vector(4 * 8, 1)
+        _rows, keys = kv_cache(2, 8, 5, 2)
+        for starts, lengths in (([0], [6]), ([2], [2]), ([-1], [3]), ([0, 0], [3]),
+                                ([0], [0]), ([True], [3])):
+            with self.subTest(starts=starts, lengths=lengths), self.assertRaises(ValueError):
+                self.backend.attend_batch([q] * len(starts), keys, keys, 4, 2, 8, starts,
+                                          lengths, 0.5, None)
+        with self.assertRaises(ValueError):
+            self.backend.attend_batch([q[:-1]], keys, keys, 4, 2, 8, [0], [5], 0.5, None)
+
+    def test_append_kv_equals_slicing_per_head(self):
+        kv_heads, head_dim = 3, 4
+        tokens = [random_vector(kv_heads * head_dim, seed) for seed in range(5)]
+        expected = [array.array("d", random_vector(2 * head_dim, 90 + h)) for h in range(3)]
+        for vectors in (tokens, [array.array("d", t) for t in tokens]):
+            keys = [array.array("d", rows) for rows in expected]
+            values = [array.array("d", rows) for rows in expected]
+            self.backend.append_kv(keys, values, vectors, vectors[::-1], kv_heads, head_dim)
+            for head in range(kv_heads):
+                part = slice(head * head_dim, (head + 1) * head_dim)
+                self.assertEqual(list(keys[head]), list(expected[head]) + [
+                    value for token in tokens for value in token[part]])
+                self.assertEqual(list(values[head]), list(expected[head]) + [
+                    value for token in tokens[::-1] for value in token[part]])
+            self.backend.append_kv(keys, values, [], [], kv_heads, head_dim)
+            self.assertEqual(len(keys[0]), 7 * head_dim)
+        with self.assertRaises(ValueError):
+            self.backend.append_kv(keys, values, [tokens[0][:-1]], [tokens[0]], kv_heads,
+                                   head_dim)
+        self.assertEqual(len(keys[0]), 7 * head_dim)  # a refused call appends nothing
+
     def test_attention_shapes_are_checked(self):
         q = random_vector(4 * 8, 1)
         _rows, keys = kv_cache(2, 8, 5, 2)
@@ -654,6 +709,69 @@ class TestGraphModels(_Close):
         cache = model.new_cache()
         self.assertIsInstance(model._step(TOKENS[0], 0, model.new_cache(), True), array.array)
         self.assertIsInstance(model.forward(TOKENS[0], 0, cache), list)
+
+    def batched_equals_stepped(self, model, tokens):
+        expected_cache = model.new_cache()
+        expected = [model.forward(token, position, expected_cache)
+                    for position, token in enumerate(tokens)]
+        for batch in (1, 3, 5, 32):
+            for offset in (0, 4):
+                with self.subTest(batch=batch, offset=offset), \
+                        mock.patch("wsbuilder.graph.PREFILL_BATCH", batch):
+                    cache = model.new_cache()
+                    for position, token in enumerate(tokens[:offset]):
+                        model.forward(token, position, cache)
+                    model._prefill(tokens[offset:-1], cache)
+                    logits = model.forward(tokens[-1], cache.length, cache)
+                    self.assertEqual(logits, expected[-1])
+                    self.assertEqual(cache.slots, expected_cache.slots)
+
+    def test_batched_attention_equals_stepping(self):
+        tokens = TOKENS + TOKENS[::-1]  # 18 tokens: batches that do not divide them
+        backends = [accel.PythonAccel()]
+        if HAS_COMPILER:
+            backends += [accel.NativeAccel(threads=3, chunk_macs=1), accel.NativeAccel(threads=1)]
+        for backend in backends:
+            self.addCleanup(backend.close)
+        for window, softcap in ((None, None), (3, 2.0)):
+            def change(ops, window=window, softcap=softcap):
+                for op in ops:
+                    if op["op"] == "attention":
+                        op.pop("sliding_window", None)
+                        op.pop("logit_softcap", None)
+                        if window is not None:
+                            op.update(sliding_window=window, logit_softcap=softcap)
+            self.edit_spec(change)
+            for backend in backends:
+                with self.subTest(backend=backend.name, threads=getattr(backend, "threads", 1),
+                                  window=window):
+                    model = self.load(self.f32, backend)
+                    attention = [run for run in model._blocks[0] if hasattr(run, "batch")]
+                    self.assertEqual(len(attention), 8)  # 7 linear + 1 attention
+                    self.batched_equals_stepped(model, tokens)
+
+    @unittest.skipUnless(HAS_COMPILER, "no C compiler")
+    def test_native_attention_is_the_per_head_kernel(self):
+        """One call for every head gives the doubles of one wsb_attend per KV head."""
+        backend = accel.NativeAccel(threads=4, chunk_macs=1)
+        self.addCleanup(backend.close)
+        heads, kv_heads, head_dim, length = 8, 2, 16, 40
+        _rows, keys = kv_cache(kv_heads, head_dim, length, 1)
+        _rows, values = kv_cache(kv_heads, head_dim, length, 2)
+        q = array.array("d", random_vector(heads * head_dim, 3))
+        for start, softcap in ((0, None), (25, None), (39, 3.0)):
+            group = heads // kv_heads
+            expected = array.array("d", bytes(8 * heads * head_dim))
+            scores = array.array("d", bytes(8 * length))
+            stride = group * head_dim * 8
+            for kv in range(kv_heads):
+                self.assertEqual(backend._attend(
+                    q.buffer_info()[0] + kv * stride, keys[kv].buffer_info()[0],
+                    values[kv].buffer_info()[0], expected.buffer_info()[0] + kv * stride,
+                    scores.buffer_info()[0], group, head_dim, start, length, 0.25,
+                    0.0 if softcap is None else softcap), 0)
+            self.assertEqual(backend.attend(q, keys, values, heads, kv_heads, head_dim, start,
+                                            0.25, softcap), expected)
 
     def test_python_backend_name(self):
         model = self.load(self.f32, "python")
