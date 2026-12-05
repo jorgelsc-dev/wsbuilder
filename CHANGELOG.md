@@ -29,6 +29,23 @@ next pull request moves those entries under the new version heading.
 
 ### Added
 
+- Native graph backend: `rms_norm`, `head_rms_norm`, `silu`, `mul`, `add`,
+  `scale`, `rope`, a fused `silu`+`mul` (SwiGLU, detected by pattern when the
+  intermediate value is not used again) and the greedy argmax run in C, and
+  vectors stay `array("d")` between kernels without copies. Each C op repeats
+  its Python code operation by operation (including the compensated `sum()` of
+  Python 3.12+), is checked against it when the backend starts and stays in
+  Python if it does not match bit for bit, so results are unchanged.
+  `NativeAccel.vector_ops` lists the ops in C; `vector_ops=False` keeps them in
+  Python. Qwen3-0.6B Q8_0: prompt prefill about 2x faster.
+- Graph models reuse the key/value cache between calls: `generate`, `stream`,
+  `chat` and `stream_chat` accept `cache=` (a `new_cache()` of the same model)
+  and compute only the part of the prompt that differs from the cached tokens,
+  with output identical bit for bit to a run from scratch. `GraphCache` keeps
+  the fed ids (`tokens`) and gains `common_prefix()` and `truncate()`; a step
+  or prefill that fails half way leaves the cache consistent.
+- `benchmarks/graph_llm.py`: load time, prefill and decode speed, time to the
+  first token and cache reuse across chat turns of a graph model.
 - Path parameters in routes: `/users/{id:int}`, `/files/{rest:path}`, exposed as
   `request.path_params`; static routes take precedence (#88).
 - `App(redirect_slashes=True)`: `/items/` answers 308 to `/items` when only the
@@ -133,6 +150,17 @@ next pull request moves those entries under the new version heading.
 
 ### Changed
 
+- `NativeAccel.matvec`, `matmul` and `attend` return `array("d")` instead of
+  `list` (same values; compare with `list(...)`, since `array == list` is
+  `False`). `GraphModel.forward` still returns a `list`.
+- Graph models compute the prompt in batches of `PREFILL_BATCH` (32) tokens:
+  `linear` ops run one `AccelBackend.matmul` per batch, and the native kernel
+  (`wsb_matmul`, kernel ABI 3) decodes each weight row once for the whole
+  batch. Logits, KV cache and generated text stay bit-identical to feeding
+  the tokens one by one; the prompt runs about 2.5x (Qwen3-0.6B Q8_0) to 3x
+  (Qwen3-4B Q4_K_M) faster on a laptop CPU. `benchmarks/graph_llm.py`
+  measures load, prefill, time to first token and decode throughput while
+  recording the host load average.
 - The package version is derived from git tags with `setuptools-scm`; every
   commit gets a distinct version, so `pip install -U git+...` always updates
   (#69, #72). Releases tag the tested `main` commit directly: no
@@ -147,6 +175,16 @@ next pull request moves those entries under the new version heading.
 - `wsbuilder.proxyi` is now a package (`_common`, `stats`, `routing`, `core`);
   every name is still importable from `wsbuilder.proxyi` (#78).
 - The IA and LLM modules are documented as experimental (#79).
+- The native accelerator runs AVX2 kernels (`wsb_matvec` and `wsb_matmul`,
+  kernel ABI 4) on x86-64 CPUs with AVX2 and F16C when built with GCC 5+ or Clang,
+  chosen at run time; other CPUs and compilers use the scalar C code. They
+  make the same float and double operations in the same order, without fused
+  multiply-add, so the results stay bit-identical to the scalar kernels. A
+  Q8_0 or Q4_K matrix-vector product runs about 3-4x faster on one core, and
+  Qwen3-0.6B Q8_0 decodes about 3x faster on one thread (2.3 to 7.3 tokens/s
+  on an i7-1355U); with all threads the gain is smaller (memory-bound).
+  `NativeAccel(simd="none")` or `WSBUILDER_ACCEL_SIMD=none` forces the scalar
+  kernels; `describe()` reports the level in use.
 
 ### Fixed
 

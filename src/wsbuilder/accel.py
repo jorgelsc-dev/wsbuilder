@@ -11,8 +11,13 @@ this repository and using only the standard library:
   matrices keep their file dtype (F32, F64, F16, BF16, the ggml blocks Q8_0,
   Q4_0, Q4_1, Q5_0, Q5_1 or the K-quants Q2_K to Q6_K) in one contiguous
   buffer, products accumulate in double and large matrices are
-  split by rows over a thread pool (ctypes releases the GIL). Attention runs
-  in C too.
+  split by rows over a thread pool (ctypes releases the GIL). A batch of
+  vectors (``matmul``: the prompt of a graph model) decodes each row once
+  for all of them, with the same additions as one product per vector.
+  Attention runs in C too. On x86-64 CPUs with AVX2 and F16C, built with GCC
+  or Clang, the products use AVX2 kernels with the same operations in the
+  same order, so the results are bit-identical to the scalar kernels;
+  ``simd="none"`` (or ``$WSBUILDER_ACCEL_SIMD=none``) forces the scalar code.
 * ``process``: no compiler needed. Large matrices live in
   :mod:`multiprocessing.shared_memory` and a pool of processes computes row
   ranges with the Python reference loop, so the results are the same as
@@ -36,6 +41,7 @@ older versions stay in the directory until it is deleted.
 
 import array
 import ctypes
+import functools
 import hashlib
 import json
 import math
@@ -43,15 +49,17 @@ import multiprocessing
 import operator
 import os
 import platform
+import random
 import shlex
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import sysconfig
 import threading
 import weakref
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
 from importlib import resources
 from itertools import chain
@@ -67,17 +75,23 @@ from .weights import DEQUANTIZED_TYPES, _convert
 
 __all__ = [
     "ACCEL_BACKENDS",
+    "VECTOR_OPS",
     "AccelBackend",
     "AccelError",
     "NativeAccel",
     "ProcessAccel",
     "PythonAccel",
+    "SIMD_LEVELS",
     "create_backend",
     "describe",
 ]
 
 ACCEL_BACKENDS = ("auto", "native", "process", "python")
 ENV_ACCEL = "WSBUILDER_ACCEL"
+ENV_SIMD = "WSBUILDER_ACCEL_SIMD"
+#: SIMD kernels of the native backend: ``auto`` (the best the CPU runs),
+#: ``avx2`` (an error without it) or ``none`` (scalar C).
+SIMD_LEVELS = ("auto", "avx2", "none")
 ENV_CACHE = "WSBUILDER_CACHE"
 KERNEL_SOURCE = "_accel_kernels.c"
 #: Compiler flags. No -march=native (the cache may be copied to another CPU),
@@ -85,13 +99,18 @@ KERNEL_SOURCE = "_accel_kernels.c"
 #: must not depend on the CPU or the compiler's defaults.
 CFLAGS = ("-O3", "-ffp-contract=off", "-fPIC", "-shared")
 COMPILE_TIMEOUT_SECONDS = 120
-#: Multiply-adds per native thread: smaller matrices use fewer threads (waking
-#: a thread costs about as much as 10^5 multiply-adds), down to one call.
+#: Multiply-adds per native row range (one per thread for ``matvec``, up to
+#: ``threads * MATMUL_RANGES_PER_THREAD`` for ``matmul``): smaller products use
+#: fewer ranges (waking a thread costs about as much as 10^5 multiply-adds),
+#: down to one call.
 NATIVE_CHUNK_MACS = 1 << 18
+#: Row ranges per native thread in a batched product (``matmul``).
+MATMUL_RANGES_PER_THREAD = 4
 #: Matrices with fewer multiply-adds stay in the parent process.
 PROCESS_MIN_MACS = 1 << 18
 MAX_THREADS = 32
-_ABI_VERSION = 2
+_ABI_VERSION = 5
+_SIMD_CODES = {"none": 0, "avx2": 1}
 _DTYPE_CODES = {"F32": 0, "F64": 1, "F16": 2, "BF16": 3, "Q8_0": 4, "Q4_0": 5, "Q4_1": 6,
                 "Q5_0": 7, "Q5_1": 8, "Q2_K": 9, "Q3_K": 10, "Q4_K": 11, "Q5_K": 12,
                 "Q6_K": 13}
@@ -110,6 +129,86 @@ def _softmax(scores):
     exps = [math.exp(score - peak) for score in scores]
     total = sum(exps)
     return [value / total for value in exps]
+
+
+# -- element-wise ops: the Python references -------------------------------
+#
+# The graph engine runs these when the backend has no faster version; a
+# backend's version (``NativeAccel``: C) must return the same doubles, bit for
+# bit. They are the exact Python code of the ops, so the reference *is* what
+# the engine computes without acceleration.
+
+
+def ref_rms_norm(x, weight, eps):
+    """``x / rms(x) * weight`` (the ``rms_norm`` op)."""
+    inverse = 1.0 / math.sqrt(sum(map(_mul, x, x)) / len(x) + eps)
+    return [value * inverse * scale for value, scale in zip(x, weight)]
+
+
+def ref_head_rms_norm(x, weight, eps, head_dim):
+    """:func:`ref_rms_norm` of each ``head_dim`` slice of ``x``."""
+    result = []
+    for start in range(0, len(x), head_dim):
+        result += ref_rms_norm(x[start:start + head_dim], weight, eps)
+    return result
+
+
+def ref_silu_value(value):
+    return value / (1.0 + math.exp(-value)) if value > -700.0 else 0.0
+
+
+def ref_silu(x):
+    return list(map(ref_silu_value, x))
+
+
+def ref_swiglu(a, b):
+    """``silu(a) * b``: the ``silu`` op followed by ``mul``."""
+    return list(map(_mul, map(ref_silu_value, a), b))
+
+
+def ref_add(a, b):
+    return list(map(_add, a, b))
+
+
+def ref_mul(a, b):
+    return list(map(_mul, a, b))
+
+
+def ref_scale(x, factor):
+    return [value * factor for value in x]
+
+
+def ref_rope(x, cos, sin, head_dim, half, interleaved):
+    """Rotary embedding of each ``head_dim`` slice of ``x``.
+
+    Pairs ``(i, i + half)`` (``neox``) or ``(2i, 2i + 1)`` (``interleaved``)
+    turn by the angles of ``cos``/``sin`` (``half`` values each).
+    """
+    if interleaved:
+        pairs = [(2 * index, 2 * index + 1) for index in range(half)]
+    else:
+        pairs = [(index, index + half) for index in range(half)]
+    x = list(x)
+    for start in range(0, len(x), head_dim):
+        for (first, second), c, s in zip(pairs, cos, sin):
+            a = x[start + first]
+            b = x[start + second]
+            x[start + first] = a * c - b * s
+            x[start + second] = b * c + a * s
+    return x
+
+
+def ref_argmax(x):
+    """The first index of the largest value."""
+    return max(range(len(x)), key=x.__getitem__)
+
+
+#: Element-wise ops a backend may implement (methods of the same name and
+#: signature as the ``ref_*`` functions); the graph engine uses the
+#: reference for any op the backend lacks.
+VECTOR_OPS = ("rms_norm", "head_rms_norm", "silu", "swiglu", "add", "mul", "scale", "rope",
+              "argmax")
+REFERENCE_OPS = {name: globals()[f"ref_{name}"] for name in VECTOR_OPS}
 
 
 def _thread_count(value):
@@ -154,6 +253,13 @@ def _rows_of(source):
     """The rows of ``source``: a tensor (``row_arrays()``) or an iterable of rows."""
     rows = getattr(source, "row_arrays", None)
     return rows() if callable(rows) else iter(source)
+
+
+def _doubles(values):
+    """``values`` as an ``array("d")``, without a copy when it already is one."""
+    if isinstance(values, array.array) and values.typecode == "d":
+        return values
+    return array.array("d", values)
 
 
 def _exact_row(row):
@@ -320,8 +426,15 @@ class AccelBackend:
     ``prepare_matrix(rows, cols, source)`` stores a matrix once (``source``
     is a :class:`~wsbuilder.ndjson_model.ModelTensor` or an iterable of
     rows) and returns an object with ``rows``, ``cols`` and ``row(index)``;
-    ``matvec(matrix, x, bias)`` multiplies it by the vector ``x``;
+    ``matvec(matrix, x, bias)`` multiplies it by the vector ``x`` and
+    ``matmul(matrix, xs, bias)`` by each vector of ``xs``;
     ``attend(...)`` runs the attention of one token over a KV cache.
+    ``matvec``, ``matmul`` (each item) and ``attend`` return a sequence of
+    floats: a ``list`` (``python``, ``process``) or an ``array("d")``
+    (``native``), with the same values; compare with ``list(...)``.
+
+    A backend may also offer the element-wise ops of :data:`VECTOR_OPS` as
+    methods; each must return the doubles of its ``ref_*`` function.
     """
 
     name = "base"
@@ -335,6 +448,14 @@ class AccelBackend:
 
     def matvec(self, matrix, x, bias=None):
         raise NotImplementedError
+
+    def matmul(self, matrix, xs, bias=None):
+        """``[matvec(matrix, x, bias) for x in xs]``: one result sequence per vector.
+
+        Backends may read each matrix row once for the whole batch; the
+        results must stay those of :meth:`matvec`, bit for bit.
+        """
+        return [self.matvec(matrix, x, bias) for x in xs]
 
     def attend(self, q, keys, values, heads, kv_heads, head_dim, start, scale, softcap):
         """Attention of one query (``heads`` x ``head_dim`` floats) over the cache.
@@ -392,29 +513,159 @@ class NativeAccel(AccelBackend):
 
     ``threads`` (default: the CPU count, at most 32) split large matrices by
     rows, one range per ``chunk_macs`` multiply-adds at most. ``compiler`` overrides
-    ``$CC``; ``cache_dir`` the cache directory. Raises :class:`AccelError`
-    when the library cannot be built or loaded.
+    ``$CC``; ``cache_dir`` the cache directory. ``simd`` (default
+    ``$WSBUILDER_ACCEL_SIMD`` or ``auto``) picks the kernels, one of
+    :data:`SIMD_LEVELS`; all give the same results. Raises :class:`AccelError`
+    when the library cannot be built or loaded, or ``avx2`` is not available
+    (so :func:`create_backend` with ``auto`` then falls back to ``python``:
+    leave ``simd`` at ``auto`` to get the scalar kernels on such CPUs).
+
+    Vectors stay ``array("d")`` from one kernel to the next (inputs of that
+    type are not copied; results are of that type). The element-wise ops of
+    :data:`VECTOR_OPS` run in C too: each is checked against its Python
+    reference when the backend starts and any that does not give the same
+    doubles stays in Python (``vector_ops`` lists those in C;
+    ``vector_ops=False`` keeps them all in Python).
     """
 
     name = "native"
 
     def __init__(self, *, threads=None, cache_dir=None, compiler=None,
-                 chunk_macs=NATIVE_CHUNK_MACS):
+                 chunk_macs=NATIVE_CHUNK_MACS, simd=None, vector_ops=True):
         self.threads = _thread_count(threads)
         self.chunk_macs = max(1, int(chunk_macs))
+        requested = _requested_simd(simd)
         library, self.library_path, self.compiled = load_native_library(
             cache_dir=cache_dir, compiler=compiler)
-        self._matvec = library.wsb_matvec
+        self.simd = _simd_level(library, requested)
+        code = _SIMD_CODES[self.simd]
+        self._matvec = functools.partial(library.wsb_matvec, code)
+        self._matmul = functools.partial(library.wsb_matmul, code)
         self._attend = library.wsb_attend
+        self._rms = library.wsb_rms_norm
+        self._silu = library.wsb_silu
+        self._elementwise = library.wsb_elementwise
+        self._rope = library.wsb_rope
+        self._argmax = library.wsb_argmax
+        self._sum = library.wsb_sum
+        # sum() of floats is compensated (Neumaier) since CPython 3.12.
+        self.compensated = int(sys.version_info >= (3, 12))
         self._pool = None
         self._pool_lock = threading.Lock()
         self._closed = False
+        self.vector_ops = ()
+        if vector_ops:
+            self.vector_ops = self._enable_vector_ops()
+
+    # -- element-wise ops ------------------------------------------------
+
+    def _enable_vector_ops(self):
+        """Bind each C op that matches its reference on the self-check vectors."""
+        enabled = []
+        for name in VECTOR_OPS:
+            function = getattr(self, f"_c_{name}")
+            try:
+                matches = _self_check(name, function)
+            except (AccelError, ValueError, OverflowError, ZeroDivisionError):
+                matches = False
+            if matches:
+                setattr(self, name, function)
+                enabled.append(name)
+            else:
+                get_log().warning("accel.vector_op", f"the native {name} op does not match "
+                                  "Python here; using the Python version", op=name)
+        return tuple(enabled)
+
+    @staticmethod
+    def _check_same_size(a, b, what):
+        if len(a) != len(b):
+            raise ValueError(f"{what} have {len(a)} and {len(b)} values")
+
+    def _c_rms_norm(self, x, weight, eps):
+        return self._c_head_rms_norm(x, weight, eps, len(x))
+
+    def _c_head_rms_norm(self, x, weight, eps, head_dim):
+        x, weight = _doubles(x), _doubles(weight)
+        size = len(x)
+        if head_dim < 1 or size % head_dim or len(weight) != head_dim or not size:
+            raise ValueError("rms_norm needs head_dim weights per slice of x")
+        out = array.array("d", bytes(8 * size))
+        if self._rms(x.buffer_info()[0], weight.buffer_info()[0], out.buffer_info()[0],
+                     head_dim, size // head_dim, float(eps), self.compensated):
+            raise AccelError("the native rms_norm kernel refused its arguments")
+        return out
+
+    def _c_silu(self, x):
+        x = _doubles(x)
+        out = array.array("d", bytes(8 * len(x)))
+        if self._silu(x.buffer_info()[0], None, out.buffer_info()[0], len(x)):
+            raise AccelError("the native silu kernel refused its arguments")
+        return out
+
+    def _c_swiglu(self, a, b):
+        self._check_same_size(a, b, "silu(a) * b: a and b")
+        a, b = _doubles(a), _doubles(b)
+        out = array.array("d", bytes(8 * len(a)))
+        if self._silu(a.buffer_info()[0], b.buffer_info()[0], out.buffer_info()[0], len(a)):
+            raise AccelError("the native silu kernel refused its arguments")
+        return out
+
+    def _binary_op(self, code, a, b, factor=0.0):
+        a = _doubles(a)
+        b_address = None
+        if b is not None:
+            self._check_same_size(a, b, "the operands")
+            b = _doubles(b)
+            b_address = b.buffer_info()[0]
+        out = array.array("d", bytes(8 * len(a)))
+        if self._elementwise(code, a.buffer_info()[0], b_address, float(factor),
+                             out.buffer_info()[0], len(a)):
+            raise AccelError("the native element-wise kernel refused its arguments")
+        return out
+
+    def _c_add(self, a, b):
+        return self._binary_op(0, a, b)
+
+    def _c_mul(self, a, b):
+        return self._binary_op(1, a, b)
+
+    def _c_scale(self, x, factor):
+        return self._binary_op(2, x, None, factor)
+
+    def _c_rope(self, x, cos, sin, head_dim, half, interleaved):
+        x, cos, sin = _doubles(x), _doubles(cos), _doubles(sin)
+        size = len(x)
+        if (head_dim < 1 or size % head_dim or half < 0 or 2 * half > head_dim
+                or len(cos) < half or len(sin) < half):
+            raise ValueError("rope needs whole heads and half angles per head")
+        out = array.array("d", bytes(8 * size))
+        if self._rope(x.buffer_info()[0], out.buffer_info()[0], size, head_dim, half,
+                      int(bool(interleaved)), cos.buffer_info()[0], sin.buffer_info()[0]):
+            raise AccelError("the native rope kernel refused its arguments")
+        return out
+
+    def _c_argmax(self, x):
+        x = _doubles(x)
+        if not x:
+            raise ValueError("argmax of an empty vector")
+        return self._argmax(x.buffer_info()[0], len(x))
+
+    def python_sum(self, values):
+        """``sum(values)`` computed by the C kernel (the rule of this Python)."""
+        values = _doubles(values)
+        return self._sum(values.buffer_info()[0], len(values), self.compensated)
 
     def prepare_matrix(self, rows, cols, source):
         return _NativeMatrix(rows, cols, source)
 
     def prepare_vector(self, values):
         return array.array("d", values)
+
+    def _ensure_open(self):
+        """Reject work after :meth:`close`, including single-threaded paths."""
+        with self._pool_lock:
+            if self._closed:
+                raise ValueError("the backend is closed")
 
     def _executor(self):
         with self._pool_lock:
@@ -425,7 +676,26 @@ class NativeAccel(AccelBackend):
                                                 thread_name_prefix="wsbuilder-accel")
             return self._pool
 
+    def _split_rows(self, kernel, args, rows, parts):
+        """``kernel(*args, start, end)`` over ``parts`` row ranges; returns the codes.
+
+        The calling thread runs the first range and the pool the others.
+        """
+        ranges = list(_row_ranges(rows, parts))
+        pool = self._executor()
+        futures = []
+        try:
+            for start, end in ranges[1:]:
+                futures.append(pool.submit(kernel, *args, start, end))
+        except RuntimeError as exc:  # close() shut the pool down meanwhile
+            # The submitted ranges still write to the caller's buffers: wait
+            # for them before those buffers can be freed.
+            wait(futures)
+            raise ValueError("the backend is closed") from exc
+        return [kernel(*args, *ranges[0])] + [future.result() for future in futures]
+
     def matvec(self, matrix, x, bias=None):
+        self._ensure_open()
         rows, cols = matrix.rows, matrix.cols
         if len(x) != cols:
             raise ValueError(f"the vector has {len(x)} values, expected {cols}")
@@ -433,32 +703,57 @@ class NativeAccel(AccelBackend):
             raise ValueError(f"the bias has {len(bias)} values, expected {rows}")
         if bias is not None and not (isinstance(bias, array.array) and bias.typecode == "d"):
             bias = array.array("d", bias)
-        xs = array.array("d", x)
-        out = array.array("d", [0.0]) * rows
+        xs = _doubles(x)
+        out = array.array("d", bytes(8 * rows))
         args = (matrix.code, matrix.address, xs.buffer_info()[0],
                 None if bias is None else bias.buffer_info()[0], out.buffer_info()[0], rows, cols)
         parts = min(self.threads, rows, rows * cols // self.chunk_macs)
         if parts > 1:
-            ranges = list(_row_ranges(rows, parts))
-            pool = self._executor()
-            try:
-                futures = [pool.submit(self._matvec, *args, start, end)
-                           for start, end in ranges[1:]]
-            except RuntimeError as exc:  # close() shut the pool down meanwhile
-                raise ValueError("the backend is closed") from exc
-            codes = [self._matvec(*args, *ranges[0])] + [future.result() for future in futures]
+            codes = self._split_rows(self._matvec, args, rows, parts)
         else:
             codes = [self._matvec(*args, 0, rows)]
         if any(codes):
             raise AccelError("the native matvec kernel refused its arguments")
-        return out.tolist()
+        return out
+
+    def matmul(self, matrix, xs, bias=None):
+        self._ensure_open()
+        rows, cols = matrix.rows, matrix.cols
+        xs = list(xs)
+        for x in xs:
+            if len(x) != cols:
+                raise ValueError(f"the vector has {len(x)} values, expected {cols}")
+        if bias is not None and len(bias) != rows:
+            raise ValueError(f"the bias has {len(bias)} values, expected {rows}")
+        if not xs:
+            return []
+        if bias is not None and not (isinstance(bias, array.array) and bias.typecode == "d"):
+            bias = array.array("d", bias)
+        count = len(xs)
+        packed = array.array("d")
+        for x in xs:
+            packed.extend(_doubles(x))
+        out = array.array("d", bytes(8 * rows * count))
+        args = (matrix.code, matrix.address, packed.buffer_info()[0], count,
+                None if bias is None else bias.buffer_info()[0], out.buffer_info()[0], rows, cols)
+        # More ranges than threads: the pool hands them out as threads free
+        # up, so slower cores (efficiency cores, busy siblings) do less.
+        parts = min(self.threads * MATMUL_RANGES_PER_THREAD if self.threads > 1 else 1, rows,
+                    rows * cols * count // self.chunk_macs)
+        if parts > 1:
+            codes = self._split_rows(self._matmul, args, rows, parts)
+        else:
+            codes = [self._matmul(*args, 0, rows)]
+        if any(codes):
+            raise AccelError("the native matmul kernel refused its arguments")
+        return [out[index * rows:(index + 1) * rows] for index in range(count)]
 
     def attend(self, q, keys, values, heads, kv_heads, head_dim, start, scale, softcap):
         length = _check_attention(q, keys, values, heads, kv_heads, head_dim, start)
         group = heads // kv_heads
-        queries = array.array("d", q)
-        out = array.array("d", [0.0]) * (heads * head_dim)
-        scores = array.array("d", [0.0]) * max(1, length - start)
+        queries = _doubles(q)
+        out = array.array("d", bytes(8 * heads * head_dim))
+        scores = array.array("d", bytes(8 * max(1, length - start)))
         stride = group * head_dim * queries.itemsize
         q_address = queries.buffer_info()[0]
         out_address = out.buffer_info()[0]
@@ -473,11 +768,12 @@ class NativeAccel(AccelBackend):
                                 scores_address, group, head_dim, start, length, float(scale), cap)
             if code:
                 raise AccelError("the native attention kernel refused its arguments")
-        return out.tolist()
+        return out
 
     def describe(self):
-        return {"name": self.name, "threads": self.threads, "library": self.library_path,
-                "compiled_now": self.compiled}
+        return {"name": self.name, "threads": self.threads, "simd": self.simd,
+                "library": self.library_path, "compiled_now": self.compiled,
+                "vector_ops": list(self.vector_ops)}
 
     def close(self):
         with self._pool_lock:
@@ -485,6 +781,78 @@ class NativeAccel(AccelBackend):
             pool, self._pool = self._pool, None
         if pool is not None:
             pool.shutdown(wait=True)
+
+
+# -- self-check of the element-wise ops -------------------------------------
+
+
+def _check_values(seed):
+    """Vectors for the self-check: ordinary, huge, tiny and mixed values."""
+    rng = random.Random(seed)
+    plain = [rng.uniform(-4.0, 4.0) for _ in range(61)]
+    wide = [rng.choice((-1.0, 1.0)) * 10.0 ** rng.uniform(-300, 300) for _ in range(37)]
+    mixed = [rng.choice((1e16, -1e16, 1.0, -1.0, 3e-5, 0.1, -0.0, 0.0)) for _ in range(29)]
+    cancel = [1e300, 1.0, -1e300, 1e-300, 2.0 ** 60, -(2.0 ** 60), 0.5]
+    return [plain, wide, mixed, cancel, plain + wide + mixed]
+
+
+def _same_doubles(actual, expected):
+    """Equal as doubles: the same bits, any NaN matching any NaN."""
+    if len(actual) != len(expected):
+        return False
+    for a, b in zip(actual, expected):
+        if math.isnan(a) or math.isnan(b):
+            if not (math.isnan(a) and math.isnan(b)):
+                return False
+        elif struct.pack("<d", a) != struct.pack("<d", b):
+            return False
+    return True
+
+
+_SPECIALS = [math.inf, -math.inf, math.nan, -0.0, 0.0, -700.0, -699.9999999999999, -745.2,
+             -1e308, 1e308, 5e-324, -5e-324, 709.8, 1e-320]
+
+
+def _self_check(name, function):
+    """Does ``function`` (a backend's op) give the doubles of its reference?"""
+    reference = REFERENCE_OPS[name]
+    rng = random.Random(7)
+    vectors = _check_values(11)
+    if name in ("silu", "swiglu", "add", "mul", "scale", "argmax"):
+        vectors.append(_SPECIALS + vectors[0][:5])
+    for x in vectors:
+        if name in ("rms_norm", "head_rms_norm"):
+            size = len(x) - len(x) % 4 if name == "head_rms_norm" else len(x)
+            x = x[:size]
+            weight_size = 4 if name == "head_rms_norm" else size
+            weight = [rng.uniform(-2.0, 2.0) for _ in range(weight_size)]
+            for eps in (1e-6, 1e-5, 2.0 ** -20):
+                args = (x, weight, eps) + ((4,) if name == "head_rms_norm" else ())
+                if not _same_doubles(function(*args), reference(*args)):
+                    return False
+        elif name in ("swiglu", "add", "mul"):
+            other = [rng.uniform(-3.0, 3.0) for _ in x]
+            for args in ((x, other), (other, x), (x, x)):
+                if not _same_doubles(function(*args), reference(*args)):
+                    return False
+        elif name == "scale":
+            for factor in (0.125, -3.7, 1e-300, 1e300):
+                if not _same_doubles(function(x, factor), reference(x, factor)):
+                    return False
+        elif name == "rope":
+            size = len(x) - len(x) % 8
+            angles = [rng.uniform(-10.0, 10.0) for _ in range(3)]
+            cos, sin = [math.cos(a) for a in angles], [math.sin(a) for a in angles]
+            for interleaved in (False, True):
+                args = (x[:size], cos, sin, 8, 3, interleaved)
+                if not _same_doubles(function(*args), reference(*args)):
+                    return False
+        elif name == "argmax":
+            if function(x) != reference(x):
+                return False
+        elif not _same_doubles(function(x), reference(x)):
+            return False
+    return True
 
 
 # -- process backend -------------------------------------------------------
@@ -914,13 +1282,31 @@ def _open_library(path):
     library.wsb_init.restype = None
     library.wsb_init.argtypes = []
     library.wsb_init()
+    library.wsb_simd_level.restype = ctypes.c_int
+    library.wsb_simd_level.argtypes = []
     pointer, int64 = ctypes.c_void_p, ctypes.c_int64
     library.wsb_matvec.restype = ctypes.c_int
-    library.wsb_matvec.argtypes = [ctypes.c_int, pointer, pointer, pointer, pointer,
-                                   int64, int64, int64, int64]
+    library.wsb_matvec.argtypes = [ctypes.c_int, ctypes.c_int, pointer, pointer, pointer,
+                                   pointer, int64, int64, int64, int64]
+    library.wsb_matmul.restype = ctypes.c_int
+    library.wsb_matmul.argtypes = [ctypes.c_int, ctypes.c_int, pointer, pointer, int64, pointer,
+                                   pointer, int64, int64, int64, int64]
     library.wsb_attend.restype = ctypes.c_int
     library.wsb_attend.argtypes = [pointer, pointer, pointer, pointer, pointer, int64, int64,
                                    int64, int64, ctypes.c_double, ctypes.c_double]
+    double, flag = ctypes.c_double, ctypes.c_int
+    library.wsb_sum.restype = double
+    library.wsb_sum.argtypes = [pointer, int64, flag]
+    library.wsb_rms_norm.restype = ctypes.c_int
+    library.wsb_rms_norm.argtypes = [pointer, pointer, pointer, int64, int64, double, flag]
+    library.wsb_silu.restype = ctypes.c_int
+    library.wsb_silu.argtypes = [pointer, pointer, pointer, int64]
+    library.wsb_elementwise.restype = ctypes.c_int
+    library.wsb_elementwise.argtypes = [flag, pointer, pointer, double, pointer, int64]
+    library.wsb_rope.restype = ctypes.c_int
+    library.wsb_rope.argtypes = [pointer, pointer, int64, int64, int64, flag, pointer, pointer]
+    library.wsb_argmax.restype = int64
+    library.wsb_argmax.argtypes = [pointer, int64]
     return library
 
 
@@ -961,6 +1347,25 @@ def load_native_library(*, cache_dir=None, compiler=None):
             os.close(lock)  # releases the lock
         _LIBRARIES[(directory, key)] = (library, path)
         return library, path, compiled
+
+
+def _requested_simd(simd):
+    if simd is None:
+        simd = os.environ.get(ENV_SIMD) or "auto"
+    if not isinstance(simd, str) or simd.strip().lower() not in SIMD_LEVELS:
+        raise ValueError(f"simd must be one of {', '.join(SIMD_LEVELS)}, not {simd!r}")
+    return simd.strip().lower()
+
+
+def _simd_level(library, requested):
+    """The SIMD level name to run: ``requested`` resolved against the CPU."""
+    supported = "avx2" if library.wsb_simd_level() >= _SIMD_CODES["avx2"] else "none"
+    if requested == "auto":
+        return supported
+    if requested == "avx2" and supported != "avx2":
+        raise AccelError("the AVX2 kernels need an x86-64 CPU with AVX2 and F16C and GCC 5+ "
+                         "or Clang")
+    return requested
 
 
 # -- selection -------------------------------------------------------------
@@ -1011,5 +1416,6 @@ def describe(cache_dir=None, compiler=None):
                             f"wsbaccel-{_library_key(_kernel_source(), command)[:40]}.so")
         cached = path if os.path.exists(path) else None
     return {"requested": os.environ.get(ENV_ACCEL) or "auto", "backends": ACCEL_BACKENDS,
+            "simd": os.environ.get(ENV_SIMD) or "auto",
             "cpu_count": os.cpu_count() or 1, "compiler": command, "cache_dir": directory,
             "cached_library": cached}

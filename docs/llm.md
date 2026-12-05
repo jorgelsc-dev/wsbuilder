@@ -455,6 +455,53 @@ detiene con `finish_reason="length"` al llegar al limite.
   almacen](#modelos-de-grafo-en-el-almacen)). Un GGUF del almacen se ejecuta tal
   cual; un safetensors suelto lanza `NotImplementedError`.
 
+### Reutilizar la cache entre turnos
+
+En un chat, el system prompt y el historial se repiten en cada turno. Con
+`cache=` (una `new_cache()` del mismo modelo) `generate`, `stream`, `chat` y
+`stream_chat` reutilizan las posiciones en las que el prompt empieza igual que
+lo que ya hay en la cache y solo calculan el resto:
+
+```python
+from wsbuilder.graph import GraphModel
+
+model = GraphModel.load("qwen3/model.json")
+cache = model.new_cache()              # una cache por conversacion
+messages = [{"role": "user", "content": "Hola"}]
+answer = model.chat(messages, system="Responde breve", cache=cache)
+messages += [{"role": "assistant", "content": answer},
+             {"role": "user", "content": "Y en una frase?"}]
+model.chat(messages, system="Responde breve", cache=cache)  # system + turno 1 ya estan
+```
+
+- Las claves y valores de una posicion solo dependen de los tokens anteriores,
+  asi que el resultado es identico bit a bit a procesar el prompt desde cero
+  (tambien con `temperature > 0` y `seed`).
+- `GraphCache.tokens` guarda los ids de cada posicion (`len(tokens) ==
+  length`), `common_prefix(ids)` cuenta los que coinciden y `truncate(n)`
+  descarta las posiciones `>= n`. Si el prompt diverge, la cache se recorta en
+  ese punto; el ultimo token del prompt siempre se calcula (sus logits eligen
+  el primer token de la respuesta). Al terminar, la cache guarda el prompt y la
+  respuesta salvo su ultimo token, para el turno siguiente.
+- Los tokens reutilizados no cambian el limite: prompt + respuesta siguen sin
+  superar `max_context`.
+- Una cache pertenece a una conversacion y a un modelo: la de otro modelo, o
+  con otras capas de atencion, lanza `ValueError` (otro objeto, `TypeError`).
+  No es segura entre hilos: no la uses desde dos hilos a la vez.
+- Si un paso falla a mitad (token invalido, error del backend) o cierras el
+  generador antes de terminar, la cache queda coherente con `tokens` y se
+  puede seguir usando. Un prompt con ids invalidos no la toca.
+- `GraphBackend` y `LanguageModel.from_graph(...).chat(messages, cache=...)`
+  pasan `cache` al modelo; `model._pieces(..., cache=)` deja en
+  `state["cached_tokens"]` cuantos tokens se reutilizaron.
+
+`python benchmarks/graph_llm.py MODELO [--accel native] [--decode 16]
+[--turns 2] [--max-context N] [--json out.json]` mide la carga, el prefill, el
+primer token y la decodificacion de un chat fijo en espanol, y con `--turns 2`
+o mas el primer token de los turnos siguientes con `cache=` frente a desde cero.
+`--src RUTA` elige el codigo de wsbuilder que se mide (por defecto el `src`
+junto al script); con el `src` de otro checkout se mide el "antes".
+
 ### Aceleracion
 
 Los productos matriz-vector y la atencion se ejecutan en un *backend* de
@@ -494,6 +541,18 @@ model = GraphModel.load("qwen3-graph", accel=backend)  # el llamador cierra back
   Python y acumula en `double`, pero suma en otro orden (ocho sumas parciales
   por fila): los logits difieren en el redondeo (~1e-14 relativo en las
   pruebas), y la generacion greedy de las pruebas coincide.
+- **Ops elementales en C**: con `native`, `rms_norm`, `head_rms_norm`, `silu`,
+  `mul`, `add`, `scale`, `rope`, `silu` seguido de `mul` (SwiGLU, una sola op
+  cuando el valor intermedio no se usa despues) y el argmax de la generacion
+  greedy tambien van en C (`accel.VECTOR_OPS`), y los vectores pasan de un
+  kernel a otro como `array("d")` sin copias. Cada op repite el codigo Python
+  operacion a operacion (mismo orden, `exp`/`sqrt` de la misma libm y las
+  sumas como el `sum()` de la version de Python en uso: compensada desde la
+  3.12), asi que los resultados son **identicos bit a bit** a los de las ops en
+  Python. Al crear el backend se comprueba cada op contra su version Python con
+  vectores aleatorios y casos limite; la que no coincida se queda en Python
+  (aviso en `wsbuilder.logs`). `backend.vector_ops` lista las que van en C y
+  `NativeAccel(vector_ops=False)` las deja todas en Python.
 - **Memoria**: `native` guarda cada matriz en un unico buffer con el dtype del
   archivo (F32, F64, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1 o Q2_K a Q6_K)
   y la multiplica directamente: Q4_K ocupa ~0,56 bytes por parametro, Q6_K
@@ -508,8 +567,25 @@ model = GraphModel.load("qwen3-graph", accel=backend)  # el llamador cierra back
 compilar Python (`sysconfig`), o de `cc`, `gcc` o `clang`, y se ejecuta sin
 shell, con lista de argumentos, tiempo limite y flags `-O3 -ffp-contract=off
 -fPIC -shared`: sin `-march=native` (la cache se puede copiar a otra CPU), sin
-`-ffast-math` ni FMA (cambiarian los resultados segun la plataforma). La
-biblioteca se guarda en `$WSBUILDER_CACHE/accel` (por defecto
+`-ffast-math` ni FMA (cambiarian los resultados segun la plataforma).
+
+**SIMD.** Con GCC 5 o posterior o Clang en x86-64, el mismo `.c` trae variantes AVX2 de los
+productos (atributos `target`, sin FMA), y la biblioteca las elige al cargarse
+si la CPU y el sistema soportan AVX2 y F16C; en otras CPUs o compiladores usa
+el codigo escalar. Las variantes AVX2 hacen las mismas operaciones float y
+double en el mismo orden (las ocho sumas parciales son los carriles de dos
+registros de 4 doubles), asi que los resultados son identicos bit a bit a los
+escalares. Un producto matriz-vector Q8_0, Q4_K o Q6_K va 3-4 veces mas rapido
+en un nucleo, y Qwen3-0.6B Q8_0 decodifica unas 3 veces mas rapido con un hilo
+(de 2,3 a 7,3 tokens/s en un i7-1355U); con todos los hilos la mejora es menor
+(limitada por la memoria).
+Para forzar el codigo escalar: `NativeAccel(simd="none")` o
+`WSBUILDER_ACCEL_SIMD=none` (`auto` por defecto). Pedir `avx2` donde no esta
+disponible lanza `AccelError`; con `accel="auto"` eso hace caer al backend
+`python` con un aviso, no al `native` escalar, asi que en esas CPUs deja
+`auto`. `backend.describe()["simd"]` indica el nivel activo.
+
+La biblioteca se guarda en `$WSBUILDER_CACHE/accel` (por defecto
 `~/.cache/wsbuilder/accel`):
 
 - El directorio y los padres que falten se crean con modo 0700. Se rechaza si
@@ -546,8 +622,15 @@ Un bloque completo del tamano de Qwen3-0.6B (normas, RoPE, atencion y
 residuales incluidos, que siguen en Python salvo la atencion) tarda 4-6 ms con
 `native` entre 16 y 256 tokens de contexto, de modo que Qwen3-0.6B queda en
 **~0,13-0,2 s por token** (5-7 tokens/s); con `process` unos 2-4 s y con
-`python` unos 8-10 s. El prompt se procesa token a token con las mismas
-matrices preparadas. Los hilos solo compensan en matrices grandes: cada hilo
+`python` unos 8-10 s. El prompt se procesa por lotes de `PREFILL_BATCH` (32)
+tokens: cada `linear` hace un `matmul` que lee y decodifica cada fila una vez
+para todo el lote, con los mismos resultados bit a bit que token a token
+(Qwen3-0.6B Q8_0: de ~5 a ~13 tokens de prompt/s; Qwen3-4B Q4_K_M: de ~0,5 a
+~1,6); el resto de ops corre por token. Con las ops elementales en C,
+Qwen3-0.6B Q8_0 pasa de ~12,5 a ~25 tokens de prompt/s y de ~3,1 a ~3,6
+tokens/s al generar (`benchmarks/graph_llm.py`, carga media ~5 por otros
+procesos); el tiempo por token fuera de las matrices baja de ~66 a ~21 ms. Los
+hilos solo compensan en matrices grandes: cada hilo
 recibe al menos 2^18 multiplicaciones-suma (`NATIVE_CHUNK_MACS`); `process`
 deja en el proceso principal las matrices de menos de 2^18 (`PROCESS_MIN_MACS`),
 donde la comunicacion costaria mas que el calculo, y escala poco (4-6x con 12
