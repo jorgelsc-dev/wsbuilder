@@ -22,7 +22,9 @@ from test_graph import (
     GGUF_UINT32,
     _round_f32,
     gguf_bytes,
+    prefilled,
     quantize_q8_0,
+    stepped,
 )
 from test_quants import TYPE_IDS, random_blocks, reference
 from wsbuilder import GraphModel, ModelReader, SentencePieceTokenizer, convert_to_graph
@@ -431,6 +433,12 @@ class TestArchitectures(_Case):
         weights = make_weights(cfg, vocab)
         model = self.convert(write_model_gguf(self.path("m.gguf"), cfg, weights, tokenizer_kv))
         self.assert_logits(model, cfg, weights, self.tokens)
+        # Batched prefill (sliding windows, MoE, fused QKV...): the same floats.
+        expected_logits, expected_cache = stepped(model, self.tokens)
+        for batch in (1, 3):
+            logits, cache = prefilled(model, self.tokens, batch)
+            self.assertEqual(logits, expected_logits, f"batch {batch}")
+            self.assertEqual(cache.slots, expected_cache.slots, f"batch {batch}")
         return model
 
     def test_gemma(self):

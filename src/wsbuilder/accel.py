@@ -11,8 +11,10 @@ this repository and using only the standard library:
   matrices keep their file dtype (F32, F64, F16, BF16, the ggml blocks Q8_0,
   Q4_0, Q4_1, Q5_0, Q5_1 or the K-quants Q2_K to Q6_K) in one contiguous
   buffer, products accumulate in double and large matrices are
-  split by rows over a thread pool (ctypes releases the GIL). Attention runs
-  in C too.
+  split by rows over a thread pool (ctypes releases the GIL). A batch of
+  vectors (``matmul``: the prompt of a graph model) decodes each row once
+  for all of them, with the same additions as one product per vector.
+  Attention runs in C too.
 * ``process``: no compiler needed. Large matrices live in
   :mod:`multiprocessing.shared_memory` and a pool of processes computes row
   ranges with the Python reference loop, so the results are the same as
@@ -51,7 +53,7 @@ import sys
 import sysconfig
 import threading
 import weakref
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
 from importlib import resources
 from itertools import chain
@@ -85,13 +87,17 @@ KERNEL_SOURCE = "_accel_kernels.c"
 #: must not depend on the CPU or the compiler's defaults.
 CFLAGS = ("-O3", "-ffp-contract=off", "-fPIC", "-shared")
 COMPILE_TIMEOUT_SECONDS = 120
-#: Multiply-adds per native thread: smaller matrices use fewer threads (waking
-#: a thread costs about as much as 10^5 multiply-adds), down to one call.
+#: Multiply-adds per native row range (one per thread for ``matvec``, up to
+#: ``threads * MATMUL_RANGES_PER_THREAD`` for ``matmul``): smaller products use
+#: fewer ranges (waking a thread costs about as much as 10^5 multiply-adds),
+#: down to one call.
 NATIVE_CHUNK_MACS = 1 << 18
+#: Row ranges per native thread in a batched product (``matmul``).
+MATMUL_RANGES_PER_THREAD = 4
 #: Matrices with fewer multiply-adds stay in the parent process.
 PROCESS_MIN_MACS = 1 << 18
 MAX_THREADS = 32
-_ABI_VERSION = 2
+_ABI_VERSION = 3
 _DTYPE_CODES = {"F32": 0, "F64": 1, "F16": 2, "BF16": 3, "Q8_0": 4, "Q4_0": 5, "Q4_1": 6,
                 "Q5_0": 7, "Q5_1": 8, "Q2_K": 9, "Q3_K": 10, "Q4_K": 11, "Q5_K": 12,
                 "Q6_K": 13}
@@ -320,7 +326,8 @@ class AccelBackend:
     ``prepare_matrix(rows, cols, source)`` stores a matrix once (``source``
     is a :class:`~wsbuilder.ndjson_model.ModelTensor` or an iterable of
     rows) and returns an object with ``rows``, ``cols`` and ``row(index)``;
-    ``matvec(matrix, x, bias)`` multiplies it by the vector ``x``;
+    ``matvec(matrix, x, bias)`` multiplies it by the vector ``x`` and
+    ``matmul(matrix, xs, bias)`` by each vector of ``xs``;
     ``attend(...)`` runs the attention of one token over a KV cache.
     """
 
@@ -335,6 +342,14 @@ class AccelBackend:
 
     def matvec(self, matrix, x, bias=None):
         raise NotImplementedError
+
+    def matmul(self, matrix, xs, bias=None):
+        """``[matvec(matrix, x, bias) for x in xs]``: one result list per vector.
+
+        Backends may read each matrix row once for the whole batch; the
+        results must stay those of :meth:`matvec`, bit for bit.
+        """
+        return [self.matvec(matrix, x, bias) for x in xs]
 
     def attend(self, q, keys, values, heads, kv_heads, head_dim, start, scale, softcap):
         """Attention of one query (``heads`` x ``head_dim`` floats) over the cache.
@@ -405,6 +420,7 @@ class NativeAccel(AccelBackend):
         library, self.library_path, self.compiled = load_native_library(
             cache_dir=cache_dir, compiler=compiler)
         self._matvec = library.wsb_matvec
+        self._matmul = library.wsb_matmul
         self._attend = library.wsb_attend
         self._pool = None
         self._pool_lock = threading.Lock()
@@ -425,6 +441,24 @@ class NativeAccel(AccelBackend):
                                                 thread_name_prefix="wsbuilder-accel")
             return self._pool
 
+    def _split_rows(self, kernel, args, rows, parts):
+        """``kernel(*args, start, end)`` over ``parts`` row ranges; returns the codes.
+
+        The calling thread runs the first range and the pool the others.
+        """
+        ranges = list(_row_ranges(rows, parts))
+        pool = self._executor()
+        futures = []
+        try:
+            for start, end in ranges[1:]:
+                futures.append(pool.submit(kernel, *args, start, end))
+        except RuntimeError as exc:  # close() shut the pool down meanwhile
+            # The submitted ranges still write to the caller's buffers: wait
+            # for them before those buffers can be freed.
+            wait(futures)
+            raise ValueError("the backend is closed") from exc
+        return [kernel(*args, *ranges[0])] + [future.result() for future in futures]
+
     def matvec(self, matrix, x, bias=None):
         rows, cols = matrix.rows, matrix.cols
         if len(x) != cols:
@@ -439,19 +473,44 @@ class NativeAccel(AccelBackend):
                 None if bias is None else bias.buffer_info()[0], out.buffer_info()[0], rows, cols)
         parts = min(self.threads, rows, rows * cols // self.chunk_macs)
         if parts > 1:
-            ranges = list(_row_ranges(rows, parts))
-            pool = self._executor()
-            try:
-                futures = [pool.submit(self._matvec, *args, start, end)
-                           for start, end in ranges[1:]]
-            except RuntimeError as exc:  # close() shut the pool down meanwhile
-                raise ValueError("the backend is closed") from exc
-            codes = [self._matvec(*args, *ranges[0])] + [future.result() for future in futures]
+            codes = self._split_rows(self._matvec, args, rows, parts)
         else:
             codes = [self._matvec(*args, 0, rows)]
         if any(codes):
             raise AccelError("the native matvec kernel refused its arguments")
         return out.tolist()
+
+    def matmul(self, matrix, xs, bias=None):
+        rows, cols = matrix.rows, matrix.cols
+        xs = list(xs)
+        for x in xs:
+            if len(x) != cols:
+                raise ValueError(f"the vector has {len(x)} values, expected {cols}")
+        if bias is not None and len(bias) != rows:
+            raise ValueError(f"the bias has {len(bias)} values, expected {rows}")
+        if not xs:
+            return []
+        if bias is not None and not (isinstance(bias, array.array) and bias.typecode == "d"):
+            bias = array.array("d", bias)
+        count = len(xs)
+        packed = array.array("d")
+        for x in xs:
+            packed.extend(x if isinstance(x, array.array) and x.typecode == "d"
+                          else array.array("d", x))
+        out = array.array("d", [0.0]) * (rows * count)
+        args = (matrix.code, matrix.address, packed.buffer_info()[0], count,
+                None if bias is None else bias.buffer_info()[0], out.buffer_info()[0], rows, cols)
+        # More ranges than threads: the pool hands them out as threads free
+        # up, so slower cores (efficiency cores, busy siblings) do less.
+        parts = min(self.threads * MATMUL_RANGES_PER_THREAD if self.threads > 1 else 1, rows,
+                    rows * cols * count // self.chunk_macs)
+        if parts > 1:
+            codes = self._split_rows(self._matmul, args, rows, parts)
+        else:
+            codes = [self._matmul(*args, 0, rows)]
+        if any(codes):
+            raise AccelError("the native matmul kernel refused its arguments")
+        return [out[index * rows:(index + 1) * rows].tolist() for index in range(count)]
 
     def attend(self, q, keys, values, heads, kv_heads, head_dim, start, scale, softcap):
         length = _check_attention(q, keys, values, heads, kv_heads, head_dim, start)
@@ -917,6 +976,9 @@ def _open_library(path):
     pointer, int64 = ctypes.c_void_p, ctypes.c_int64
     library.wsb_matvec.restype = ctypes.c_int
     library.wsb_matvec.argtypes = [ctypes.c_int, pointer, pointer, pointer, pointer,
+                                   int64, int64, int64, int64]
+    library.wsb_matmul.restype = ctypes.c_int
+    library.wsb_matmul.argtypes = [ctypes.c_int, pointer, pointer, int64, pointer, pointer,
                                    int64, int64, int64, int64]
     library.wsb_attend.restype = ctypes.c_int
     library.wsb_attend.argtypes = [pointer, pointer, pointer, pointer, pointer, int64, int64,

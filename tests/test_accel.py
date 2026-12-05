@@ -10,6 +10,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import tomllib
 import unittest
 from concurrent.futures.process import BrokenProcessPool
@@ -24,7 +25,9 @@ from test_graph import (
     random_weights,
     write_gguf,
 )
+from test_quants import RUNTIME_TYPES, random_blocks
 from wsbuilder import GraphModel, ModelReader, ModelWriter, accel, convert_to_graph
+from wsbuilder.weights import DEQUANTIZED_TYPES
 
 ROOT = Path(__file__).resolve().parents[1]
 HAS_COMPILER = os.name == "posix" and accel.find_compiler() is not None
@@ -115,6 +118,17 @@ class TestPythonBackend(_Close):
                          [value + extra for value, extra in zip(expected, bias)])
         self.assertEqual(matrix.row(4), list(rows[4]))
 
+    def test_matmul_is_matvec_per_vector(self):
+        backend = accel.PythonAccel()
+        rows = random_rows(9, 13, 1)
+        matrix = backend.prepare_matrix(9, 13, rows)
+        bias = backend.prepare_vector(random_vector(9, 3))
+        xs = [random_vector(13, seed) for seed in range(5)]
+        self.assertEqual(backend.matmul(matrix, xs), [backend.matvec(matrix, x) for x in xs])
+        self.assertEqual(backend.matmul(matrix, xs, bias),
+                         [backend.matvec(matrix, x, bias) for x in xs])
+        self.assertEqual(backend.matmul(matrix, []), [])
+
     def test_attention_is_the_reference(self):
         backend = accel.PythonAccel()
         q = random_vector(4 * 8, 5)
@@ -179,6 +193,35 @@ class _BackendCases:
         matrix = self.backend.prepare_matrix(3, 4, random_rows(3, 4, 1))
         with self.assertRaises(ValueError):
             self.backend.matvec(matrix, [1.0, 2.0])
+        with self.assertRaises(ValueError):
+            self.backend.matmul(matrix, [[1.0] * 4, [1.0, 2.0]])
+
+    def assertMatmulIsMatvec(self, matrix, count, seed, bias=None):
+        """matmul of ``count`` vectors equals the backend's own matvec, bit for bit."""
+        xs = [random_vector(matrix.cols, seed + index) for index in range(count)]
+        expected = [self.backend.matvec(matrix, x, bias) for x in xs]
+        self.assertEqual(self.backend.matmul(matrix, xs, bias), expected)
+        self.assertEqual(self.backend.matmul(matrix, iter(xs), bias), expected)
+        # Vectors may be arrays, as matvec accepts them.
+        floats = [array.array("f", x) for x in xs]
+        self.assertEqual(self.backend.matmul(matrix, floats, bias),
+                         [self.backend.matvec(matrix, x, bias) for x in floats])
+        self.assertEqual(self.backend.matmul(matrix, [array.array("d", x) for x in xs], bias),
+                         expected)
+
+    def test_matmul_equals_matvec(self):
+        # Counts below, at and above the native kernel's group of four vectors.
+        for seed, (rows_count, cols, typecode) in enumerate(((1, 1, "f"), (9, 1, "f"),
+                                                             (13, 37, "f"), (37, 64, "f"),
+                                                             (23, 17, "d"))):
+            rows = random_rows(rows_count, cols, seed, typecode)
+            matrix = self.backend.prepare_matrix(rows_count, cols, rows)
+            bias = self.backend.prepare_vector(random_vector(rows_count, seed + 50))
+            for count in (1, 3, 4, 5, 9):
+                with self.subTest(shape=(rows_count, cols, typecode), count=count):
+                    self.assertMatmulIsMatvec(matrix, count, 10 * seed)
+                    self.assertMatmulIsMatvec(matrix, count, 10 * seed, bias)
+        self.assertEqual(self.backend.matmul(matrix, []), [])
 
     def test_attention(self):
         q = random_vector(6 * 16, 9)
@@ -249,11 +292,97 @@ class TestNativeBackend(_BackendCases, _Close):
         with self.assertRaises(ValueError):
             self.backend.matvec(matrix, random_vector(8, 2))
 
+    def test_close_during_submit_waits_for_submitted_ranges(self):
+        # close() can shut the pool down between two submits: the ranges
+        # already running write to the call's buffers, so the call must wait
+        # for them before raising (and freeing those buffers).
+        matrix = self.backend.prepare_matrix(8, 8, random_rows(8, 8, 1))
+        real_pool = self.backend._executor()
+        for name in ("_matvec", "_matmul"):
+            with self.subTest(kernel=name):
+                kernel = getattr(self.backend, name)
+                finished = []
+
+                def slow(*args, kernel=kernel, finished=finished):
+                    time.sleep(0.2)
+                    code = kernel(*args)
+                    finished.append(args[-2:])
+                    return code
+
+                submitted = []
+
+                def submit(function, *args):
+                    if submitted:
+                        raise RuntimeError("cannot schedule new futures after shutdown")
+                    submitted.append(real_pool.submit(function, *args))
+                    return submitted[-1]
+
+                pool = mock.Mock(submit=submit)
+                with mock.patch.object(self.backend, name, slow), \
+                        mock.patch.object(self.backend, "_executor", return_value=pool):
+                    with self.assertRaises(ValueError):
+                        if name == "_matvec":
+                            self.backend.matvec(matrix, random_vector(8, 2))
+                        else:
+                            self.backend.matmul(matrix, [random_vector(8, 2)] * 3)
+                self.assertEqual(len(submitted), 1)
+                self.assertTrue(submitted[0].done())
+                self.assertEqual(len(finished), 1)
+
+    def test_matmul_errors(self):
+        matrix = self.backend.prepare_matrix(8, 8, random_rows(8, 8, 1))
+        with self.assertRaises(ValueError):
+            self.backend.matmul(matrix, [random_vector(8, 1)], [1.0])  # short bias
+        self.backend.close()
+        with self.assertRaises(ValueError):
+            self.backend.matmul(matrix, [random_vector(8, 2)] * 3)
+
     def test_single_thread(self):
         self.backend.close()
         self.backend = accel.NativeAccel(threads=1)
         self.check(37, 64, 3, bias=True)
         self.assertEqual(self.backend.describe()["threads"], 1)
+        matrix = self.backend.prepare_matrix(37, 64, random_rows(37, 64, 4))
+        self.assertMatmulIsMatvec(matrix, 6, 5, self.backend.prepare_vector(random_vector(37, 6)))
+
+    def test_matmul_of_every_dtype_equals_matvec(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        rng = random.Random(6)
+        writer = ModelWriter(architecture="test")
+        shapes = {}
+        # Plain types with a width that is not a multiple of 8 (the kernels' tail).
+        for dtype in ("F32", "F16", "BF16", "F64"):
+            values = [rng.uniform(-1, 1) for _ in range(11 * 37)]
+            writer.add_tensor(dtype, values, shape=[11, 37], dtype=dtype, encoding="base64")
+            shapes[dtype] = (11, 37)
+        writer.add_tensor("json", [rng.uniform(-1, 1) for _ in range(11 * 37)], shape=[11, 37],
+                          dtype="F32")
+        shapes["json"] = (11, 37)
+        for dtype in RUNTIME_TYPES:
+            block = DEQUANTIZED_TYPES[dtype][0]
+            cols = 2 * block if block == 256 else 96
+            writer.add_tensor_bytes(dtype, random_blocks(dtype, 7 * cols // block, rng),
+                                    shape=[7, cols], dtype=dtype)
+            shapes[dtype] = (7, cols)
+        path = writer.write(os.path.join(directory.name, "w.ndjson"))
+        single = accel.NativeAccel(threads=1)
+        self.addCleanup(single.close)
+        with ModelReader(path) as reader:
+            for name, (rows_count, cols) in shapes.items():
+                tensor = reader.tensor(name)
+                for backend in (self.backend, single):  # rows split over threads, or not
+                    matrix = backend.prepare_matrix(rows_count, cols, tensor)
+                    if name != "json":
+                        self.assertEqual(matrix.dtype, name)  # the file's own bytes
+                    bias = backend.prepare_vector(random_vector(rows_count, 3))
+                    for count in (1, 3, 4, 9):
+                        xs = [random_vector(cols, 10 + index) for index in range(count)]
+                        with self.subTest(dtype=name, threads=backend.threads, count=count):
+                            self.assertEqual(backend.matmul(matrix, xs),
+                                             [backend.matvec(matrix, x) for x in xs])
+                            self.assertEqual(backend.matmul(matrix, xs, bias),
+                                             [backend.matvec(matrix, x, bias) for x in xs])
 
     def test_tensor_dtypes_keep_their_bytes(self):
         directory = tempfile.TemporaryDirectory()
