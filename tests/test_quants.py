@@ -324,7 +324,7 @@ class TestRuntimeTypes(unittest.TestCase):
                 for column in rng.sample(range(cols), 8):
                     x = [0.0] * cols
                     x[column] = 1.0
-                    self.assertEqual(native.matvec(matrix, x),
+                    self.assertEqual(list(native.matvec(matrix, x)),
                                      [expected[row * cols + column] for row in range(rows)])
                 x = [rng.uniform(-1, 1) for _ in range(cols)]
                 fast = native.matvec(matrix, x, [0.5] * rows)

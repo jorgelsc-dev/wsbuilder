@@ -89,7 +89,7 @@ examples/full-project/  proyecto de ejemplo
 .github/workflows/      CI, empaquetado, docs, release y política de PR
 .github/rulesets/       protect-main y protect-tags-v (sincronizados por workflow)
 .github/SECURITY.md     política de seguridad y reporte privado
-benchmarks/             benchmarks manuales (http1_keepalive.py)
+benchmarks/             benchmarks manuales (http1_keepalive.py, graph_llm.py)
 CHANGELOG.md            registro de cambios (sección Unreleased → notas de la release)
 .github/CODEOWNERS, .github/dependabot.yml
 CONTRIBUTING.md, SUPPORT.md, LICENSE, MANIFEST.in, requirements-docs.txt
@@ -451,7 +451,19 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   `weights.ndjson`. `GraphModel.load` valida el grafo (op, atributo, clave,
   tensor, forma o valor desconocidos → `GraphFormatError`) y ejecuta por token
   con caché KV (`GraphCache`, `array("d")`); el runtime no tiene código por
-  arquitectura. Ops v1 en `GRAPH_OPS` (rms_norm, layer_norm, linear, add, mul,
+  arquitectura. El prompt va por lotes (`_prefill`, `PREFILL_BATCH` = 32
+  tokens): `linear` y `attention` tienen un runner por lotes
+  (`run.batch(envs, contexts)`: un `matmul` por lote; la atención añade las
+  K/V de todo el lote con `append_kv` y atiende las queries con
+  `attend_batch`, cada una sobre las posiciones ≤ la suya) y el resto de ops
+  corre token a token en orden; logits y caché idénticos bit a bit a `_step`
+  por token. `AccelBackend.attend_batch(qs, keys, values, heads, kv_heads,
+  head_dim, starts, lengths, scale, softcap)` y `append_kv(keys, values, ks,
+  vs, kv_heads, head_dim)` tienen versión por defecto (bucle sobre `attend`,
+  `extend` por cabeza); `native` usa `wsb_attend_heads` (ABI 6: items
+  (query, cabeza KV) en rangos `item_start`/`item_end` para hilos, cada uno con
+  `wsb_attend`, también para `attend` de un token) y `wsb_kv_scatter`.
+  Ops v1 en `GRAPH_OPS` (rms_norm, layer_norm, linear, add, mul,
   scale, silu, gelu, gelu_tanh, relu, split, head_rms_norm, rope neox/interleaved
   con `freq_factors`, `scaling` linear/yarn y `mscale`, attention con
   GQA/sliding_window/softcap, softcap, moe con router softmax/sigmoid, top-k,
@@ -462,7 +474,14 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   (`_graph_tensors(graph, limit=)` los expande).
   `generate`/`stream`/`chat`/`stream_chat`/`encode_chat` (sin inyección de
   control), `GraphBackend` (interfaz de `NativeBackend`) y
-  `LanguageModel.from_graph`. `convert_to_graph(source, out_dir, dtype=None)`
+  `LanguageModel.from_graph`. `cache=` (una `new_cache()` del mismo modelo) en
+  `generate`/`stream`/`chat`/`stream_chat` (y vía `GraphBackend`) reutiliza el
+  prefijo común con `GraphCache.tokens` (`common_prefix`, `truncate`;
+  `head_dims` por slot) y solo calcula el resto, bit a bit igual que desde
+  cero; `_pieces` deja `state["cached_tokens"]`. Si `_step`/`_prefill` fallan a
+  mitad, la caché se recorta a `length`; una caché de otro modelo lanza
+  `ValueError`. Una caché por conversación, nunca usada por dos hilos a la vez.
+  `convert_to_graph(source, out_dir, dtype=None)`
   guarda un GGUF (solo ficheros; un directorio lanza `ValueError`) de qwen3,
   qwen2, llama, mistral, gemma/gemma2/gemma3, phi3 y qwen2moe/qwen3moe (`ARCHITECTURES`;
   Mixtral es `llama` con expertos, `_moe_params`); los expertos 3-D
@@ -477,8 +496,12 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   Llama en GGUF usa RoPE `interleaved` (Q/K permutados por llama.cpp); Qwen,
   Gemma y Phi-3, `neox`. Gemma en GGUF ya trae el +1 en las normas. `ModelStore` los guarda y carga (formato `graph`).
 - Aceleración (`accel.py`): `linear` y `attention` del grafo usan un backend
-  (`prepare_matrix`, `matvec`, `attend`), genérico para cualquier modelo de
-  grafo. `GraphModel.load(path, accel=None)` o `$WSBUILDER_ACCEL`
+  (`prepare_matrix`, `matvec`, `matmul`, `attend`), genérico para cualquier
+  modelo de grafo. `matmul(matrix, xs, bias)` = `matvec` por vector, bit a bit
+  (por defecto un bucle; `native` usa `wsb_matmul`: decodifica cada
+  fila una vez a double y la aplica a grupos de 4 vectores con el mismo orden
+  de sumas que `wsb_matvec`; `MATMUL_RANGES_PER_THREAD` rangos de filas por
+  hilo). `GraphModel.load(path, accel=None)` o `$WSBUILDER_ACCEL`
   (`ACCEL_BACKENDS`: `auto`, `native`, `process`, `python`). `auto` prueba
   `native` y cae a `python`; `process` (pool con `multiprocessing.shared_memory`)
   solo si se pide, porque con spawn/forkserver los workers reimportan el script
@@ -490,7 +513,33 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   SHA-256 de fuente, plataforma, Python y compilador, sidecar con el SHA-256 de
   la librería (si no coincide se recompila, nunca se carga), `flock` entre
   procesos y `os.replace` atómico. El wheel sigue siendo puro: el `.c` va como
-  `package-data` y en `MANIFEST.in`, sin `ext_modules`.
+  `package-data` y en `MANIFEST.in`, sin `ext_modules`. Ops elementales
+  (`VECTOR_OPS`: `rms_norm`, `head_rms_norm`, `silu`, `swiglu`, `add`, `mul`,
+  `scale`, `rope`, `argmax`): métodos opcionales del backend con la firma de
+  las referencias `ref_*` de `accel.py` (el código Python de las ops, que
+  `graph.py` usa si el backend no las tiene). `native` las implementa en C
+  (ABI 5; zona propia al final de `_accel_kernels.c`) repitiendo cada operación
+  en el mismo orden y el `sum()` del Python en uso (Neumaier desde 3.12,
+  `compensated`); al arrancar compara cada una con su referencia (`_self_check`,
+  bit a bit) y deja en Python las que no coinciden (`vector_ops` lista las de
+  C; `vector_ops=False` las desactiva). Con `native` los vectores son
+  `array("d")` de punta a punta (`matvec`/`matmul`/`attend` no copian una
+  entrada `array("d")` y devuelven `array("d")`; `forward` sigue devolviendo
+  `list`). El
+  compilador del grafo fusiona `silu`→`mul` en `swiglu` si el valor intermedio
+  no se lee después (`_Compiler._swiglu`, por patrón, sin `layers`).
+  SIMD: con GCC 5+/Clang en x86-64 (no i386: x87) el `.c` incluye variantes AVX2
+  (`__attribute__((target("avx2,f16c")))`, nunca `fma`) de todos los productos
+  (`dot_*`, decodificadores de bloque, `decode_row`, `dot_group`); `wsb_init`
+  detecta AVX2+F16C (`__builtin_cpu_supports`, `cpuid`) y `wsb_simd_level()`
+  lo expone. `wsb_matvec`/`wsb_matmul` reciben el nivel como primer argumento
+  (0 escalar, 1 AVX2; uno no soportado → -1); `NativeAccel` lo fija con
+  `functools.partial`. Los carriles de dos `__m256d` son las ocho sumas
+  parciales del código escalar (Q4_0 conserva su orden 0..7, 16..23, 8..15,
+  24..31): resultados idénticos bit a bit. `NativeAccel(simd=)` o
+  `$WSBUILDER_ACCEL_SIMD` (`SIMD_LEVELS`: `auto`, `avx2`, `none`; `avx2` sin
+  soporte → `AccelError`, y `auto` cae entonces a `python`); `describe()["simd"]`
+  da el nivel activo.
 - Formato de modelos (`ndjson_model.py`): único formato de modelo y pesos del
   proyecto. Archivo NDJSON: línea 1 `{"format": "wsbuilder-model", "version": 1,
   "architecture", "name", "metadata", "tensor_count"}`; cada línea siguiente un
