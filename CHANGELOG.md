@@ -133,6 +133,14 @@ next pull request moves those entries under the new version heading.
 
 ### Changed
 
+- Graph models compute the prompt in batches of `PREFILL_BATCH` (32) tokens:
+  `linear` ops run one `AccelBackend.matmul` per batch, and the native kernel
+  (`wsb_matmul`, kernel ABI 3) decodes each weight row once for the whole
+  batch. Logits, KV cache and generated text stay bit-identical to feeding
+  the tokens one by one; the prompt runs about 2.5x (Qwen3-0.6B Q8_0) to 3x
+  (Qwen3-4B Q4_K_M) faster on a laptop CPU. `benchmarks/graph_llm.py`
+  measures load, prefill, time to first token and decode throughput while
+  recording the host load average.
 - The package version is derived from git tags with `setuptools-scm`; every
   commit gets a distinct version, so `pip install -U git+...` always updates
   (#69, #72). Releases tag the tested `main` commit directly: no

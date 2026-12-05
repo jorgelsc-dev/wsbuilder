@@ -14,6 +14,7 @@
  */
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define WSB_F32 0
@@ -31,7 +32,7 @@
 #define WSB_Q5_K 12
 #define WSB_Q6_K 13
 
-#define WSB_ABI_VERSION 2
+#define WSB_ABI_VERSION 3
 
 static float f16_table[65536];
 static int f16_ready = 0;
@@ -469,6 +470,177 @@ int wsb_matvec(int dtype, const void *weights, const double *x, const double *bi
         }
         out[r] = bias ? value + bias[r] : value;
     }
+    return 0;
+}
+
+/*
+ * Batched rows: wsb_matmul decodes each weight row once into doubles (the
+ * exact float values, widened) and reuses it for every input vector while it
+ * is hot in cache, four vectors per pass. Each vector still gets exactly the
+ * additions of wsb_matvec, in the same order, so the results are
+ * bit-identical: value j goes to acc[j & 7], j rising, like dot_f32, dot_f64,
+ * dot_f16, dot_bf16, dot_q8_0 and dot_blocks (blocks hold a multiple of 8
+ * values); Q4_0 interleaves each block's halves, so it keeps its own order.
+ */
+
+#define WSB_GROUP 4
+
+static void decode_row(int dtype, const unsigned char *row, double *w, int64_t cols)
+{
+    int64_t j, block, size = block_size(dtype), bytes = block_bytes(dtype);
+    float values[256];
+    int k;
+    switch (dtype) {
+    case WSB_F32:
+        for (j = 0; j < cols; j++) {
+            float value;
+            memcpy(&value, row + 4 * j, sizeof value);
+            w[j] = value;
+        }
+        return;
+    case WSB_F16:
+        for (j = 0; j < cols; j++)
+            w[j] = f16_table[read_u16(row + 2 * j)];
+        return;
+    case WSB_BF16:
+        for (j = 0; j < cols; j++)
+            w[j] = bf16_value(row + 2 * j);
+        return;
+    case WSB_Q8_0:
+        for (block = 0; block < cols / 32; block++) {
+            const unsigned char *data = row + 34 * block;
+            const signed char *quants = (const signed char *)(data + 2);
+            float scale = f16_table[read_u16(data)];
+            for (k = 0; k < 32; k++)
+                w[32 * block + k] = (double)(scale * (float)quants[k]);
+        }
+        return;
+    case WSB_Q4_0:
+        for (block = 0; block < cols / 32; block++) {
+            const unsigned char *data = row + 18 * block;
+            float scale = f16_table[read_u16(data)];
+            for (k = 0; k < 16; k++) {
+                int byte = data[2 + k];
+                w[32 * block + k] = (double)(scale * (float)((byte & 0x0f) - 8));
+                w[32 * block + k + 16] = (double)(scale * (float)((byte >> 4) - 8));
+            }
+        }
+        return;
+    default:
+        break;
+    }
+    for (block = 0; block < cols / size; block++) {
+        const unsigned char *data = row + bytes * block;
+        switch (dtype) {
+        case WSB_Q4_1: block_q4_1(data, values); break;
+        case WSB_Q5_0: block_q5_0(data, values); break;
+        case WSB_Q5_1: block_q5_1(data, values); break;
+        case WSB_Q2_K: block_q2_k(data, values); break;
+        case WSB_Q3_K: block_q3_k(data, values); break;
+        case WSB_Q4_K: block_q4_k(data, values); break;
+        case WSB_Q5_K: block_q5_k(data, values); break;
+        default: block_q6_k(data, values); break;
+        }
+        for (k = 0; k < size; k++)
+            w[size * block + k] = values[k];
+    }
+}
+
+/* dot_f64 of one row with WSB_GROUP vectors x + g * cols. */
+static void dot_group(const double *w, const double *x, int64_t cols, double *result)
+{
+    double acc[WSB_GROUP][8] = {{0}};
+    const double *x0 = x, *x1 = x + cols, *x2 = x + 2 * cols, *x3 = x + 3 * cols;
+    int64_t j = 0;
+    int k;
+    for (; j + 8 <= cols; j += 8)
+        for (k = 0; k < 8; k++) {
+            double value = w[j + k];
+            acc[0][k] += value * x0[j + k];
+            acc[1][k] += value * x1[j + k];
+            acc[2][k] += value * x2[j + k];
+            acc[3][k] += value * x3[j + k];
+        }
+    for (; j < cols; j++) {
+        double value = w[j];
+        acc[0][0] += value * x0[j];
+        acc[1][0] += value * x1[j];
+        acc[2][0] += value * x2[j];
+        acc[3][0] += value * x3[j];
+    }
+    for (k = 0; k < WSB_GROUP; k++)
+        result[k] = sum8(acc[k]);
+}
+
+/* dot_q4_0 over decoded weights: element k, then k + 16, into acc[k & 7]. */
+static void dot_q4_0_group(const double *w, const double *x, int64_t cols, int64_t count,
+                           double *result)
+{
+    double acc[WSB_GROUP][8] = {{0}};
+    int64_t block, v;
+    int k;
+    for (block = 0; block < cols; block += 32)
+        for (k = 0; k < 16; k++) {
+            int64_t j = block + k;
+            double low = w[j], high = w[j + 16];
+            for (v = 0; v < count; v++) {
+                acc[v][k & 7] += low * x[v * cols + j];
+                acc[v][k & 7] += high * x[v * cols + j + 16];
+            }
+        }
+    for (v = 0; v < count; v++)
+        result[v] = sum8(acc[v]);
+}
+
+/*
+ * out[v * rows + r] = dot(row r of w, xs[v]) (+ bias[r]) for the `count`
+ * vectors xs[v] = xs + v * cols and rows [row_start, row_end): wsb_matvec of
+ * each vector, bit for bit. bias may be NULL. Returns 0, or -1 for an unknown
+ * dtype, bad arguments or no memory.
+ */
+int wsb_matmul(int dtype, const void *weights, const double *xs, int64_t count,
+               const double *bias, double *out, int64_t rows, int64_t cols,
+               int64_t row_start, int64_t row_end)
+{
+    const unsigned char *base = (const unsigned char *)weights;
+    int64_t stride = row_bytes(dtype, cols);
+    double *decoded = NULL;
+    double result[WSB_GROUP];
+    int64_t r, v;
+    int k;
+    if (stride < 0 || count < 0 || row_start < 0 || row_end > rows || row_start > row_end
+        || !f16_ready || !weights || (count && (!xs || !out)))
+        return -1;
+    if (block_size(dtype) && cols % block_size(dtype))
+        return -1;
+    if (count == 0 || row_start == row_end)
+        return 0;
+    if (dtype != WSB_F64) {
+        decoded = (double *)malloc(sizeof(double) * (size_t)(cols > 0 ? cols : 1));
+        if (!decoded)
+            return -1;
+    }
+    for (r = row_start; r < row_end; r++) {
+        const double *w = (const double *)(base + stride * r);
+        if (decoded) {
+            decode_row(dtype, base + stride * r, decoded, cols);
+            w = decoded;
+        }
+        for (v = 0; v < count; v += WSB_GROUP) {
+            int64_t group = count - v < WSB_GROUP ? count - v : WSB_GROUP;
+            const double *x = xs + v * cols;
+            if (dtype == WSB_Q4_0)
+                dot_q4_0_group(w, x, cols, group, result);
+            else if (group == WSB_GROUP)
+                dot_group(w, x, cols, result);
+            else
+                for (k = 0; k < group; k++)
+                    result[k] = dot_f64(w, x + k * cols, cols);
+            for (k = 0; k < group; k++)
+                out[(v + k) * rows + r] = bias ? result[k] + bias[r] : result[k];
+        }
+    }
+    free(decoded);
     return 0;
 }
 

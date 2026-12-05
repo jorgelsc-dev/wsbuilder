@@ -546,8 +546,12 @@ Un bloque completo del tamano de Qwen3-0.6B (normas, RoPE, atencion y
 residuales incluidos, que siguen en Python salvo la atencion) tarda 4-6 ms con
 `native` entre 16 y 256 tokens de contexto, de modo que Qwen3-0.6B queda en
 **~0,13-0,2 s por token** (5-7 tokens/s); con `process` unos 2-4 s y con
-`python` unos 8-10 s. El prompt se procesa token a token con las mismas
-matrices preparadas. Los hilos solo compensan en matrices grandes: cada hilo
+`python` unos 8-10 s. El prompt se procesa por lotes de `PREFILL_BATCH` (32)
+tokens: cada `linear` hace un `matmul` que lee y decodifica cada fila una vez
+para todo el lote, con los mismos resultados bit a bit que token a token
+(Qwen3-0.6B Q8_0: de ~5 a ~13 tokens de prompt/s; Qwen3-4B Q4_K_M: de ~0,5 a
+~1,6); el resto de ops (normas, RoPE, SiLU) sigue en Python por token. Los
+hilos solo compensan en matrices grandes: cada hilo
 recibe al menos 2^18 multiplicaciones-suma (`NATIVE_CHUNK_MACS`); `process`
 deja en el proceso principal las matrices de menos de 2^18 (`PROCESS_MIN_MACS`),
 donde la comunicacion costaria mas que el calculo, y escala poco (4-6x con 12
