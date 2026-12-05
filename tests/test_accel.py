@@ -571,6 +571,90 @@ class TestGraphModels(_Close):
             logits = model.forward(token, cache.length, cache)
         return out
 
+    @unittest.skipUnless(HAS_COMPILER, "no C compiler")
+    def test_native_vector_ops_give_the_same_doubles(self):
+        fast = accel.NativeAccel(threads=3)
+        plain = accel.NativeAccel(threads=3, vector_ops=False)
+        self.addCleanup(fast.close)
+        self.addCleanup(plain.close)
+        self.assertTrue(fast.vector_ops)
+        for path in (self.f32, self.f16, self.q8):
+            with self.subTest(model=os.path.basename(path)):
+                model, reference = self.load(path, fast), self.load(path, plain)
+                self.assertEqual(graph_logits(model, TOKENS), graph_logits(reference, TOKENS))
+                cache, other = model.new_cache(), reference.new_cache()
+                model._prefill(TOKENS[:-1], cache)
+                reference._prefill(TOKENS[:-1], other)
+                self.assertEqual(model.forward(TOKENS[-1], cache.length, cache),
+                                 reference.forward(TOKENS[-1], other.length, other))
+                self.assertEqual(cache.slots, other.slots)
+                for options in ({"temperature": 0}, {"temperature": 0.9, "seed": 4}):
+                    self.assertEqual(model.generate(TOKENS[:4], max_tokens=6, **options),
+                                     reference.generate(TOKENS[:4], max_tokens=6, **options))
+
+    def edit_spec(self, change):
+        with open(self.f32) as handle:
+            spec = json.load(handle)
+        change(spec["graph"]["blocks"]["ops"])
+        with open(self.f32, "w") as handle:
+            json.dump(spec, handle)
+
+    @unittest.skipUnless(HAS_COMPILER, "no C compiler")
+    def test_silu_then_mul_runs_as_one_op_when_it_can(self):
+        fast = accel.NativeAccel(threads=1)
+        plain = accel.NativeAccel(threads=1, vector_ops=False)
+        self.addCleanup(fast.close)
+        self.addCleanup(plain.close)
+
+        def check(fused):
+            with open(self.f32) as handle:
+                spec_ops = len(json.load(handle)["graph"]["blocks"]["ops"])
+            model, reference = self.load(self.f32, fast), self.load(self.f32, plain)
+            self.assertEqual(len(model._blocks[0]), spec_ops - fused)
+            self.assertEqual(len(reference._blocks[0]), spec_ops)
+            self.assertEqual(graph_logits(model, TOKENS), graph_logits(reference, TOKENS))
+
+        check(1)  # silu g -> g, mul g u -> g: g is written again
+
+        def rename(ops):  # mul writes h; nothing else reads g
+            index = next(i for i, op in enumerate(ops) if op["op"] == "mul")
+            ops[index]["out"] = "h2"
+            ops[index + 1]["in"] = ["h2"]
+        self.edit_spec(rename)
+        check(1)
+
+        def read_later(ops):  # a later op reads g: both ops run
+            index = next(i for i, op in enumerate(ops) if op["op"] == "mul")
+            ops.insert(index + 2, {"op": "scale", "in": ["g"], "out": "unused", "value": 2.0})
+        self.edit_spec(read_later)
+        check(0)
+
+        def with_layers(ops):  # 'layers' on either op: no fusion
+            index = next(i for i, op in enumerate(ops) if op["op"] == "mul")
+            del ops[index + 2]
+            ops[index]["layers"] = [0, 1]
+        self.edit_spec(with_layers)
+        check(0)
+
+        def square(ops):  # mul g g is not silu(a) * b
+            index = next(i for i, op in enumerate(ops) if op["op"] == "mul")
+            del ops[index]["layers"]
+            ops[index]["in"] = ["g", "g"]
+        self.edit_spec(square)
+        check(0)
+
+    def test_python_backend_keeps_the_python_ops(self):
+        model = self.load(self.f32, "python")
+        self.assertIsInstance(model.forward(TOKENS[0], 0, model.new_cache()), list)
+        self.assertIs(model._argmax, accel.ref_argmax)
+
+    @unittest.skipUnless(HAS_COMPILER, "no C compiler")
+    def test_forward_returns_a_list_with_every_backend(self):
+        model = self.load(self.f32, "native")
+        cache = model.new_cache()
+        self.assertIsInstance(model._step(TOKENS[0], 0, model.new_cache(), True), array.array)
+        self.assertIsInstance(model.forward(TOKENS[0], 0, cache), list)
+
     def test_python_backend_name(self):
         model = self.load(self.f32, "python")
         self.assertEqual(model.accel_name, "python")
@@ -606,6 +690,176 @@ class TestGraphModels(_Close):
             self.assertEqual(self.load(self.f32, None).accel_name, "python")
         with self.assertRaises(ValueError):
             GraphModel.load(self.f32, accel="gpu")
+
+
+# -- element-wise ops in C ------------------------------------------------------
+
+
+SPECIAL_VALUES = [math.inf, -math.inf, math.nan, -0.0, 0.0, -700.0, -700.0000000000001,
+                  -699.9999999999999, -745.2, -1e308, 1e308, 5e-324, -5e-324, 709.8, 710.0,
+                  -1e-320, 37.5, -37.5]
+
+
+def mixed_vector(size, seed):
+    """Ordinary, huge, tiny and opposite values that make sums cancel."""
+    rng = random.Random(seed)
+    values = []
+    for _ in range(size):
+        kind = rng.randrange(4)
+        if kind == 0:
+            values.append(rng.uniform(-3.0, 3.0))
+        elif kind == 1:
+            values.append(rng.choice((-1.0, 1.0)) * 10.0 ** rng.uniform(-150, 150))
+        elif kind == 2:
+            values.append(rng.choice((1e16, -1e16, 2.0 ** 53, -(2.0 ** 53), 1.0, -0.0)))
+        else:
+            values.append(rng.uniform(-1e-3, 1e-3))
+    return values
+
+
+@unittest.skipUnless(HAS_COMPILER, "no C compiler")
+class TestVectorOps(unittest.TestCase):
+    def setUp(self):
+        self.backend = accel.NativeAccel(threads=2)
+        self.addCleanup(self.backend.close)
+
+    def assertSameDoubles(self, actual, expected):
+        self.assertIsInstance(actual, array.array)
+        self.assertEqual(len(actual), len(expected))
+        for index, (a, b) in enumerate(zip(actual, expected)):
+            if math.isnan(b):
+                self.assertTrue(math.isnan(a), f"index {index}: {a} is not NaN")
+            else:
+                self.assertEqual(struct.pack("<d", a), struct.pack("<d", b),
+                                 f"index {index}: {a!r} != {b!r}")
+
+    def vectors(self):
+        yield from (mixed_vector(size, seed) for seed, size in enumerate((1, 2, 7, 64, 1001)))
+        yield [random.Random(5).uniform(-1, 1) for _ in range(512)]
+
+    def test_every_op_is_enabled_and_bound(self):
+        self.assertEqual(self.backend.vector_ops, accel.VECTOR_OPS)
+        self.assertEqual(self.backend.describe()["vector_ops"], list(accel.VECTOR_OPS))
+        for name in accel.VECTOR_OPS:
+            self.assertIsNotNone(getattr(self.backend, name, None), name)
+        self.assertFalse(hasattr(accel.PythonAccel(), "rms_norm"))
+        plain = accel.NativeAccel(vector_ops=False)
+        self.addCleanup(plain.close)
+        self.assertEqual(plain.vector_ops, ())
+        self.assertIsNone(getattr(plain, "silu", None))
+
+    def test_sum_follows_this_python(self):
+        self.assertEqual(self.backend.compensated, int(sys.version_info >= (3, 12)))
+        cases = list(self.vectors()) + [
+            [1e100, 1.0, -1e100], [0.1] * 10, [-0.0], [-0.0, -0.0], [1.0, -0.0],
+            [math.inf, 1.0], [math.inf, -math.inf], [1e308, 1e308, -1e308],
+            [2.0 ** 53, 1.0, 1.0, -(2.0 ** 53)], [math.nan, 1.0], SPECIAL_VALUES]
+        for values in cases:
+            expected = sum(values)
+            actual = self.backend.python_sum(values)
+            if math.isnan(expected):
+                self.assertTrue(math.isnan(actual), values)
+            else:
+                self.assertEqual(struct.pack("<d", actual), struct.pack("<d", expected), values)
+
+    def test_norms(self):
+        rng = random.Random(3)
+        for x in self.vectors():
+            for eps in (1e-6, 1e-5, 2.0 ** -20):
+                weight = [rng.uniform(-2, 2) for _ in x]
+                self.assertSameDoubles(self.backend.rms_norm(x, weight, eps),
+                                       accel.ref_rms_norm(x, weight, eps))
+                head_dim = 8 if len(x) % 8 == 0 else len(x)
+                weight = weight[:head_dim]
+                self.assertSameDoubles(self.backend.head_rms_norm(x, weight, eps, head_dim),
+                                       accel.ref_head_rms_norm(x, weight, eps, head_dim))
+        for bad in ([], [1.0, 2.0, 3.0]):
+            with self.assertRaises(ValueError):
+                self.backend.head_rms_norm(bad, [1.0, 1.0], 1e-6, 2)
+        # Squares that overflow or vanish, and non-finite inputs.
+        for x in ([1e200, 1.0, -1e200], [1e-200, -1e-200], [math.inf, 1.0], [math.nan, 2.0]):
+            self.assertSameDoubles(self.backend.rms_norm(x, [0.5] * len(x), 1e-6),
+                                   accel.ref_rms_norm(x, [0.5] * len(x), 1e-6))
+
+    def test_silu_swiglu_and_elementwise(self):
+        rng = random.Random(4)
+        for x in [*self.vectors(), SPECIAL_VALUES]:
+            other = [rng.uniform(-3, 3) for _ in x]
+            self.assertSameDoubles(self.backend.silu(x), accel.ref_silu(x))
+            for a, b in ((x, other), (other, x), (x, x), (SPECIAL_VALUES, SPECIAL_VALUES[::-1])):
+                b = b[:len(a)]
+                a = a[:len(b)]
+                self.assertSameDoubles(self.backend.swiglu(a, b), accel.ref_swiglu(a, b))
+                self.assertSameDoubles(self.backend.add(a, b), accel.ref_add(a, b))
+                self.assertSameDoubles(self.backend.mul(a, b), accel.ref_mul(a, b))
+            for factor in (0.125, -3.0, 1e300, -0.0):
+                self.assertSameDoubles(self.backend.scale(x, factor), accel.ref_scale(x, factor))
+        with self.assertRaises(ValueError):
+            self.backend.add([1.0], [1.0, 2.0])
+        self.assertEqual(len(self.backend.silu([])), 0)
+
+    def test_rope(self):
+        rng = random.Random(6)
+        for head_dim, half, heads in ((8, 4, 3), (8, 2, 2), (16, 3, 1), (2, 1, 5), (4, 0, 2)):
+            x = mixed_vector(head_dim * heads, head_dim)
+            angles = [rng.uniform(-50, 50) for _ in range(half)]
+            cos = array.array("d", [math.cos(a) * 1.1 for a in angles])
+            sin = array.array("d", [math.sin(a) * 1.1 for a in angles])
+            for interleaved in (False, True):
+                args = (x, cos, sin, head_dim, half, interleaved)
+                self.assertSameDoubles(self.backend.rope(*args), accel.ref_rope(*args))
+        with self.assertRaises(ValueError):
+            self.backend.rope([1.0] * 6, [1.0], [0.0], 4, 1, False)
+
+    def test_argmax(self):
+        for x in [*self.vectors(), SPECIAL_VALUES, [math.nan, 1.0, 2.0], [1.0, math.nan, 0.5],
+                  [2.0, 2.0, 1.0], [-math.inf, -math.inf], [-0.0, 0.0], [0.0, -0.0]]:
+            self.assertEqual(self.backend.argmax(x), accel.ref_argmax(x), x)
+        with self.assertRaises(ValueError):
+            self.backend.argmax([])
+
+    def test_vectors_stay_arrays_without_copies(self):
+        matrix = self.backend.prepare_matrix(6, 4, random_rows(6, 4, 1))
+        x = array.array("d", random_vector(4, 2))
+        self.assertIs(accel._doubles(x), x)  # an array("d") goes to C as it is
+        self.assertIsNot(accel._doubles(array.array("f", x)), x)
+        out = self.backend.matvec(matrix, x)
+        self.assertIsInstance(out, array.array)
+        self.assertEqual(out.typecode, "d")
+        self.assertEqual(out, self.backend.matvec(matrix, list(x)))
+        batch = self.backend.matmul(matrix, [x, x])
+        self.assertEqual(batch, [out, out])
+        q = array.array("d", random_vector(8, 3))
+        _rows, flat = kv_cache(1, 4, 3, 4)
+        attended = self.backend.attend(q, flat, flat, 2, 1, 4, 0, 0.5, None)
+        self.assertIsInstance(attended, array.array)
+
+    def test_self_check_turns_off_an_op_that_does_not_match(self):
+        real = accel.NativeAccel._c_silu
+
+        def wrong(backend, x):
+            out = real(backend, x)
+            if len(out) > 1:
+                out[1] += 1e-12  # one ulp-sized slip is enough
+            return out
+
+        log = mock.Mock()
+        with mock.patch.object(accel.NativeAccel, "_c_silu", wrong), \
+                mock.patch.object(accel, "get_log", return_value=log):
+            backend = accel.NativeAccel(threads=1)
+        self.addCleanup(backend.close)
+        self.assertNotIn("silu", backend.vector_ops)
+        self.assertIn("swiglu", backend.vector_ops)
+        self.assertIsNone(getattr(backend, "silu", None))
+        log.warning.assert_called_once()
+        self.assertEqual(log.warning.call_args.kwargs["op"], "silu")
+        # A failing check (an exception) turns the op off too.
+        with mock.patch.object(accel, "_self_check", side_effect=lambda name, f: (
+                name != "rope" or (_ for _ in ()).throw(accel.AccelError("x")))), \
+                mock.patch.object(accel, "get_log", return_value=mock.Mock()):
+            other = accel.NativeAccel(threads=1)
+        self.addCleanup(other.close)
+        self.assertEqual(other.vector_ops, tuple(op for op in accel.VECTOR_OPS if op != "rope"))
 
 
 # -- selection and the compiled library ---------------------------------------
@@ -861,12 +1115,12 @@ class TestNativeSimd(unittest.TestCase):
                              for r in range(rows)] for x in xs]
                 with_bias = [[value + b for value, b in zip(row, bias)] for row in expected]
                 for x, plain, biased in zip(xs, expected, with_bias):
-                    self.assertEqual(backend.matvec(matrix, x), plain)
-                    self.assertEqual(backend.matvec(matrix, x, bias), biased)
+                    self.assertEqual(list(backend.matvec(matrix, x)), plain)
+                    self.assertEqual(list(backend.matvec(matrix, x, bias)), biased)
                 for count in (1, 3, 4, 6, 9):  # whole groups of 4 and the rest
-                    self.assertEqual(backend.matmul(matrix, xs[:count], bias),
+                    self.assertEqual([list(row) for row in backend.matmul(matrix, xs[:count], bias)],
                                      with_bias[:count])
-                self.assertEqual(backend.matmul(matrix, xs), expected)
+                self.assertEqual([list(row) for row in backend.matmul(matrix, xs)], expected)
 
     def test_scalar_kernels_are_exact(self):
         backend = self.backend("none", threads=1)

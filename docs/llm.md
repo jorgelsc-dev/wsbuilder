@@ -541,6 +541,18 @@ model = GraphModel.load("qwen3-graph", accel=backend)  # el llamador cierra back
   Python y acumula en `double`, pero suma en otro orden (ocho sumas parciales
   por fila): los logits difieren en el redondeo (~1e-14 relativo en las
   pruebas), y la generacion greedy de las pruebas coincide.
+- **Ops elementales en C**: con `native`, `rms_norm`, `head_rms_norm`, `silu`,
+  `mul`, `add`, `scale`, `rope`, `silu` seguido de `mul` (SwiGLU, una sola op
+  cuando el valor intermedio no se usa despues) y el argmax de la generacion
+  greedy tambien van en C (`accel.VECTOR_OPS`), y los vectores pasan de un
+  kernel a otro como `array("d")` sin copias. Cada op repite el codigo Python
+  operacion a operacion (mismo orden, `exp`/`sqrt` de la misma libm y las
+  sumas como el `sum()` de la version de Python en uso: compensada desde la
+  3.12), asi que los resultados son **identicos bit a bit** a los de las ops en
+  Python. Al crear el backend se comprueba cada op contra su version Python con
+  vectores aleatorios y casos limite; la que no coincida se queda en Python
+  (aviso en `wsbuilder.logs`). `backend.vector_ops` lista las que van en C y
+  `NativeAccel(vector_ops=False)` las deja todas en Python.
 - **Memoria**: `native` guarda cada matriz en un unico buffer con el dtype del
   archivo (F32, F64, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1 o Q2_K a Q6_K)
   y la multiplica directamente: Q4_K ocupa ~0,56 bytes por parametro, Q6_K
@@ -614,7 +626,10 @@ residuales incluidos, que siguen en Python salvo la atencion) tarda 4-6 ms con
 tokens: cada `linear` hace un `matmul` que lee y decodifica cada fila una vez
 para todo el lote, con los mismos resultados bit a bit que token a token
 (Qwen3-0.6B Q8_0: de ~5 a ~13 tokens de prompt/s; Qwen3-4B Q4_K_M: de ~0,5 a
-~1,6); el resto de ops (normas, RoPE, SiLU) sigue en Python por token. Los
+~1,6); el resto de ops corre por token. Con las ops elementales en C,
+Qwen3-0.6B Q8_0 pasa de ~12,5 a ~25 tokens de prompt/s y de ~3,1 a ~3,6
+tokens/s al generar (`benchmarks/graph_llm.py`, carga media ~5 por otros
+procesos); el tiempo por token fuera de las matrices baja de ~66 a ~21 ms. Los
 hilos solo compensan en matrices grandes: cada hilo
 recibe al menos 2^18 multiplicaciones-suma (`NATIVE_CHUNK_MACS`); `process`
 deja en el proceso principal las matrices de menos de 2^18 (`PROCESS_MIN_MACS`),

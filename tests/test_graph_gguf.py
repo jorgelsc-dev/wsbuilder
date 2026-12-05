@@ -27,7 +27,13 @@ from test_graph import (
     stepped,
 )
 from test_quants import TYPE_IDS, random_blocks, reference
-from wsbuilder import GraphModel, ModelReader, SentencePieceTokenizer, convert_to_graph
+from wsbuilder import (
+    GraphModel,
+    ModelReader,
+    SentencePieceTokenizer,
+    accel,
+    convert_to_graph,
+)
 
 GGUF_BOOL = 7
 _CACHE = None
@@ -439,6 +445,16 @@ class TestArchitectures(_Case):
             logits, cache = prefilled(model, self.tokens, batch)
             self.assertEqual(logits, expected_logits, f"batch {batch}")
             self.assertEqual(cache.slots, expected_cache.slots, f"batch {batch}")
+        if model.accel_name == "native":
+            # The element-wise ops in C give the doubles of their Python versions.
+            self.assertTrue(model.accel.vector_ops)
+            plain = accel.NativeAccel(vector_ops=False)
+            self.addCleanup(plain.close)
+            reference_model = GraphModel.load(model.path, accel=plain)
+            self.addCleanup(reference_model.close)
+            logits, cache = stepped(reference_model, self.tokens)
+            self.assertEqual(logits, expected_logits)
+            self.assertEqual(cache.slots, expected_cache.slots)
         return model
 
     def test_gemma(self):

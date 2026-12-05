@@ -56,7 +56,7 @@
 #define WSB_SIMD_NONE 0
 #define WSB_SIMD_AVX2 1
 
-#define WSB_ABI_VERSION 4
+#define WSB_ABI_VERSION 5
 
 static float f16_table[65536];
 static int f16_ready = 0;
@@ -1347,4 +1347,179 @@ int wsb_attend(const double *q, const double *keys, const double *values, double
         }
     }
     return 0;
+}
+
+/*
+ * Element-wise ops of the graph engine (ABI 5). Each one repeats the Python
+ * code of wsbuilder.accel's reference functions operation by operation, so
+ * the results are the same doubles: the same products and quotients in the
+ * same order, exp(), tanh() and sqrt() of the same libm that CPython's math
+ * module calls, and sums made like the built-in sum() of the running Python
+ * (`compensated`: Neumaier's compensated sum of CPython 3.12 and later;
+ * otherwise the plain left-to-right sum of 3.11). accel.py checks every op
+ * against its reference when the backend starts and keeps Python for any op
+ * that does not match bit for bit.
+ */
+
+/* sum() of n doubles produced by `item(i)`: starts at the int 0 (0 + x0). */
+typedef struct {
+    double f;
+    double c;
+} py_sum;
+
+static void sum_add(py_sum *sum, double x, int compensated)
+{
+    if (compensated) {
+        double t = sum->f + x;
+        if (fabs(sum->f) >= fabs(x))
+            sum->c += (sum->f - t) + x;
+        else
+            sum->c += (x - t) + sum->f;
+        sum->f = t;
+    } else {
+        sum->f += x;
+    }
+}
+
+static double sum_result(const py_sum *sum, int compensated)
+{
+    /* CPython: if (c && isfinite(c)) f_result += c; */
+    if (compensated && sum->c != 0.0 && isfinite(sum->c))
+        return sum->f + sum->c;
+    return sum->f;
+}
+
+/* sum(map(operator.mul, x, x)) */
+static double sum_squares(const double *x, int64_t n, int compensated)
+{
+    py_sum sum = {0.0, 0.0};
+    int64_t i;
+    for (i = 0; i < n; i++)
+        sum_add(&sum, x[i] * x[i], compensated);
+    return sum_result(&sum, compensated);
+}
+
+/* Python's sum() of x, for the tests and the self-check. */
+double wsb_sum(const double *x, int64_t n, int compensated)
+{
+    py_sum sum = {0.0, 0.0};
+    int64_t i;
+    for (i = 0; i < n; i++)
+        sum_add(&sum, x[i], compensated);
+    return sum_result(&sum, compensated);
+}
+
+/*
+ * RMS norm of `groups` consecutive slices of `size` values (one slice:
+ * rms_norm; one per head: head_rms_norm), all with the same weight:
+ *   inverse = 1.0 / math.sqrt(sum(map(mul, x, x)) / len(x) + eps)
+ *   out = [value * inverse * scale for value, scale in zip(x, weight)]
+ */
+int wsb_rms_norm(const double *x, const double *weight, double *out, int64_t size,
+                 int64_t groups, double eps, int compensated)
+{
+    int64_t g, i;
+    if (size < 1 || groups < 1 || !x || !weight || !out)
+        return -1;
+    for (g = 0; g < groups; g++) {
+        const double *row = x + g * size;
+        double *result = out + g * size;
+        double inverse = 1.0 / sqrt(sum_squares(row, size, compensated) / (double)size + eps);
+        for (i = 0; i < size; i++)
+            result[i] = row[i] * inverse * weight[i];
+    }
+    return 0;
+}
+
+static double silu_value(double value)
+{
+    return value > -700.0 ? value / (1.0 + exp(-value)) : 0.0;
+}
+
+/* silu(x); with b (not NULL), silu(x) * b: the gated MLP (SwiGLU). */
+int wsb_silu(const double *x, const double *b, double *out, int64_t n)
+{
+    int64_t i;
+    if (n == 0)
+        return 0; /* empty arrays may have no buffer */
+    if (n < 0 || !x || !out)
+        return -1;
+    if (b) {
+        for (i = 0; i < n; i++)
+            out[i] = silu_value(x[i]) * b[i];
+    } else {
+        for (i = 0; i < n; i++)
+            out[i] = silu_value(x[i]);
+    }
+    return 0;
+}
+
+/* op 0: a + b, op 1: a * b, op 2: a * factor (b unused). */
+int wsb_elementwise(int op, const double *a, const double *b, double factor, double *out,
+                    int64_t n)
+{
+    int64_t i;
+    if (n == 0 && op >= 0 && op <= 2)
+        return 0;
+    if (n < 0 || !a || !out || (op != 2 && !b))
+        return -1;
+    if (op == 0) {
+        for (i = 0; i < n; i++)
+            out[i] = a[i] + b[i];
+    } else if (op == 1) {
+        for (i = 0; i < n; i++)
+            out[i] = a[i] * b[i];
+    } else if (op == 2) {
+        for (i = 0; i < n; i++)
+            out[i] = a[i] * factor;
+    } else {
+        return -1;
+    }
+    return 0;
+}
+
+/*
+ * Rotary embedding of every head of `size` values (head_dim each): the
+ * first 2 * half values of a head turn in pairs (i, i + half) or, with
+ * `interleaved`, (2i, 2i + 1), by the angles whose cosines and sines are
+ * given; the other values are copied.
+ *   a, b = x[first], x[second]
+ *   x[first], x[second] = a * c - b * s, b * c + a * s
+ */
+int wsb_rope(const double *x, double *out, int64_t size, int64_t head_dim, int64_t half,
+             int interleaved, const double *cos_table, const double *sin_table)
+{
+    int64_t start, i;
+    if (size == 0 && head_dim >= 1)
+        return 0;
+    if (head_dim < 1 || half < 0 || 2 * half > head_dim || size % head_dim || !x || !out
+        || (half && (!cos_table || !sin_table)))
+        return -1;
+    if (out != x)
+        memcpy(out, x, (size_t)size * sizeof *out);
+    for (start = 0; start < size; start += head_dim) {
+        for (i = 0; i < half; i++) {
+            int64_t first = start + (interleaved ? 2 * i : i);
+            int64_t second = start + (interleaved ? 2 * i + 1 : i + half);
+            double a = out[first];
+            double b = out[second];
+            double c = cos_table[i];
+            double s = sin_table[i];
+            out[first] = a * c - b * s;
+            out[second] = b * c + a * s;
+        }
+    }
+    return 0;
+}
+
+/* max(range(n), key=x.__getitem__): the first index of the largest value. */
+int64_t wsb_argmax(const double *x, int64_t n)
+{
+    int64_t i, best = 0;
+    if (n < 1 || !x)
+        return -1;
+    for (i = 1; i < n; i++)
+        if (x[i] > x[best])
+            best = i;
+    return best;
 }

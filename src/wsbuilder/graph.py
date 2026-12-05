@@ -54,7 +54,21 @@ import os
 import random
 from collections.abc import Mapping
 
-from .accel import AccelBackend, _softmax, create_backend
+from .accel import (
+    AccelBackend,
+    _softmax,
+    create_backend,
+    ref_add,
+    ref_argmax,
+    ref_head_rms_norm,
+    ref_mul,
+    ref_rms_norm,
+    ref_rope,
+    ref_scale,
+    ref_silu,
+    ref_silu_value,
+    ref_swiglu,
+)
 from .ia_lm import sample_token
 
 __all__ = [
@@ -305,8 +319,9 @@ class _Rope:
         cached = self._table.get(position)
         if cached is None:
             m = self.mscale
-            cached = ([math.cos(position * inv) * m for inv in self.inv_freq],
-                      [math.sin(position * inv) * m for inv in self.inv_freq])
+            # array("d") keeps the floats exactly and goes to C without a copy.
+            cached = (array.array("d", [math.cos(position * inv) * m for inv in self.inv_freq]),
+                      array.array("d", [math.sin(position * inv) * m for inv in self.inv_freq]))
             self._table[position] = cached
         return cached
 
@@ -427,13 +442,10 @@ class _Context:
         self.cache = cache
 
 
-def _rms_norm(x, weight, eps):
-    inverse = 1.0 / math.sqrt(sum(map(_mul, x, x)) / len(x) + eps)
-    return [value * inverse * scale for value, scale in zip(x, weight)]
-
-
-def _silu(value):
-    return value / (1.0 + math.exp(-value)) if value > -700.0 else 0.0
+# The Python versions of the element-wise ops live in wsbuilder.accel, next
+# to the backends' faster versions that must match them bit for bit.
+_rms_norm = ref_rms_norm
+_silu = ref_silu_value
 
 
 def _sigmoid(value):
@@ -479,6 +491,12 @@ class _Compiler:
         self.attention_dims = []  # and their head_dim
         self._ropes = {}
 
+    def _vector_op(self, name, reference):
+        """The backend's version of an element-wise op (see ``accel.VECTOR_OPS``),
+        or the Python reference; ``True`` with it when the backend has its own."""
+        function = getattr(self.weights.backend, name, None)
+        return (function, True) if function is not None else (reference, False)
+
     # -- helpers ---------------------------------------------------------
 
     @staticmethod
@@ -522,7 +540,10 @@ class _Compiler:
         if not isinstance(ops, list):
             raise GraphFormatError(f"{location}.ops must be a list")
         compiled = []
+        fused = set()  # ops merged into the op before them
         for index, op in enumerate(ops):
+            if index in fused:
+                continue
             where = f"{location}.ops[{index}]"
             if block is not None:
                 where += f" (block {block})"
@@ -549,8 +570,51 @@ class _Compiler:
                     raise GraphFormatError(f"{where} {kind}: 'layers' must list block numbers")
                 if block not in layers:
                     continue
-            compiled.append(builder(self, op, f"{where} {kind}", sizes, block))
+            run = builder(self, op, f"{where} {kind}", sizes, block)
+            swiglu = self._swiglu(ops, index, sizes, location, block)
+            if swiglu is not None:
+                run = swiglu
+                fused.add(index + 1)
+            compiled.append(run)
         return compiled
+
+    def _swiglu(self, ops, index, sizes, location, block):
+        """``silu`` then ``mul`` by another value, as one op when the backend has
+        ``swiglu``; ``None`` when they do not fit the pattern.
+
+        The pattern is generic (no architecture names): op ``index`` is
+        ``silu`` of ``a`` into ``t``, the next op is ``mul`` of ``t`` and
+        another value ``b``, neither has ``layers``, and no later op reads
+        ``t`` unless the ``mul`` writes it again. ``silu(a) * b`` then gives
+        the same doubles as the two ops.
+        """
+        swiglu = getattr(self.weights.backend, "swiglu", None)
+        if swiglu is None or index + 1 >= len(ops):
+            return None
+        first, second = ops[index], ops[index + 1]
+        if (not isinstance(second, dict) or first.get("op") != "silu"
+                or second.get("op") != "mul" or "layers" in first or "layers" in second):
+            return None
+        temp, (source,) = first["out"], first["in"]
+        names = second.get("in")
+        if not isinstance(names, list) or len(names) != 2 or names.count(temp) != 1:
+            return None
+        other = names[1] if names[0] == temp else names[0]
+        out = second.get("out")
+        if temp in ("x", "logits") or (out != temp and any(
+                isinstance(later, dict) and isinstance(later.get("in"), list)
+                and temp in later["in"] for later in ops[index + 2:])):
+            return None
+        # Validates the mul as when it runs alone (sizes, names, attributes).
+        where = f"{location}.ops[{index + 1}]" + ("" if block is None else f" (block {block})")
+        unknown = set(second) - _COMMON_KEYS - _OP_ATTRIBUTES["mul"]
+        if unknown:
+            return None
+        self._mul_op(second, f"{where} mul", sizes, block)
+
+        def run(env, _ctx):
+            env[out] = swiglu(env[source], env[other])
+        return run
 
     def _rms_norm(self, op, where, sizes, block):
         (source,) = self._inputs(op, where, sizes, 1)
@@ -561,9 +625,12 @@ class _Compiler:
         if _flag(self._attr(op, "add_unit_offset", where, False), where, "add_unit_offset"):
             weight = [1.0 + value for value in weight]
         sizes[out] = size
+        rms_norm, native = self._vector_op("rms_norm", _rms_norm)
+        if native:
+            weight = self.weights.backend.prepare_vector(weight)
 
         def run(env, _ctx):
-            env[out] = _rms_norm(env[source], weight, eps)
+            env[out] = rms_norm(env[source], weight, eps)
         return run
 
     def _head_rms_norm(self, op, where, sizes, block):
@@ -579,14 +646,12 @@ class _Compiler:
         if _flag(self._attr(op, "add_unit_offset", where, False), where, "add_unit_offset"):
             weight = [1.0 + value for value in weight]
         sizes[out] = size
-        starts = range(0, size, head_dim)
+        head_rms_norm, native = self._vector_op("head_rms_norm", ref_head_rms_norm)
+        if native:
+            weight = self.weights.backend.prepare_vector(weight)
 
         def run(env, _ctx):
-            x = env[source]
-            result = []
-            for start in starts:
-                result += _rms_norm(x[start:start + head_dim], weight, eps)
-            env[out] = result
+            env[out] = head_rms_norm(env[source], weight, eps, head_dim)
         return run
 
     def _layer_norm(self, op, where, sizes, block):
@@ -636,7 +701,7 @@ class _Compiler:
         run.batch = run_batch
         return run
 
-    def _binary(function):
+    def _binary(name, reference):
         def build(self, op, where, sizes, _block):
             first, second = self._inputs(op, where, sizes, 2)
             out = self._output(op, where)
@@ -645,9 +710,10 @@ class _Compiler:
                     f"{where}: {first!r} has size {sizes[first]} and {second!r} {sizes[second]}"
                 )
             sizes[out] = sizes[first]
+            function = self._vector_op(name, reference)[0]
 
             def run(env, _ctx):
-                env[out] = list(map(function, env[first], env[second]))
+                env[out] = function(env[first], env[second])
             return run
         return build
 
@@ -667,9 +733,10 @@ class _Compiler:
         out = self._output(op, where)
         factor = _number(self._attr(op, "value", where), where, "value")
         sizes[out] = sizes[source]
+        scale = self._vector_op("scale", ref_scale)[0]
 
         def run(env, _ctx):
-            env[out] = [value * factor for value in env[source]]
+            env[out] = scale(env[source], factor)
         return run
 
     def _softcap(self, op, where, sizes, _block):
@@ -736,24 +803,14 @@ class _Compiler:
             rope = self._ropes[key] = _Rope(inv_freq, scale * mscale)
         sizes[out] = size
         half = rotary_dim // 2
-        if style == "neox":
-            # Hugging Face rotate_half: element i turns with element i + rotary_dim / 2.
-            pairs = [(index, index + half) for index in range(half)]
-        else:
-            # Original RoPE (GGUF llama): neighbouring elements 2i and 2i + 1 turn together.
-            pairs = [(2 * index, 2 * index + 1) for index in range(half)]
-        heads = range(0, size, head_dim)
+        # neox (Hugging Face rotate_half): element i turns with element i + half;
+        # interleaved (original RoPE, GGUF llama): elements 2i and 2i + 1 together.
+        interleaved = style == "interleaved"
+        rotate = self._vector_op("rope", ref_rope)[0]
 
         def run(env, ctx):
             cos, sin = rope.angles(ctx.position)
-            x = list(env[source])
-            for start in heads:
-                for (first, second), c, s in zip(pairs, cos, sin):
-                    a = x[start + first]
-                    b = x[start + second]
-                    x[start + first] = a * c - b * s
-                    x[start + second] = b * c + a * s
-            env[out] = x
+            env[out] = rotate(env[source], cos, sin, head_dim, half, interleaved)
         return run
 
     def _attention(self, op, where, sizes, _block):
@@ -865,10 +922,12 @@ class _Compiler:
             raise GraphFormatError(f"{where}: shared_gate_inp needs a shared expert")
         sizes[out] = width
 
+        gated = (self._vector_op("swiglu", ref_swiglu)[0] if act == "silu"
+                 else lambda a, b: list(map(_mul, map(activation, a), b)))
+
         def expert_out(matrices, x):
             gate, up, down = matrices
-            hidden = list(map(_mul, map(activation, matvec(gate, x)), matvec(up, x)))
-            return matvec(down, hidden)
+            return matvec(down, gated(matvec(gate, x), matvec(up, x)))
 
         def run(env, _ctx):
             x = env[source]
@@ -900,10 +959,19 @@ class _Compiler:
     _gelu = _unary(lambda value: 0.5 * value * (1.0 + math.erf(value * _INV_SQRT_2)))
     _gelu_tanh = _unary(lambda value: 0.5 * value * (
         1.0 + math.tanh(_SQRT_2_OVER_PI * (value + 0.044715 * value * value * value))))
-    _silu_op = _unary(_silu)
     _relu = _unary(lambda value: value if value > 0.0 else 0.0)
-    _add_op = _binary(_add)
-    _mul_op = _binary(_mul)
+    _add_op = _binary("add", ref_add)
+    _mul_op = _binary("mul", ref_mul)
+
+    def _silu_op(self, op, where, sizes, _block):
+        (source,) = self._inputs(op, where, sizes, 1)
+        out = self._output(op, where)
+        sizes[out] = sizes[source]
+        silu = self._vector_op("silu", ref_silu)[0]
+
+        def run(env, _ctx):
+            env[out] = silu(env[source])
+        return run
     del _binary, _unary
 
 
@@ -1213,6 +1281,7 @@ class GraphModel:
         self.add_bos_token = bool(self.config.get("add_bos_token", False))
         self._stop_ids = self._stop_token_ids()
         self._blocked_ids = self._undecodable_ids()
+        self._argmax = getattr(self.accel, "argmax", None) or ref_argmax
 
     @property
     def accel_name(self):
@@ -1437,7 +1506,8 @@ class GraphModel:
 
         ``position`` must equal ``cache.length``: tokens are fed in order.
         """
-        return self._step(token_id, position, cache, True)
+        logits = self._step(token_id, position, cache, True)
+        return logits.tolist() if isinstance(logits, array.array) else logits
 
     # -- generation ------------------------------------------------------
 
@@ -1547,7 +1617,7 @@ class GraphModel:
                         logits[index] = (value / repeat_penalty if value > 0
                                          else value * repeat_penalty)
             if temperature <= 0:
-                token = max(range(len(logits)), key=logits.__getitem__)
+                token = self._argmax(logits)
             else:
                 token = sample_token(_softmax(logits), rng, temperature=temperature, top_k=top_k,
                                      top_p=top_p)

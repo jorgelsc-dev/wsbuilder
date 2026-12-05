@@ -891,7 +891,7 @@ class TestGraphValidation(_Model):
         # A softcap in block 1 only changes block 1.
         self.edit_spec(lambda s: self.ops(s).append(
             {"op": "softcap", "in": ["x"], "out": "x", "cap": 0.5, "layers": [1]}))
-        model = self.load(self.model_path)
+        model = self.load(self.model_path, accel="python")  # no fused ops
         self.assertEqual([len(ops) for ops in model._blocks],
                          [len(self.ops(model.spec)) - 1, len(self.ops(model.spec))])
 

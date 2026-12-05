@@ -29,6 +29,15 @@ next pull request moves those entries under the new version heading.
 
 ### Added
 
+- Native graph backend: `rms_norm`, `head_rms_norm`, `silu`, `mul`, `add`,
+  `scale`, `rope`, a fused `silu`+`mul` (SwiGLU, detected by pattern when the
+  intermediate value is not used again) and the greedy argmax run in C, and
+  vectors stay `array("d")` between kernels without copies. Each C op repeats
+  its Python code operation by operation (including the compensated `sum()` of
+  Python 3.12+), is checked against it when the backend starts and stays in
+  Python if it does not match bit for bit, so results are unchanged.
+  `NativeAccel.vector_ops` lists the ops in C; `vector_ops=False` keeps them in
+  Python. Qwen3-0.6B Q8_0: prompt prefill about 2x faster.
 - Graph models reuse the key/value cache between calls: `generate`, `stream`,
   `chat` and `stream_chat` accept `cache=` (a `new_cache()` of the same model)
   and compute only the part of the prompt that differs from the cached tokens,
@@ -141,6 +150,9 @@ next pull request moves those entries under the new version heading.
 
 ### Changed
 
+- `NativeAccel.matvec`, `matmul` and `attend` return `array("d")` instead of
+  `list` (same values; compare with `list(...)`, since `array == list` is
+  `False`). `GraphModel.forward` still returns a `list`.
 - Graph models compute the prompt in batches of `PREFILL_BATCH` (32) tokens:
   `linear` ops run one `AccelBackend.matmul` per batch, and the native kernel
   (`wsb_matmul`, kernel ABI 3) decodes each weight row once for the whole

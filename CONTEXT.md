@@ -491,7 +491,7 @@ console_level="warning")` con `log(level, event, message="", exc=None,
 - Aceleración (`accel.py`): `linear` y `attention` del grafo usan un backend
   (`prepare_matrix`, `matvec`, `matmul`, `attend`), genérico para cualquier
   modelo de grafo. `matmul(matrix, xs, bias)` = `matvec` por vector, bit a bit
-  (por defecto un bucle; `native` usa `wsb_matmul`, ABI 3: decodifica cada
+  (por defecto un bucle; `native` usa `wsb_matmul`: decodifica cada
   fila una vez a double y la aplica a grupos de 4 vectores con el mismo orden
   de sumas que `wsb_matvec`; `MATMUL_RANGES_PER_THREAD` rangos de filas por
   hilo). `GraphModel.load(path, accel=None)` o `$WSBUILDER_ACCEL`
@@ -506,8 +506,22 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   SHA-256 de fuente, plataforma, Python y compilador, sidecar con el SHA-256 de
   la librería (si no coincide se recompila, nunca se carga), `flock` entre
   procesos y `os.replace` atómico. El wheel sigue siendo puro: el `.c` va como
-  `package-data` y en `MANIFEST.in`, sin `ext_modules`.
-  SIMD (ABI 4): con GCC 5+/Clang en x86-64 (no i386: x87) el `.c` incluye variantes AVX2
+  `package-data` y en `MANIFEST.in`, sin `ext_modules`. Ops elementales
+  (`VECTOR_OPS`: `rms_norm`, `head_rms_norm`, `silu`, `swiglu`, `add`, `mul`,
+  `scale`, `rope`, `argmax`): métodos opcionales del backend con la firma de
+  las referencias `ref_*` de `accel.py` (el código Python de las ops, que
+  `graph.py` usa si el backend no las tiene). `native` las implementa en C
+  (ABI 5; zona propia al final de `_accel_kernels.c`) repitiendo cada operación
+  en el mismo orden y el `sum()` del Python en uso (Neumaier desde 3.12,
+  `compensated`); al arrancar compara cada una con su referencia (`_self_check`,
+  bit a bit) y deja en Python las que no coinciden (`vector_ops` lista las de
+  C; `vector_ops=False` las desactiva). Con `native` los vectores son
+  `array("d")` de punta a punta (`matvec`/`matmul`/`attend` no copian una
+  entrada `array("d")` y devuelven `array("d")`; `forward` sigue devolviendo
+  `list`). El
+  compilador del grafo fusiona `silu`→`mul` en `swiglu` si el valor intermedio
+  no se lee después (`_Compiler._swiglu`, por patrón, sin `layers`).
+  SIMD: con GCC 5+/Clang en x86-64 (no i386: x87) el `.c` incluye variantes AVX2
   (`__attribute__((target("avx2,f16c")))`, nunca `fma`) de todos los productos
   (`dot_*`, decodificadores de bloque, `decode_row`, `dot_group`); `wsb_init`
   detecta AVX2+F16C (`__builtin_cpu_supports`, `cpuid`) y `wsb_simd_level()`
