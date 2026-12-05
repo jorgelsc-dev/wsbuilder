@@ -500,6 +500,18 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   la librería (si no coincide se recompila, nunca se carga), `flock` entre
   procesos y `os.replace` atómico. El wheel sigue siendo puro: el `.c` va como
   `package-data` y en `MANIFEST.in`, sin `ext_modules`.
+  SIMD (ABI 4): con GCC 5+/Clang en x86-64 (no i386: x87) el `.c` incluye variantes AVX2
+  (`__attribute__((target("avx2,f16c")))`, nunca `fma`) de todos los productos
+  (`dot_*`, decodificadores de bloque, `decode_row`, `dot_group`); `wsb_init`
+  detecta AVX2+F16C (`__builtin_cpu_supports`, `cpuid`) y `wsb_simd_level()`
+  lo expone. `wsb_matvec`/`wsb_matmul` reciben el nivel como primer argumento
+  (0 escalar, 1 AVX2; uno no soportado → -1); `NativeAccel` lo fija con
+  `functools.partial`. Los carriles de dos `__m256d` son las ocho sumas
+  parciales del código escalar (Q4_0 conserva su orden 0..7, 16..23, 8..15,
+  24..31): resultados idénticos bit a bit. `NativeAccel(simd=)` o
+  `$WSBUILDER_ACCEL_SIMD` (`SIMD_LEVELS`: `auto`, `avx2`, `none`; `avx2` sin
+  soporte → `AccelError`, y `auto` cae entonces a `python`); `describe()["simd"]`
+  da el nivel activo.
 - Formato de modelos (`ndjson_model.py`): único formato de modelo y pesos del
   proyecto. Archivo NDJSON: línea 1 `{"format": "wsbuilder-model", "version": 1,
   "architecture", "name", "metadata", "tensor_count"}`; cada línea siguiente un

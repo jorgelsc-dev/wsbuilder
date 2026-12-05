@@ -11,11 +11,32 @@
  * within rounding of the pure Python backend. Built without -ffast-math and
  * with -ffp-contract=off (no fused multiply-add), so the order and rounding of
  * the additions are fixed: eight independent partial sums per row.
+ *
+ * With GCC (5 or later) or Clang on x86-64, AVX2 variants of the kernels (compiled with
+ * target attributes, so the library still loads on any x86 CPU) keep those
+ * eight sums in two 4-wide registers and make exactly the same float and
+ * double operations in the same order: no fused multiply-add, so their
+ * results are bit-identical to the scalar code. wsb_init picks them when the
+ * CPU and the OS support AVX2 and F16C; the caller can ask for the scalar
+ * code with simd = WSB_SIMD_NONE.
  */
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* x86-64 only: 32-bit x86 may compute the scalar code with x87 extended
+ * precision, which would round differently from the SSE/AVX2 code. GCC
+ * before 5 (and compilers that only claim __GNUC__) may not compile AVX2
+ * intrinsics in target() functions; they get the scalar code. */
+#if defined(__x86_64__) && !defined(__TINYC__) && !defined(__INTEL_COMPILER) \
+    && (defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 5))
+#define WSB_X86_SIMD 1
+#include <cpuid.h>
+#include <immintrin.h>
+/* Never "fma": a fused multiply-add would round differently. */
+#define WSB_AVX2 __attribute__((target("avx2,f16c")))
+#endif
 
 #define WSB_F32 0
 #define WSB_F64 1
@@ -32,10 +53,14 @@
 #define WSB_Q5_K 12
 #define WSB_Q6_K 13
 
-#define WSB_ABI_VERSION 3
+#define WSB_SIMD_NONE 0
+#define WSB_SIMD_AVX2 1
+
+#define WSB_ABI_VERSION 4
 
 static float f16_table[65536];
 static int f16_ready = 0;
+static int simd_supported = WSB_SIMD_NONE;
 
 static float half_to_float(uint16_t half)
 {
@@ -62,7 +87,23 @@ int wsb_abi_version(void)
     return WSB_ABI_VERSION;
 }
 
-/* Fills the half-float table; call once before the kernels (not thread-safe). */
+#ifdef WSB_X86_SIMD
+static int detect_simd(void)
+{
+    unsigned int eax, ebx, ecx, edx;
+    __builtin_cpu_init();
+    /* __builtin_cpu_supports("avx2") also checks that the OS saves the
+     * 256-bit registers (XGETBV). */
+    if (!__builtin_cpu_supports("avx2"))
+        return WSB_SIMD_NONE;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx) || !(ecx & bit_F16C))
+        return WSB_SIMD_NONE;
+    return WSB_SIMD_AVX2;
+}
+#endif
+
+/* Fills the half-float table and detects the SIMD level; call once before
+ * the kernels (not thread-safe). */
 void wsb_init(void)
 {
     uint32_t index;
@@ -70,7 +111,16 @@ void wsb_init(void)
         return;
     for (index = 0; index < 65536u; index++)
         f16_table[index] = half_to_float((uint16_t)index);
+#ifdef WSB_X86_SIMD
+    simd_supported = detect_simd();
+#endif
     f16_ready = 1;
+}
+
+/* The best SIMD level this CPU runs: WSB_SIMD_NONE or WSB_SIMD_AVX2. */
+int wsb_simd_level(void)
+{
+    return simd_supported;
 }
 
 static uint16_t read_u16(const unsigned char *bytes)
@@ -434,21 +484,493 @@ static int64_t row_bytes(int dtype, int64_t cols)
     }
 }
 
+#ifdef WSB_X86_SIMD
 /*
- * out[r] = dot(row r of w, x) (+ bias[r]) for rows [row_start, row_end).
+ * AVX2 kernels. Lane k of lo (k < 4) and hi (k >= 4) is acc[k] of the scalar
+ * kernels: the same products (float operations in single precision, then
+ * widened) are added to the same partial sums in the same order.
+ */
+
+/* acc[0..7] += (double)w[0..7] * x[0..7] */
+WSB_AVX2 static inline void acc8(__m256d *lo, __m256d *hi, __m256 w, const double *x)
+{
+    *lo = _mm256_add_pd(*lo, _mm256_mul_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(w)),
+                                           _mm256_loadu_pd(x)));
+    *hi = _mm256_add_pd(*hi, _mm256_mul_pd(_mm256_cvtps_pd(_mm256_extractf128_ps(w, 1)),
+                                           _mm256_loadu_pd(x + 4)));
+}
+
+WSB_AVX2 static inline void store8(double *acc, __m256d lo, __m256d hi)
+{
+    _mm256_storeu_pd(acc, lo);
+    _mm256_storeu_pd(acc + 4, hi);
+}
+
+/* Eight values that fit in 32 bits (int8, uint8 or uint16 lanes) as int32. */
+WSB_AVX2 static inline __m256i load_u8x8(const unsigned char *bytes)
+{
+    return _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)bytes));
+}
+
+WSB_AVX2 static double dot_f32_avx2(const float *w, const double *x, int64_t cols)
+{
+    __m256d lo = _mm256_setzero_pd(), hi = _mm256_setzero_pd();
+    double acc[8];
+    int64_t j = 0;
+    for (; j + 8 <= cols; j += 8)
+        acc8(&lo, &hi, _mm256_loadu_ps(w + j), x + j);
+    store8(acc, lo, hi);
+    for (; j < cols; j++)
+        acc[0] += (double)w[j] * x[j];
+    return sum8(acc);
+}
+
+WSB_AVX2 static double dot_f64_avx2(const double *w, const double *x, int64_t cols)
+{
+    __m256d lo = _mm256_setzero_pd(), hi = _mm256_setzero_pd();
+    double acc[8];
+    int64_t j = 0;
+    for (; j + 8 <= cols; j += 8) {
+        lo = _mm256_add_pd(lo, _mm256_mul_pd(_mm256_loadu_pd(w + j), _mm256_loadu_pd(x + j)));
+        hi = _mm256_add_pd(hi, _mm256_mul_pd(_mm256_loadu_pd(w + j + 4),
+                                             _mm256_loadu_pd(x + j + 4)));
+    }
+    store8(acc, lo, hi);
+    for (; j < cols; j++)
+        acc[0] += w[j] * x[j];
+    return sum8(acc);
+}
+
+/* Half to single precision is exact: the same values as f16_table. */
+WSB_AVX2 static inline __m256 load_f16x8(const unsigned char *bytes)
+{
+    return _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)bytes));
+}
+
+WSB_AVX2 static inline __m256 load_bf16x8(const unsigned char *bytes)
+{
+    __m256i bits = _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)bytes));
+    return _mm256_castsi256_ps(_mm256_slli_epi32(bits, 16));
+}
+
+WSB_AVX2 static double dot_f16_avx2(const unsigned char *w, const double *x, int64_t cols)
+{
+    __m256d lo = _mm256_setzero_pd(), hi = _mm256_setzero_pd();
+    double acc[8];
+    int64_t j = 0;
+    for (; j + 8 <= cols; j += 8)
+        acc8(&lo, &hi, load_f16x8(w + 2 * j), x + j);
+    store8(acc, lo, hi);
+    for (; j < cols; j++)
+        acc[0] += (double)f16_table[read_u16(w + 2 * j)] * x[j];
+    return sum8(acc);
+}
+
+WSB_AVX2 static double dot_bf16_avx2(const unsigned char *w, const double *x, int64_t cols)
+{
+    __m256d lo = _mm256_setzero_pd(), hi = _mm256_setzero_pd();
+    double acc[8];
+    int64_t j = 0;
+    for (; j + 8 <= cols; j += 8)
+        acc8(&lo, &hi, load_bf16x8(w + 2 * j), x + j);
+    store8(acc, lo, hi);
+    for (; j < cols; j++)
+        acc[0] += (double)bf16_value(w + 2 * j) * x[j];
+    return sum8(acc);
+}
+
+/* scale * (float)q for eight int8 quants (exact, as in dot_q8_0). */
+WSB_AVX2 static inline __m256 q8x8(const unsigned char *quants, __m256 scale)
+{
+    __m256i q = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)quants));
+    return _mm256_mul_ps(_mm256_cvtepi32_ps(q), scale);
+}
+
+WSB_AVX2 static double dot_q8_0_avx2(const unsigned char *w, const double *x, int64_t cols)
+{
+    __m256d lo = _mm256_setzero_pd(), hi = _mm256_setzero_pd();
+    double acc[8];
+    int64_t block;
+    int k;
+    for (block = 0; block < cols / 32; block++) {
+        const unsigned char *data = w + 34 * block;
+        const double *xs = x + 32 * block;
+        __m256 scale = _mm256_set1_ps(f16_table[read_u16(data)]);
+        for (k = 0; k < 32; k += 8)
+            acc8(&lo, &hi, q8x8(data + 2 + k, scale), xs + k);
+    }
+    store8(acc, lo, hi);
+    return sum8(acc);
+}
+
+/* The 32 weights of a Q4_0 block as four groups of eight: elements 0..7,
+ * 16..23, 8..15 and 24..31 (nibble - 8, times the scale). */
+WSB_AVX2 static inline void q4_0x32(const unsigned char *data, __m256 *out)
+{
+    __m256 scale = _mm256_set1_ps(f16_table[read_u16(data)]);
+    __m128i bytes = _mm_loadu_si128((const __m128i *)(data + 2));
+    __m128i mask = _mm_set1_epi8(0x0f);
+    __m128i low = _mm_and_si128(bytes, mask);
+    __m128i high = _mm_and_si128(_mm_srli_epi16(bytes, 4), mask);
+    __m256i eight = _mm256_set1_epi32(8);
+    __m128i parts[4];
+    int k;
+    parts[0] = low;
+    parts[1] = high;
+    parts[2] = _mm_srli_si128(low, 8);
+    parts[3] = _mm_srli_si128(high, 8);
+    for (k = 0; k < 4; k++) {
+        __m256i q = _mm256_sub_epi32(_mm256_cvtepu8_epi32(parts[k]), eight);
+        out[k] = _mm256_mul_ps(_mm256_cvtepi32_ps(q), scale);
+    }
+}
+
+/* dot_q4_0's order: partial sum k gets element k, k + 16, k + 8, k + 24. */
+WSB_AVX2 static double dot_q4_0_avx2(const unsigned char *w, const double *x, int64_t cols)
+{
+    __m256d lo = _mm256_setzero_pd(), hi = _mm256_setzero_pd();
+    double acc[8];
+    int64_t block;
+    for (block = 0; block < cols / 32; block++) {
+        const double *xs = x + 32 * block;
+        __m256 v[4];
+        q4_0x32(w + 18 * block, v);
+        acc8(&lo, &hi, v[0], xs);
+        acc8(&lo, &hi, v[1], xs + 16);
+        acc8(&lo, &hi, v[2], xs + 8);
+        acc8(&lo, &hi, v[3], xs + 24);
+    }
+    store8(acc, lo, hi);
+    return sum8(acc);
+}
+
+/* block_q4_k with the same float operations, eight values at a time. */
+WSB_AVX2 static void block_q4_k_avx2(const unsigned char *data, float *w)
+{
+    float d = f16_table[read_u16(data)];
+    float dmin = f16_table[read_u16(data + 2)];
+    const unsigned char *packed = data + 4;
+    const unsigned char *q = data + 16;
+    __m256i mask = _mm256_set1_epi32(0x0f);
+    int chunk, l, sc, m;
+    for (chunk = 0; chunk < 4; chunk++) {
+        __m256 d1, m1, d2, m2;
+        scale_min_k4(2 * chunk, packed, &sc, &m);
+        d1 = _mm256_set1_ps(d * (float)sc);
+        m1 = _mm256_set1_ps(dmin * (float)m);
+        scale_min_k4(2 * chunk + 1, packed, &sc, &m);
+        d2 = _mm256_set1_ps(d * (float)sc);
+        m2 = _mm256_set1_ps(dmin * (float)m);
+        for (l = 0; l < 32; l += 8) {
+            __m256i bytes = load_u8x8(q + l);
+            __m256 low = _mm256_cvtepi32_ps(_mm256_and_si256(bytes, mask));
+            __m256 high = _mm256_cvtepi32_ps(_mm256_srli_epi32(bytes, 4));
+            _mm256_storeu_ps(w + l, _mm256_sub_ps(_mm256_mul_ps(d1, low), m1));
+            _mm256_storeu_ps(w + 32 + l, _mm256_sub_ps(_mm256_mul_ps(d2, high), m2));
+        }
+        w += 64;
+        q += 32;
+    }
+}
+
+/* block_q6_k with the same float operations, eight values at a time. */
+WSB_AVX2 static void block_q6_k_avx2(const unsigned char *data, float *w)
+{
+    const unsigned char *ql = data;
+    const unsigned char *qh = data + 128;
+    const signed char *sc = (const signed char *)(data + 192);
+    float d = f16_table[read_u16(data + 208)];
+    float ds[16];
+    __m256i low4 = _mm256_set1_epi32(0x0f), low2 = _mm256_set1_epi32(3);
+    __m256i bias = _mm256_set1_epi32(32);
+    int n, l, k;
+    for (k = 0; k < 16; k++)
+        ds[k] = d * (float)sc[k];
+    for (n = 0; n < 2; n++) {
+        const float *s = ds + 8 * n;
+        for (l = 0; l < 32; l += 8) {
+            int is = l / 16;
+            __m256i a = load_u8x8(ql + l), b = load_u8x8(ql + l + 32), h = load_u8x8(qh + l);
+            __m256i q1 = _mm256_or_si256(_mm256_and_si256(a, low4),
+                                         _mm256_slli_epi32(_mm256_and_si256(h, low2), 4));
+            __m256i q2 = _mm256_or_si256(
+                _mm256_and_si256(b, low4),
+                _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(h, 2), low2), 4));
+            __m256i q3 = _mm256_or_si256(
+                _mm256_srli_epi32(a, 4),
+                _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(h, 4), low2), 4));
+            __m256i q4 = _mm256_or_si256(_mm256_srli_epi32(b, 4),
+                                         _mm256_slli_epi32(_mm256_srli_epi32(h, 6), 4));
+            _mm256_storeu_ps(w + l, _mm256_mul_ps(_mm256_set1_ps(s[is]),
+                                                  _mm256_cvtepi32_ps(_mm256_sub_epi32(q1, bias))));
+            _mm256_storeu_ps(w + l + 32,
+                             _mm256_mul_ps(_mm256_set1_ps(s[is + 2]),
+                                           _mm256_cvtepi32_ps(_mm256_sub_epi32(q2, bias))));
+            _mm256_storeu_ps(w + l + 64,
+                             _mm256_mul_ps(_mm256_set1_ps(s[is + 4]),
+                                           _mm256_cvtepi32_ps(_mm256_sub_epi32(q3, bias))));
+            _mm256_storeu_ps(w + l + 96,
+                             _mm256_mul_ps(_mm256_set1_ps(s[is + 6]),
+                                           _mm256_cvtepi32_ps(_mm256_sub_epi32(q4, bias))));
+        }
+        w += 128;
+        ql += 64;
+        qh += 32;
+    }
+}
+
+/* block_q4_1 with the same float operations, eight values at a time. */
+WSB_AVX2 static void block_q4_1_avx2(const unsigned char *data, float *w)
+{
+    __m256 d = _mm256_set1_ps(f16_table[read_u16(data)]);
+    __m256 m = _mm256_set1_ps(f16_table[read_u16(data + 2)]);
+    __m256i mask = _mm256_set1_epi32(0x0f);
+    int k;
+    for (k = 0; k < 16; k += 8) {
+        __m256i bytes = load_u8x8(data + 4 + k);
+        __m256 low = _mm256_cvtepi32_ps(_mm256_and_si256(bytes, mask));
+        __m256 high = _mm256_cvtepi32_ps(_mm256_srli_epi32(bytes, 4));
+        _mm256_storeu_ps(w + k, _mm256_add_ps(_mm256_mul_ps(low, d), m));
+        _mm256_storeu_ps(w + k + 16, _mm256_add_ps(_mm256_mul_ps(high, d), m));
+    }
+}
+
+/* The fifth bits of Q5_0/Q5_1 elements k..k+7 (shifts = k..k+7) as 0 or 16. */
+WSB_AVX2 static inline __m256i fifth_bits(__m256i qh, __m256i shifts)
+{
+    return _mm256_slli_epi32(_mm256_and_si256(_mm256_srlv_epi32(qh, shifts),
+                                              _mm256_set1_epi32(1)), 4);
+}
+
+/* block_q5_0 (offset 16, no min) and block_q5_1, eight values at a time. */
+WSB_AVX2 static inline void block_q5_avx2(const unsigned char *quants, uint32_t qh_bits,
+                                          __m256 d, __m256 m, int with_min, float *w)
+{
+    __m256i qh = _mm256_set1_epi32((int)qh_bits);
+    __m256i mask = _mm256_set1_epi32(0x0f), sixteen = _mm256_set1_epi32(16);
+    __m256i shifts = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    int k;
+    for (k = 0; k < 16; k += 8) {
+        __m256i bytes = load_u8x8(quants + k);
+        __m256i x0 = _mm256_or_si256(_mm256_and_si256(bytes, mask), fifth_bits(qh, shifts));
+        __m256i x1 = _mm256_or_si256(_mm256_srli_epi32(bytes, 4),
+                                     fifth_bits(qh, _mm256_add_epi32(shifts, sixteen)));
+        __m256 v0, v1;
+        if (with_min) {
+            v0 = _mm256_add_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(x0), d), m);
+            v1 = _mm256_add_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(x1), d), m);
+        } else {
+            v0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(x0, sixteen)), d);
+            v1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(x1, sixteen)), d);
+        }
+        _mm256_storeu_ps(w + k, v0);
+        _mm256_storeu_ps(w + k + 16, v1);
+        shifts = _mm256_add_epi32(shifts, _mm256_set1_epi32(8));
+    }
+}
+
+WSB_AVX2 static void block_q5_0_avx2(const unsigned char *data, float *w)
+{
+    __m256 d = _mm256_set1_ps(f16_table[read_u16(data)]);
+    block_q5_avx2(data + 6, read_u32(data + 2), d, d, 0, w);
+}
+
+WSB_AVX2 static void block_q5_1_avx2(const unsigned char *data, float *w)
+{
+    __m256 d = _mm256_set1_ps(f16_table[read_u16(data)]);
+    __m256 m = _mm256_set1_ps(f16_table[read_u16(data + 2)]);
+    block_q5_avx2(data + 8, read_u32(data + 4), d, m, 1, w);
+}
+
+/* dl * (float)((q >> shift) & 3) - ml for 16 bytes q (block_q2_k). */
+WSB_AVX2 static inline void q2_k16(const unsigned char *q, __m128i shift, float dl, float ml,
+                                   float *w)
+{
+    __m256 dv = _mm256_set1_ps(dl), mv = _mm256_set1_ps(ml);
+    __m256i three = _mm256_set1_epi32(3);
+    int l;
+    for (l = 0; l < 16; l += 8) {
+        __m256i x = _mm256_and_si256(_mm256_srl_epi32(load_u8x8(q + l), shift), three);
+        _mm256_storeu_ps(w + l, _mm256_sub_ps(_mm256_mul_ps(dv, _mm256_cvtepi32_ps(x)), mv));
+    }
+}
+
+/* block_q2_k with the same float operations, eight values at a time. */
+WSB_AVX2 static void block_q2_k_avx2(const unsigned char *data, float *w)
+{
+    const unsigned char *scales = data;
+    const unsigned char *q = data + 16;
+    float d = f16_table[read_u16(data + 80)];
+    float dmin = f16_table[read_u16(data + 82)];
+    int n, j, is = 0;
+    for (n = 0; n < 2; n++) {
+        for (j = 0; j < 4; j++) {
+            __m128i shift = _mm_cvtsi32_si128(2 * j);
+            int sc = scales[is++];
+            q2_k16(q, shift, d * (float)(sc & 0x0f), dmin * (float)(sc >> 4), w);
+            sc = scales[is++];
+            q2_k16(q + 16, shift, d * (float)(sc & 0x0f), dmin * (float)(sc >> 4), w + 16);
+            w += 32;
+        }
+        q += 32;
+    }
+}
+
+/* dl * (float)(((q >> shift) & 3) - (hm & bit ? 0 : 4)) for 16 bytes (block_q3_k). */
+WSB_AVX2 static inline void q3_k16(const unsigned char *q, const unsigned char *hm,
+                                   __m128i shift, __m256i bit, float dl, float *w)
+{
+    __m256 dv = _mm256_set1_ps(dl);
+    __m256i three = _mm256_set1_epi32(3), four = _mm256_set1_epi32(4);
+    int l;
+    for (l = 0; l < 16; l += 8) {
+        __m256i x = _mm256_and_si256(_mm256_srl_epi32(load_u8x8(q + l), shift), three);
+        __m256i clear = _mm256_cmpeq_epi32(_mm256_and_si256(load_u8x8(hm + l), bit),
+                                           _mm256_setzero_si256());
+        x = _mm256_sub_epi32(x, _mm256_and_si256(clear, four));
+        _mm256_storeu_ps(w + l, _mm256_mul_ps(dv, _mm256_cvtepi32_ps(x)));
+    }
+}
+
+/* block_q3_k with the same float operations, eight values at a time. */
+WSB_AVX2 static void block_q3_k_avx2(const unsigned char *data, float *w)
+{
+    const unsigned char *hm = data;
+    const unsigned char *q = data + 32;
+    const unsigned char *packed = data + 96;
+    float d = f16_table[read_u16(data + 108)];
+    int scales[16];
+    int n, j, k, is = 0, bit = 1;
+    for (k = 0; k < 4; k++) {
+        scales[k] = ((packed[k] & 0x0f) | (((packed[8 + k] >> 0) & 3) << 4)) - 32;
+        scales[4 + k] = ((packed[4 + k] & 0x0f) | (((packed[8 + k] >> 2) & 3) << 4)) - 32;
+        scales[8 + k] = ((packed[k] >> 4) | (((packed[8 + k] >> 4) & 3) << 4)) - 32;
+        scales[12 + k] = ((packed[4 + k] >> 4) | (((packed[8 + k] >> 6) & 3) << 4)) - 32;
+    }
+    for (n = 0; n < 2; n++) {
+        for (j = 0; j < 4; j++) {
+            __m128i shift = _mm_cvtsi32_si128(2 * j);
+            __m256i bits = _mm256_set1_epi32(bit);
+            q3_k16(q, hm, shift, bits, d * (float)scales[is++], w);
+            q3_k16(q + 16, hm + 16, shift, bits, d * (float)scales[is++], w + 16);
+            w += 32;
+            bit <<= 1;
+        }
+        q += 32;
+    }
+}
+
+/* block_q5_k with the same float operations, eight values at a time. */
+WSB_AVX2 static void block_q5_k_avx2(const unsigned char *data, float *w)
+{
+    float d = f16_table[read_u16(data)];
+    float dmin = f16_table[read_u16(data + 2)];
+    const unsigned char *packed = data + 4;
+    const unsigned char *qh = data + 16;
+    const unsigned char *q = data + 48;
+    __m256i mask = _mm256_set1_epi32(0x0f), one = _mm256_set1_epi32(1);
+    int chunk, l, sc, m;
+    for (chunk = 0; chunk < 4; chunk++) {
+        __m128i shift1 = _mm_cvtsi32_si128(2 * chunk), shift2 = _mm_cvtsi32_si128(2 * chunk + 1);
+        __m256 d1, m1, d2, m2;
+        scale_min_k4(2 * chunk, packed, &sc, &m);
+        d1 = _mm256_set1_ps(d * (float)sc);
+        m1 = _mm256_set1_ps(dmin * (float)m);
+        scale_min_k4(2 * chunk + 1, packed, &sc, &m);
+        d2 = _mm256_set1_ps(d * (float)sc);
+        m2 = _mm256_set1_ps(dmin * (float)m);
+        for (l = 0; l < 32; l += 8) {
+            __m256i bytes = load_u8x8(q + l), high = load_u8x8(qh + l);
+            __m256i h1 = _mm256_slli_epi32(_mm256_and_si256(_mm256_srl_epi32(high, shift1), one), 4);
+            __m256i h2 = _mm256_slli_epi32(_mm256_and_si256(_mm256_srl_epi32(high, shift2), one), 4);
+            __m256 x1 = _mm256_cvtepi32_ps(_mm256_add_epi32(_mm256_and_si256(bytes, mask), h1));
+            __m256 x2 = _mm256_cvtepi32_ps(_mm256_add_epi32(_mm256_srli_epi32(bytes, 4), h2));
+            _mm256_storeu_ps(w + l, _mm256_sub_ps(_mm256_mul_ps(d1, x1), m1));
+            _mm256_storeu_ps(w + 32 + l, _mm256_sub_ps(_mm256_mul_ps(d2, x2), m2));
+        }
+        w += 64;
+        q += 32;
+    }
+}
+
+/* dot_blocks: the decoded block (any decoder) accumulated eight at a time. */
+WSB_AVX2 static double dot_blocks_avx2(const unsigned char *w, const double *x, int64_t cols,
+                                       int64_t size, int64_t bytes, block_decoder decode)
+{
+    __m256d lo = _mm256_setzero_pd(), hi = _mm256_setzero_pd();
+    double acc[8];
+    float values[256];
+    int64_t block, k;
+    for (block = 0; block < cols / size; block++) {
+        const double *xs = x + size * block;
+        decode(w + bytes * block, values);
+        for (k = 0; k < size; k += 8)
+            acc8(&lo, &hi, _mm256_loadu_ps(values + k), xs + k);
+    }
+    store8(acc, lo, hi);
+    return sum8(acc);
+}
+
+/* The AVX2 block decoder of the types without their own dot kernel. */
+static block_decoder avx2_decoder(int dtype)
+{
+    switch (dtype) {
+    case WSB_Q4_1: return block_q4_1_avx2;
+    case WSB_Q5_0: return block_q5_0_avx2;
+    case WSB_Q5_1: return block_q5_1_avx2;
+    case WSB_Q2_K: return block_q2_k_avx2;
+    case WSB_Q3_K: return block_q3_k_avx2;
+    case WSB_Q4_K: return block_q4_k_avx2;
+    case WSB_Q5_K: return block_q5_k_avx2;
+    default: return block_q6_k_avx2;
+    }
+}
+
+WSB_AVX2 static void matvec_avx2(int dtype, const unsigned char *base, int64_t stride,
+                                 const double *x, const double *bias, double *out, int64_t cols,
+                                 int64_t row_start, int64_t row_end)
+{
+    int64_t r, size = block_size(dtype), bytes = block_bytes(dtype);
+    block_decoder decode = size ? avx2_decoder(dtype) : NULL;
+    for (r = row_start; r < row_end; r++) {
+        const unsigned char *row = base + stride * r;
+        double value;
+        switch (dtype) {
+        case WSB_F32: value = dot_f32_avx2((const float *)row, x, cols); break;
+        case WSB_F64: value = dot_f64_avx2((const double *)row, x, cols); break;
+        case WSB_F16: value = dot_f16_avx2(row, x, cols); break;
+        case WSB_BF16: value = dot_bf16_avx2(row, x, cols); break;
+        case WSB_Q8_0: value = dot_q8_0_avx2(row, x, cols); break;
+        case WSB_Q4_0: value = dot_q4_0_avx2(row, x, cols); break;
+        default: value = dot_blocks_avx2(row, x, cols, size, bytes, decode); break;
+        }
+        out[r] = bias ? value + bias[r] : value;
+    }
+}
+#endif
+
+/*
+ * out[r] = dot(row r of w, x) (+ bias[r]) for rows [row_start, row_end),
+ * with the kernels of `simd` (WSB_SIMD_NONE, or at most wsb_simd_level()).
  * bias may be NULL. Returns 0, or -1 for an unknown dtype or bad arguments.
  */
-int wsb_matvec(int dtype, const void *weights, const double *x, const double *bias,
+int wsb_matvec(int simd, int dtype, const void *weights, const double *x, const double *bias,
                double *out, int64_t rows, int64_t cols, int64_t row_start, int64_t row_end)
 {
     const unsigned char *base = (const unsigned char *)weights;
     int64_t stride = row_bytes(dtype, cols);
     int64_t r;
     if (stride < 0 || row_start < 0 || row_end > rows || row_start > row_end || !f16_ready
-        || !weights || !x || !out)
+        || !weights || !x || !out || simd < WSB_SIMD_NONE || simd > simd_supported)
         return -1;
     if (block_size(dtype) && cols % block_size(dtype))
         return -1;
+#ifdef WSB_X86_SIMD
+    if (simd == WSB_SIMD_AVX2) {
+        matvec_avx2(dtype, base, stride, x, bias, out, cols, row_start, row_end);
+        return 0;
+    }
+#endif
     for (r = row_start; r < row_end; r++) {
         const unsigned char *row = base + stride * r;
         double value;
@@ -592,13 +1114,130 @@ static void dot_q4_0_group(const double *w, const double *x, int64_t cols, int64
         result[v] = sum8(acc[v]);
 }
 
+#ifdef WSB_X86_SIMD
+WSB_AVX2 static inline void widen8(double *w, __m256 values)
+{
+    _mm256_storeu_pd(w, _mm256_cvtps_pd(_mm256_castps256_ps128(values)));
+    _mm256_storeu_pd(w + 4, _mm256_cvtps_pd(_mm256_extractf128_ps(values, 1)));
+}
+
+/* decode_row with the AVX2 decoders: the same values. */
+WSB_AVX2 static void decode_row_avx2(int dtype, const unsigned char *row, double *w,
+                                     int64_t cols)
+{
+    int64_t j = 0, block, size = block_size(dtype), bytes = block_bytes(dtype);
+    float values[256];
+    int64_t k;
+    switch (dtype) {
+    case WSB_F32:
+        for (; j + 8 <= cols; j += 8)
+            widen8(w + j, _mm256_loadu_ps((const float *)(row + 4 * j)));
+        break;
+    case WSB_F16:
+        for (; j + 8 <= cols; j += 8)
+            widen8(w + j, load_f16x8(row + 2 * j));
+        break;
+    case WSB_BF16:
+        for (; j + 8 <= cols; j += 8)
+            widen8(w + j, load_bf16x8(row + 2 * j));
+        break;
+    case WSB_Q8_0:
+        for (block = 0; block < cols / 32; block++) {
+            const unsigned char *data = row + 34 * block;
+            __m256 scale = _mm256_set1_ps(f16_table[read_u16(data)]);
+            for (k = 0; k < 32; k += 8)
+                widen8(w + 32 * block + k, q8x8(data + 2 + k, scale));
+        }
+        return;
+    case WSB_Q4_0:
+        for (block = 0; block < cols / 32; block++) {
+            __m256 v[4];
+            q4_0x32(row + 18 * block, v);
+            widen8(w + 32 * block, v[0]);
+            widen8(w + 32 * block + 16, v[1]);
+            widen8(w + 32 * block + 8, v[2]);
+            widen8(w + 32 * block + 24, v[3]);
+        }
+        return;
+    default: {
+        block_decoder decode = avx2_decoder(dtype);
+        for (block = 0; block < cols / size; block++) {
+            decode(row + bytes * block, values);
+            for (k = 0; k < size; k += 8)
+                widen8(w + size * block + k, _mm256_loadu_ps(values + k));
+        }
+        return;
+    }
+    }
+    /* the last values of a plain row */
+    if (j < cols)
+        decode_row(dtype, row + (dtype == WSB_F32 ? 4 : 2) * j, w + j, cols - j);
+}
+
+/* dot_group: four vectors, two registers each. */
+WSB_AVX2 static void dot_group_avx2(const double *w, const double *x, int64_t cols,
+                                    double *result)
+{
+    __m256d lo[WSB_GROUP], hi[WSB_GROUP];
+    double acc[8];
+    int64_t j = 0;
+    int v;
+    for (v = 0; v < WSB_GROUP; v++)
+        lo[v] = hi[v] = _mm256_setzero_pd();
+    for (; j + 8 <= cols; j += 8) {
+        __m256d wl = _mm256_loadu_pd(w + j), wh = _mm256_loadu_pd(w + j + 4);
+        for (v = 0; v < WSB_GROUP; v++) {
+            const double *xv = x + v * cols + j;
+            lo[v] = _mm256_add_pd(lo[v], _mm256_mul_pd(wl, _mm256_loadu_pd(xv)));
+            hi[v] = _mm256_add_pd(hi[v], _mm256_mul_pd(wh, _mm256_loadu_pd(xv + 4)));
+        }
+    }
+    for (v = 0; v < WSB_GROUP; v++) {
+        const double *xv = x + v * cols;
+        int64_t i;
+        store8(acc, lo[v], hi[v]);
+        for (i = j; i < cols; i++)
+            acc[0] += w[i] * xv[i];
+        result[v] = sum8(acc);
+    }
+}
+
+/* acc[0..7] += w[0..7] * x[0..7] in double */
+WSB_AVX2 static inline void acc8_pd(__m256d *lo, __m256d *hi, const double *w, const double *x)
+{
+    *lo = _mm256_add_pd(*lo, _mm256_mul_pd(_mm256_loadu_pd(w), _mm256_loadu_pd(x)));
+    *hi = _mm256_add_pd(*hi, _mm256_mul_pd(_mm256_loadu_pd(w + 4), _mm256_loadu_pd(x + 4)));
+}
+
+/* dot_q4_0_group: partial sum k gets element k, k + 16, k + 8, k + 24. */
+WSB_AVX2 static void dot_q4_0_group_avx2(const double *w, const double *x, int64_t cols,
+                                         int64_t count, double *result)
+{
+    double acc[8];
+    int64_t block, v;
+    for (v = 0; v < count; v++) {
+        const double *xv = x + v * cols;
+        __m256d lo = _mm256_setzero_pd(), hi = _mm256_setzero_pd();
+        for (block = 0; block < cols; block += 32) {
+            acc8_pd(&lo, &hi, w + block, xv + block);
+            acc8_pd(&lo, &hi, w + block + 16, xv + block + 16);
+            acc8_pd(&lo, &hi, w + block + 8, xv + block + 8);
+            acc8_pd(&lo, &hi, w + block + 24, xv + block + 24);
+        }
+        store8(acc, lo, hi);
+        result[v] = sum8(acc);
+    }
+}
+#endif
+
 /*
  * out[v * rows + r] = dot(row r of w, xs[v]) (+ bias[r]) for the `count`
  * vectors xs[v] = xs + v * cols and rows [row_start, row_end): wsb_matvec of
- * each vector, bit for bit. bias may be NULL. Returns 0, or -1 for an unknown
- * dtype, bad arguments or no memory.
+ * each vector, bit for bit, with the kernels of `simd` (as in wsb_matvec).
+ * bias may be NULL. Returns 0, or -1 for an unknown dtype, bad arguments or
+ * no memory.
  */
-int wsb_matmul(int dtype, const void *weights, const double *xs, int64_t count,
+int wsb_matmul(int simd, int dtype, const void *weights, const double *xs, int64_t count,
                const double *bias, double *out, int64_t rows, int64_t cols,
                int64_t row_start, int64_t row_end)
 {
@@ -609,7 +1248,8 @@ int wsb_matmul(int dtype, const void *weights, const double *xs, int64_t count,
     int64_t r, v;
     int k;
     if (stride < 0 || count < 0 || row_start < 0 || row_end > rows || row_start > row_end
-        || !f16_ready || !weights || (count && (!xs || !out)))
+        || !f16_ready || !weights || (count && (!xs || !out)) || simd < WSB_SIMD_NONE
+        || simd > simd_supported)
         return -1;
     if (block_size(dtype) && cols % block_size(dtype))
         return -1;
@@ -623,12 +1263,28 @@ int wsb_matmul(int dtype, const void *weights, const double *xs, int64_t count,
     for (r = row_start; r < row_end; r++) {
         const double *w = (const double *)(base + stride * r);
         if (decoded) {
-            decode_row(dtype, base + stride * r, decoded, cols);
+#ifdef WSB_X86_SIMD
+            if (simd == WSB_SIMD_AVX2)
+                decode_row_avx2(dtype, base + stride * r, decoded, cols);
+            else
+#endif
+                decode_row(dtype, base + stride * r, decoded, cols);
             w = decoded;
         }
         for (v = 0; v < count; v += WSB_GROUP) {
             int64_t group = count - v < WSB_GROUP ? count - v : WSB_GROUP;
             const double *x = xs + v * cols;
+#ifdef WSB_X86_SIMD
+            if (simd == WSB_SIMD_AVX2) {
+                if (dtype == WSB_Q4_0)
+                    dot_q4_0_group_avx2(w, x, cols, group, result);
+                else if (group == WSB_GROUP)
+                    dot_group_avx2(w, x, cols, result);
+                else
+                    for (k = 0; k < group; k++)
+                        result[k] = dot_f64_avx2(w, x + k * cols, cols);
+            } else
+#endif
             if (dtype == WSB_Q4_0)
                 dot_q4_0_group(w, x, cols, group, result);
             else if (group == WSB_GROUP)
