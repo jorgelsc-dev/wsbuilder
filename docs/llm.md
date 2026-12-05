@@ -508,8 +508,25 @@ model = GraphModel.load("qwen3-graph", accel=backend)  # el llamador cierra back
 compilar Python (`sysconfig`), o de `cc`, `gcc` o `clang`, y se ejecuta sin
 shell, con lista de argumentos, tiempo limite y flags `-O3 -ffp-contract=off
 -fPIC -shared`: sin `-march=native` (la cache se puede copiar a otra CPU), sin
-`-ffast-math` ni FMA (cambiarian los resultados segun la plataforma). La
-biblioteca se guarda en `$WSBUILDER_CACHE/accel` (por defecto
+`-ffast-math` ni FMA (cambiarian los resultados segun la plataforma).
+
+**SIMD.** Con GCC 5 o posterior o Clang en x86-64, el mismo `.c` trae variantes AVX2 de los
+productos (atributos `target`, sin FMA), y la biblioteca las elige al cargarse
+si la CPU y el sistema soportan AVX2 y F16C; en otras CPUs o compiladores usa
+el codigo escalar. Las variantes AVX2 hacen las mismas operaciones float y
+double en el mismo orden (las ocho sumas parciales son los carriles de dos
+registros de 4 doubles), asi que los resultados son identicos bit a bit a los
+escalares. Un producto matriz-vector Q8_0, Q4_K o Q6_K va 3-4 veces mas rapido
+en un nucleo, y Qwen3-0.6B Q8_0 decodifica unas 3 veces mas rapido con un hilo
+(de 2,3 a 7,3 tokens/s en un i7-1355U); con todos los hilos la mejora es menor
+(limitada por la memoria).
+Para forzar el codigo escalar: `NativeAccel(simd="none")` o
+`WSBUILDER_ACCEL_SIMD=none` (`auto` por defecto). Pedir `avx2` donde no esta
+disponible lanza `AccelError`; con `accel="auto"` eso hace caer al backend
+`python` con un aviso, no al `native` escalar, asi que en esas CPUs deja
+`auto`. `backend.describe()["simd"]` indica el nivel activo.
+
+La biblioteca se guarda en `$WSBUILDER_CACHE/accel` (por defecto
 `~/.cache/wsbuilder/accel`):
 
 - El directorio y los padres que falten se crean con modo 0700. Se rechaza si
@@ -546,8 +563,12 @@ Un bloque completo del tamano de Qwen3-0.6B (normas, RoPE, atencion y
 residuales incluidos, que siguen en Python salvo la atencion) tarda 4-6 ms con
 `native` entre 16 y 256 tokens de contexto, de modo que Qwen3-0.6B queda en
 **~0,13-0,2 s por token** (5-7 tokens/s); con `process` unos 2-4 s y con
-`python` unos 8-10 s. El prompt se procesa token a token con las mismas
-matrices preparadas. Los hilos solo compensan en matrices grandes: cada hilo
+`python` unos 8-10 s. El prompt se procesa por lotes de `PREFILL_BATCH` (32)
+tokens: cada `linear` hace un `matmul` que lee y decodifica cada fila una vez
+para todo el lote, con los mismos resultados bit a bit que token a token
+(Qwen3-0.6B Q8_0: de ~5 a ~13 tokens de prompt/s; Qwen3-4B Q4_K_M: de ~0,5 a
+~1,6); el resto de ops (normas, RoPE, SiLU) sigue en Python por token. Los
+hilos solo compensan en matrices grandes: cada hilo
 recibe al menos 2^18 multiplicaciones-suma (`NATIVE_CHUNK_MACS`); `process`
 deja en el proceso principal las matrices de menos de 2^18 (`PROCESS_MIN_MACS`),
 donde la comunicacion costaria mas que el calculo, y escala poco (4-6x con 12

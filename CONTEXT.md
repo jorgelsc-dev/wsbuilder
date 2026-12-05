@@ -89,7 +89,7 @@ examples/full-project/  proyecto de ejemplo
 .github/workflows/      CI, empaquetado, docs, release y política de PR
 .github/rulesets/       protect-main y protect-tags-v (sincronizados por workflow)
 .github/SECURITY.md     política de seguridad y reporte privado
-benchmarks/             benchmarks manuales (http1_keepalive.py)
+benchmarks/             benchmarks manuales (http1_keepalive.py, graph_llm.py)
 CHANGELOG.md            registro de cambios (sección Unreleased → notas de la release)
 .github/CODEOWNERS, .github/dependabot.yml
 CONTRIBUTING.md, SUPPORT.md, LICENSE, MANIFEST.in, requirements-docs.txt
@@ -451,7 +451,12 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   `weights.ndjson`. `GraphModel.load` valida el grafo (op, atributo, clave,
   tensor, forma o valor desconocidos → `GraphFormatError`) y ejecuta por token
   con caché KV (`GraphCache`, `array("d")`); el runtime no tiene código por
-  arquitectura. Ops v1 en `GRAPH_OPS` (rms_norm, layer_norm, linear, add, mul,
+  arquitectura. El prompt va por lotes (`_prefill`, `PREFILL_BATCH` = 32
+  tokens): `linear` tiene un runner por lotes (atributo `run.batch`, un
+  `matmul` por lote) y el resto de ops corre token a token en orden (la
+  atención añade K/V y mira posiciones ≤ la suya); logits y caché idénticos
+  bit a bit a `_step` por token.
+  Ops v1 en `GRAPH_OPS` (rms_norm, layer_norm, linear, add, mul,
   scale, silu, gelu, gelu_tanh, relu, split, head_rms_norm, rope neox/interleaved
   con `freq_factors`, `scaling` linear/yarn y `mscale`, attention con
   GQA/sliding_window/softcap, softcap, moe con router softmax/sigmoid, top-k,
@@ -477,8 +482,12 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   Llama en GGUF usa RoPE `interleaved` (Q/K permutados por llama.cpp); Qwen,
   Gemma y Phi-3, `neox`. Gemma en GGUF ya trae el +1 en las normas. `ModelStore` los guarda y carga (formato `graph`).
 - Aceleración (`accel.py`): `linear` y `attention` del grafo usan un backend
-  (`prepare_matrix`, `matvec`, `attend`), genérico para cualquier modelo de
-  grafo. `GraphModel.load(path, accel=None)` o `$WSBUILDER_ACCEL`
+  (`prepare_matrix`, `matvec`, `matmul`, `attend`), genérico para cualquier
+  modelo de grafo. `matmul(matrix, xs, bias)` = `matvec` por vector, bit a bit
+  (por defecto un bucle; `native` usa `wsb_matmul`, ABI 3: decodifica cada
+  fila una vez a double y la aplica a grupos de 4 vectores con el mismo orden
+  de sumas que `wsb_matvec`; `MATMUL_RANGES_PER_THREAD` rangos de filas por
+  hilo). `GraphModel.load(path, accel=None)` o `$WSBUILDER_ACCEL`
   (`ACCEL_BACKENDS`: `auto`, `native`, `process`, `python`). `auto` prueba
   `native` y cae a `python`; `process` (pool con `multiprocessing.shared_memory`)
   solo si se pide, porque con spawn/forkserver los workers reimportan el script
@@ -491,6 +500,18 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   la librería (si no coincide se recompila, nunca se carga), `flock` entre
   procesos y `os.replace` atómico. El wheel sigue siendo puro: el `.c` va como
   `package-data` y en `MANIFEST.in`, sin `ext_modules`.
+  SIMD (ABI 4): con GCC 5+/Clang en x86-64 (no i386: x87) el `.c` incluye variantes AVX2
+  (`__attribute__((target("avx2,f16c")))`, nunca `fma`) de todos los productos
+  (`dot_*`, decodificadores de bloque, `decode_row`, `dot_group`); `wsb_init`
+  detecta AVX2+F16C (`__builtin_cpu_supports`, `cpuid`) y `wsb_simd_level()`
+  lo expone. `wsb_matvec`/`wsb_matmul` reciben el nivel como primer argumento
+  (0 escalar, 1 AVX2; uno no soportado → -1); `NativeAccel` lo fija con
+  `functools.partial`. Los carriles de dos `__m256d` son las ocho sumas
+  parciales del código escalar (Q4_0 conserva su orden 0..7, 16..23, 8..15,
+  24..31): resultados idénticos bit a bit. `NativeAccel(simd=)` o
+  `$WSBUILDER_ACCEL_SIMD` (`SIMD_LEVELS`: `auto`, `avx2`, `none`; `avx2` sin
+  soporte → `AccelError`, y `auto` cae entonces a `python`); `describe()["simd"]`
+  da el nivel activo.
 - Formato de modelos (`ndjson_model.py`): único formato de modelo y pesos del
   proyecto. Archivo NDJSON: línea 1 `{"format": "wsbuilder-model", "version": 1,
   "architecture", "name", "metadata", "tensor_count"}`; cada línea siguiente un

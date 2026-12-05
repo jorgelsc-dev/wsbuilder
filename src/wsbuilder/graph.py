@@ -85,6 +85,9 @@ DEFAULT_MAX_CONTEXT = 4096
 MAX_EXPERTS = 1024
 DEFAULT_GENERATION = {"max_tokens": 256, "temperature": 0.8, "top_k": None, "top_p": None,
                       "repeat_penalty": None}
+#: Prompt tokens computed together: each matrix is read once per batch
+#: (``AccelBackend.matmul``); the batch's intermediate values stay in memory.
+PREFILL_BATCH = 32
 _GENERATION_KEYS = ("max_tokens", "temperature", "top_k", "top_p", "repeat_penalty")
 _REPEAT_WINDOW = 64
 _MAX_SPEC_BYTES = 16 * 1024 * 1024
@@ -566,10 +569,17 @@ class _Compiler:
         bias = (None if bias_name is None else self.weights.backend.prepare_vector(
             self.weights.vector(bias_name, where, rows_count)))
         matvec = self.weights.backend.matvec
+        matmul = self.weights.backend.matmul
         sizes[out] = rows_count
 
         def run(env, _ctx):
             env[out] = matvec(matrix, env[source], bias)
+
+        def run_batch(envs):
+            for env, result in zip(envs, matmul(matrix, [env[source] for env in envs], bias)):
+                env[out] = result
+        # GraphModel._prefill runs the op once for the tokens of a batch.
+        run.batch = run_batch
         return run
 
     def _binary(function):
@@ -1265,10 +1275,13 @@ class GraphModel:
         """An empty :class:`GraphCache` for one sequence."""
         return GraphCache(self._attention_heads)
 
-    def _embedding(self, token_id):
+    def _check_token(self, token_id):
         if type(token_id) is not int or not 0 <= token_id < self.vocab_size:
             raise ValueError(f"token id {token_id!r} is outside the vocabulary "
                              f"(0..{self.vocab_size - 1})")
+
+    def _embedding(self, token_id):
+        self._check_token(token_id)
         if self._embed_matrix is not None:
             row = self._embed_matrix.row(token_id)
         else:
@@ -1301,6 +1314,42 @@ class GraphModel:
         for run in self._head:
             run(env, ctx)
         return env["logits"]
+
+    def _prefill(self, token_ids, cache):
+        """Feed ``token_ids`` after the tokens of ``cache``, without logits.
+
+        The results equal one :meth:`_step` per token, bit for bit. Tokens go
+        :data:`PREFILL_BATCH` at a time: an op with a batched runner
+        (``linear``: one ``matmul`` reads each matrix once for the batch) runs
+        once for all of them; the other ops run token by token, in order, so
+        each attention appends its keys and values and attends to the
+        positions up to its own, as when stepping.
+        """
+        if self._closed:
+            raise ValueError("the model is closed")
+        if not isinstance(cache, GraphCache):
+            raise TypeError("cache must come from new_cache()")
+        token_ids = list(token_ids)
+        if cache.length + len(token_ids) > self.max_context:
+            raise ValueError(f"the sequence exceeds max_context ({self.max_context} tokens)")
+        for token_id in token_ids:
+            self._check_token(token_id)
+        size = max(1, PREFILL_BATCH)
+        for offset in range(0, len(token_ids), size):
+            chunk = token_ids[offset:offset + size]
+            contexts = [_Context(cache.length + index, cache) for index in range(len(chunk))]
+            xs = [self._embedding(token_id) for token_id in chunk]
+            for ops in self._blocks:
+                envs = [{"x": x} for x in xs]
+                for run in ops:
+                    batch = getattr(run, "batch", None)
+                    if batch is not None:
+                        batch(envs)
+                    else:
+                        for env, ctx in zip(envs, contexts):
+                            run(env, ctx)
+                xs = [env["x"] for env in envs]
+            cache.length += len(chunk)
 
     def forward(self, token_id, position, cache):
         """Logits (a list of floats) of the token after ``token_id`` at ``position``.
@@ -1387,8 +1436,7 @@ class GraphModel:
         if max_tokens == 0:
             return
         cache = self.new_cache()
-        for position, token in enumerate(prompt_ids[:-1]):
-            self._step(token, position, cache, False)
+        self._prefill(prompt_ids[:-1], cache)
         tokens = list(prompt_ids)
         pending = ""
         for _ in range(max_tokens):

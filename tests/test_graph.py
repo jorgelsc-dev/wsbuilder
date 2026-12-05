@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import math
 import os
@@ -6,6 +7,7 @@ import struct
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from wsbuilder import (
     GRAPH_FORMAT,
@@ -19,7 +21,14 @@ from wsbuilder import (
     ModelWriter,
     convert_to_graph,
 )
+from wsbuilder import graph as graph_module
 from wsbuilder.bpe import QWEN2_PATTERN, bytes_to_unicode
+
+_BENCHMARK_PATH = os.path.join(os.path.dirname(__file__), "..", "benchmarks", "graph_llm.py")
+_BENCHMARK_SPEC = importlib.util.spec_from_file_location("wsbuilder_graph_benchmark",
+                                                        _BENCHMARK_PATH)
+graph_benchmark = importlib.util.module_from_spec(_BENCHMARK_SPEC)
+_BENCHMARK_SPEC.loader.exec_module(graph_benchmark)
 
 # -- tokenizer --------------------------------------------------------------
 
@@ -399,6 +408,25 @@ def reference_logits(cfg, w, tokens):
 def graph_logits(model, tokens):
     cache = model.new_cache()
     return [model.forward(token, position, cache) for position, token in enumerate(tokens)]
+
+
+def stepped(model, tokens):
+    """Logits of the last token and the cache, feeding the tokens one by one."""
+    cache = model.new_cache()
+    logits = None
+    for position, token in enumerate(tokens):
+        logits = model.forward(token, position, cache)
+    return logits, cache
+
+
+def prefilled(model, tokens, batch):
+    """Like :func:`stepped`, with ``_prefill`` (``batch`` tokens at a time) for the prompt."""
+    cache = model.new_cache()
+    with mock.patch.object(graph_module, "PREFILL_BATCH", batch):
+        model._prefill(tokens[:-1], cache)
+    if cache.length != len(tokens) - 1:
+        raise AssertionError(f"the cache holds {cache.length} tokens, not {len(tokens) - 1}")
+    return model.forward(tokens[-1], cache.length, cache), cache
 
 
 TOKENS = [104, 101, 108, 108, 111, 32, IM_END, 7, 300 - 30]
@@ -1069,6 +1097,15 @@ class TestOps(_TempDir):
             x = [a + b for a, b in zip(x, _matvec(rows("proj", 12), f))]
             expected.append(_matvec(rows("out", hidden), x))
         self.assertLogitsClose(graph_logits(model, tokens), expected, 1e-9)
+        # Batched prefill over the sliding window: the same floats, bit for bit.
+        for accel in ("python", None):
+            windowed = self.load(model.path, accel=accel)
+            reference = stepped(windowed, tokens)
+            for batch in (1, 2, 3, 32):
+                with self.subTest(accel=windowed.accel_name, batch=batch):
+                    logits, cache = prefilled(windowed, tokens, batch)
+                    self.assertEqual(logits, reference[0])
+                    self.assertEqual(cache.slots, reference[1].slots)
         self.assertIsNone(model.tokenizer)
         with self.assertRaises(ValueError):
             model.generate("text")
@@ -1091,6 +1128,113 @@ class TestOps(_TempDir):
                                                     ("w", self.values(4), (4,))])
         with self.assertRaises(GraphFormatError):
             GraphModel.load(path)
+
+
+class TestPrefill(_TempDir):
+    """``GraphModel._prefill`` gives the floats of token-by-token stepping, bit for bit."""
+
+    PROMPT = [104, 101, 108, 108, 111, 32, 7, 300 - 30, 50, 61, 99, 12, 200]
+
+    def model(self, accel=None, **options):
+        weights = random_weights(QWEN3)  # GQA: 4 query heads over 2 KV heads
+        gguf = write_gguf(self.path("m.gguf"), QWEN3, weights, **options)
+        return self.load(convert_to_graph(gguf, self.path("out")), accel=accel)
+
+    def test_logits_and_cache_equal_stepping(self):
+        for accel, options in (("python", {}), (None, {}),
+                               (None, {"q8_tensor": "blk.0.ffn_down.weight"})):
+            model = self.model(accel, **options)
+            expected_logits, expected_cache = stepped(model, self.PROMPT)
+            # Batches of 1, uneven chunks, exactly the prompt and more than it.
+            for batch in (1, 3, 4, len(self.PROMPT) - 1, 64):
+                with self.subTest(accel=model.accel_name, options=options, batch=batch):
+                    logits, cache = prefilled(model, self.PROMPT, batch)
+                    self.assertEqual(logits, expected_logits)
+                    self.assertEqual(cache.slots, expected_cache.slots)
+
+    def test_prefill_continues_a_cache(self):
+        model = self.model()
+        expected, _cache = stepped(model, self.PROMPT)
+        cache = model.new_cache()
+        for position, token in enumerate(self.PROMPT[:4]):
+            model.forward(token, position, cache)
+        with mock.patch.object(graph_module, "PREFILL_BATCH", 3):
+            model._prefill(self.PROMPT[4:-1], cache)
+            model._prefill([], cache)
+        self.assertEqual(cache.length, len(self.PROMPT) - 1)
+        self.assertEqual(model.forward(self.PROMPT[-1], cache.length, cache), expected)
+
+    def test_generation_is_unchanged(self):
+        model = self.model()
+
+        def step_prompt(token_ids, cache):  # the loop generation ran before _prefill
+            for token in token_ids:
+                model._step(token, cache.length, cache, False)
+
+        with mock.patch.object(model, "_prefill", step_prompt):
+            expected = model.generate(self.PROMPT, max_tokens=6, temperature=0)
+        for batch in (1, 4, 64):
+            with self.subTest(batch=batch), \
+                    mock.patch.object(graph_module, "PREFILL_BATCH", batch):
+                self.assertEqual(model.generate(self.PROMPT, max_tokens=6, temperature=0),
+                                 expected)
+
+    def test_bad_calls_leave_the_cache_untouched(self):
+        model = self.model("python")
+        model.max_context = 8
+        for tokens, error in (([1, 2, MODEL_VOCAB], ValueError), ([1, "2"], ValueError),
+                              (list(range(9)), ValueError)):
+            with self.subTest(tokens=tokens):
+                cache = model.new_cache()
+                with self.assertRaises(error):
+                    model._prefill(tokens, cache)
+                self.assertEqual(cache.length, 0)
+                self.assertEqual(cache.slots, model.new_cache().slots)
+        with self.assertRaises(TypeError):
+            model._prefill([1], None)
+        model.close()
+        with self.assertRaises(ValueError):
+            model._prefill([1], model.new_cache())
+
+
+class TestGraphBenchmark(unittest.TestCase):
+    def test_old_prefill_fallback_skips_logits_and_reports_metrics(self):
+        class Cache:
+            length = 0
+
+        class Model:
+            max_context = 32
+            _blocked_ids = ()
+
+            def __init__(self):
+                self.steps = []
+
+            def new_cache(self):
+                return Cache()
+
+            def _step(self, token_id, position, cache, want_logits):
+                self.steps.append((token_id, position, want_logits))
+                cache.length += 1
+                return [0.0, 1.0] if want_logits else None
+
+            def forward(self, token_id, position, cache):
+                return self._step(token_id, position, cache, True)
+
+        model = Model()
+        with mock.patch.object(graph_benchmark.time, "perf_counter", side_effect=[0, 2, 5, 9]):
+            result = graph_benchmark.measure(model, [4, 5, 6], 3)
+
+        self.assertEqual(model.steps[:2], [(4, 0, False), (5, 1, False)])
+        self.assertEqual(model.steps[2:], [(6, 2, True), (1, 3, True), (1, 4, True)])
+        self.assertEqual(result, {
+            "prompt_tokens": 3,
+            "prefill_s": 2,
+            "prefill_tok_s": 1.0,
+            "ttft_s": 5,
+            "decode_tokens": 3,
+            "decode_s": 4,
+            "decode_tok_s": 0.5,
+        })
 
 
 # -- speed and a real model -------------------------------------------------
