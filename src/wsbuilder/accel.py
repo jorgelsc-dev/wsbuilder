@@ -432,6 +432,12 @@ class NativeAccel(AccelBackend):
     def prepare_vector(self, values):
         return array.array("d", values)
 
+    def _ensure_open(self):
+        """Reject work after :meth:`close`, including single-threaded paths."""
+        with self._pool_lock:
+            if self._closed:
+                raise ValueError("the backend is closed")
+
     def _executor(self):
         with self._pool_lock:
             if self._closed:
@@ -460,6 +466,7 @@ class NativeAccel(AccelBackend):
         return [kernel(*args, *ranges[0])] + [future.result() for future in futures]
 
     def matvec(self, matrix, x, bias=None):
+        self._ensure_open()
         rows, cols = matrix.rows, matrix.cols
         if len(x) != cols:
             raise ValueError(f"the vector has {len(x)} values, expected {cols}")
@@ -481,6 +488,7 @@ class NativeAccel(AccelBackend):
         return out.tolist()
 
     def matmul(self, matrix, xs, bias=None):
+        self._ensure_open()
         rows, cols = matrix.rows, matrix.cols
         xs = list(xs)
         for x in xs:

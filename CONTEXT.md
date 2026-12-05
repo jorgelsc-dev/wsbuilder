@@ -89,7 +89,7 @@ examples/full-project/  proyecto de ejemplo
 .github/workflows/      CI, empaquetado, docs, release y política de PR
 .github/rulesets/       protect-main y protect-tags-v (sincronizados por workflow)
 .github/SECURITY.md     política de seguridad y reporte privado
-benchmarks/             benchmarks manuales (http1_keepalive.py)
+benchmarks/             benchmarks manuales (http1_keepalive.py, graph_llm.py)
 CHANGELOG.md            registro de cambios (sección Unreleased → notas de la release)
 .github/CODEOWNERS, .github/dependabot.yml
 CONTRIBUTING.md, SUPPORT.md, LICENSE, MANIFEST.in, requirements-docs.txt

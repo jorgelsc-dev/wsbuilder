@@ -292,6 +292,22 @@ class TestNativeBackend(_BackendCases, _Close):
         with self.assertRaises(ValueError):
             self.backend.matvec(matrix, random_vector(8, 2))
 
+    def test_single_range_products_after_close_raise(self):
+        # The direct kernel path does not call _executor: it must still honor
+        # close(), both because there is one thread and because work is small.
+        for threads, chunk_macs in ((1, 1), (4, 10**9)):
+            with self.subTest(threads=threads, chunk_macs=chunk_macs):
+                backend = accel.NativeAccel(threads=threads, chunk_macs=chunk_macs)
+                matrix = backend.prepare_matrix(2, 3, random_rows(2, 3, 1))
+                x = random_vector(3, 2)
+                backend.close()
+                with self.assertRaisesRegex(ValueError, "backend is closed"):
+                    backend.matvec(matrix, x)
+                with self.assertRaisesRegex(ValueError, "backend is closed"):
+                    backend.matmul(matrix, [x])
+                with self.assertRaisesRegex(ValueError, "backend is closed"):
+                    backend.matmul(matrix, [])
+
     def test_close_during_submit_waits_for_submitted_ranges(self):
         # close() can shut the pool down between two submits: the ranges
         # already running write to the call's buffers, so the call must wait

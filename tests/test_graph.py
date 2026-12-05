@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import math
 import os
@@ -22,6 +23,12 @@ from wsbuilder import (
 )
 from wsbuilder import graph as graph_module
 from wsbuilder.bpe import QWEN2_PATTERN, bytes_to_unicode
+
+_BENCHMARK_PATH = os.path.join(os.path.dirname(__file__), "..", "benchmarks", "graph_llm.py")
+_BENCHMARK_SPEC = importlib.util.spec_from_file_location("wsbuilder_graph_benchmark",
+                                                        _BENCHMARK_PATH)
+graph_benchmark = importlib.util.module_from_spec(_BENCHMARK_SPEC)
+_BENCHMARK_SPEC.loader.exec_module(graph_benchmark)
 
 # -- tokenizer --------------------------------------------------------------
 
@@ -1188,6 +1195,46 @@ class TestPrefill(_TempDir):
         model.close()
         with self.assertRaises(ValueError):
             model._prefill([1], model.new_cache())
+
+
+class TestGraphBenchmark(unittest.TestCase):
+    def test_old_prefill_fallback_skips_logits_and_reports_metrics(self):
+        class Cache:
+            length = 0
+
+        class Model:
+            max_context = 32
+            _blocked_ids = ()
+
+            def __init__(self):
+                self.steps = []
+
+            def new_cache(self):
+                return Cache()
+
+            def _step(self, token_id, position, cache, want_logits):
+                self.steps.append((token_id, position, want_logits))
+                cache.length += 1
+                return [0.0, 1.0] if want_logits else None
+
+            def forward(self, token_id, position, cache):
+                return self._step(token_id, position, cache, True)
+
+        model = Model()
+        with mock.patch.object(graph_benchmark.time, "perf_counter", side_effect=[0, 2, 5, 9]):
+            result = graph_benchmark.measure(model, [4, 5, 6], 3)
+
+        self.assertEqual(model.steps[:2], [(4, 0, False), (5, 1, False)])
+        self.assertEqual(model.steps[2:], [(6, 2, True), (1, 3, True), (1, 4, True)])
+        self.assertEqual(result, {
+            "prompt_tokens": 3,
+            "prefill_s": 2,
+            "prefill_tok_s": 1.0,
+            "ttft_s": 5,
+            "decode_tokens": 3,
+            "decode_s": 4,
+            "decode_tok_s": 0.5,
+        })
 
 
 # -- speed and a real model -------------------------------------------------
