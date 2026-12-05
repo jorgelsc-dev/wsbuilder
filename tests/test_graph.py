@@ -14,6 +14,7 @@ from wsbuilder import (
     GRAPH_OPS,
     BPETokenizer,
     GraphBackend,
+    GraphCache,
     GraphFormatError,
     GraphModel,
     LanguageModel,
@@ -1197,44 +1198,276 @@ class TestPrefill(_TempDir):
             model._prefill([1], model.new_cache())
 
 
-class TestGraphBenchmark(unittest.TestCase):
-    def test_old_prefill_fallback_skips_logits_and_reports_metrics(self):
-        class Cache:
-            length = 0
+# -- key/value cache reuse --------------------------------------------------
 
-        class Model:
-            max_context = 32
-            _blocked_ids = ()
 
-            def __init__(self):
-                self.steps = []
+PROMPT = [104, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100, 7, 33]
+GREEDY = {"max_tokens": 6, "temperature": 0}
+SAMPLED = {"max_tokens": 6, "temperature": 1.0, "top_k": 50, "top_p": 0.9, "seed": 11}
 
-            def new_cache(self):
-                return Cache()
 
-            def _step(self, token_id, position, cache, want_logits):
-                self.steps.append((token_id, position, want_logits))
-                cache.length += 1
-                return [0.0, 1.0] if want_logits else None
+class _Failure(Exception):
+    pass
 
-            def forward(self, token_id, position, cache):
-                return self._step(token_id, position, cache, True)
 
-        model = Model()
-        with mock.patch.object(graph_benchmark.time, "perf_counter", side_effect=[0, 2, 5, 9]):
-            result = graph_benchmark.measure(model, [4, 5, 6], 3)
+class TestCacheReuse(_Model):
+    def run_ids(self, model, ids, cache=None, **options):
+        state = {}
+        text = "".join(model._pieces(list(ids), state, cache=cache, **model._options(options)))
+        return text, state
 
-        self.assertEqual(model.steps[:2], [(4, 0, False), (5, 1, False)])
-        self.assertEqual(model.steps[2:], [(6, 2, True), (1, 3, True), (1, 4, True)])
-        self.assertEqual(result, {
-            "prompt_tokens": 3,
-            "prefill_s": 2,
-            "prefill_tok_s": 1.0,
-            "ttft_s": 5,
-            "decode_tokens": 3,
-            "decode_s": 4,
-            "decode_tok_s": 0.5,
-        })
+    def snapshot(self, cache):
+        return (list(cache.tokens), cache.length,
+                [[row.tobytes() for row in keys + values] for keys, values in cache.slots])
+
+    def assertConsistent(self, cache, model=None):
+        model = model or self.model
+        self.assertEqual(len(cache.tokens), cache.length)
+        for (keys, values), width in zip(cache.slots, model._attention_dims, strict=True):
+            for row in keys + values:
+                self.assertEqual(len(row), cache.length * width)
+
+    def assertSameAsFresh(self, cache, model=None):
+        """The cache holds exactly what feeding its tokens from scratch gives."""
+        model = model or self.model
+        self.assertConsistent(cache, model)
+        fresh = model.new_cache()
+        model._prefill(cache.tokens, fresh)
+        self.assertEqual(self.snapshot(cache), self.snapshot(fresh))
+
+    def check_turns(self, model, options, second):
+        cache = model.new_cache()
+        first_text, first = self.run_ids(model, PROMPT, cache, **options)
+        self.assertEqual(first["cached_tokens"], 0)
+        fresh_text, fresh = self.run_ids(model, PROMPT, **options)
+        self.assertEqual((first_text, first["tokens"], first["finish_reason"]),
+                         (fresh_text, fresh["tokens"], fresh["finish_reason"]))
+        self.assertSameAsFresh(cache, model)
+        prompt = first["tokens"] + second
+        text, state = self.run_ids(model, prompt, cache, **options)
+        expected_text, expected = self.run_ids(model, prompt, **options)
+        self.assertEqual(text, expected_text)
+        self.assertEqual(state["tokens"], expected["tokens"])
+        self.assertEqual((state["finish_reason"], state["completion_tokens"]),
+                         (expected["finish_reason"], expected["completion_tokens"]))
+        # Everything fed on turn one is reused, but at least the last token runs.
+        self.assertEqual(state["cached_tokens"], min(len(first["tokens"]) - 1,
+                                                      len(prompt) - 1))
+        self.assertEqual(expected["cached_tokens"], 0)
+        self.assertSameAsFresh(cache, model)
+        return cache, state
+
+    def test_second_turn_matches_a_fresh_run_bit_for_bit(self):
+        for options in (GREEDY, SAMPLED):
+            with self.subTest(options=options):
+                self.check_turns(self.model, options, [32, 104, 105, 7])
+
+    def test_small_batches_and_logits_are_identical(self):
+        with mock.patch("wsbuilder.graph.PREFILL_BATCH", 3):
+            self.check_turns(self.model, GREEDY, [32, 104, 105, 7, 101, 108])
+            cache = self.model.new_cache()
+            self.model._prefill(PROMPT, cache)
+            other = PROMPT[:5] + [33, 7, 104]
+            cache.truncate(cache.common_prefix(other))
+            self.model._prefill(other[5:-1], cache)
+            logits = self.model.forward(other[-1], cache.length, cache)
+        self.assertEqual(logits, graph_logits(self.model, other)[-1])
+
+    def test_sliding_window(self):
+        def change(spec):
+            for op in spec["graph"]["blocks"]["ops"]:
+                if op["op"] == "attention":
+                    op["sliding_window"] = 3
+        self.edit_spec(change)
+        model = self.load(self.model_path)
+        with mock.patch("wsbuilder.graph.PREFILL_BATCH", 4):
+            for options in (GREEDY, SAMPLED):
+                with self.subTest(options=options):
+                    self.check_turns(model, options, [32, 104, 105, 7, 101])
+
+    def test_context_limit_is_kept(self):
+        model = self.load(self.model_path, max_context=len(PROMPT) + 5)
+        cache = model.new_cache()
+        first = self.run_ids(model, PROMPT, cache, max_tokens=2, temperature=0)[1]
+        prompt = first["tokens"] + [7]
+        options = {"max_tokens": 10, "temperature": 0}
+        text, state = self.run_ids(model, prompt, cache, **options)
+        expected_text, expected = self.run_ids(model, prompt, **options)
+        self.assertEqual((text, state["tokens"]), (expected_text, expected["tokens"]))
+        self.assertEqual(state["cached_tokens"], len(first["tokens"]) - 1)
+        self.assertLessEqual(len(state["tokens"]), model.max_context)
+        self.assertLessEqual(cache.length, model.max_context)
+        self.assertSameAsFresh(cache, model)
+
+    def test_divergent_shorter_and_identical_prompts(self):
+        cache = self.model.new_cache()
+        self.model._prefill(PROMPT, cache)
+        for prompt, reused in ((PROMPT, len(PROMPT) - 1),            # identical
+                               (PROMPT[:4], 3),                       # shorter
+                               (PROMPT[:6] + [33, 104, 7], 6),        # diverges
+                               ([7] + PROMPT, 0)):                    # nothing shared
+            with self.subTest(prompt=prompt):
+                cache = self.model.new_cache()
+                self.model._prefill(PROMPT, cache)
+                text, state = self.run_ids(self.model, prompt, cache, **GREEDY)
+                expected_text, expected = self.run_ids(self.model, prompt, **GREEDY)
+                self.assertEqual(state["cached_tokens"], reused)
+                self.assertEqual((text, state["tokens"]), (expected_text, expected["tokens"]))
+                self.assertEqual(cache.tokens[:len(prompt)], prompt)
+                self.assertSameAsFresh(cache)
+
+    def test_public_api_chat_and_backend(self):
+        messages = [{"role": "user", "content": "hello"}]
+        options = {"max_tokens": 4, "temperature": 0}
+        cache = self.model.new_cache()
+        answer = self.model.chat(messages, cache=cache, **options)
+        self.assertEqual(answer, self.model.chat(messages, **options))
+        messages = messages + [{"role": "assistant", "content": answer},
+                               {"role": "user", "content": "world"}]
+        expected = self.model.chat(messages, **options)
+        ids = self.model.encode_chat(messages)
+        reusable = cache.common_prefix(ids)
+        self.assertGreater(reusable, 0)
+        self.assertEqual("".join(self.model.stream_chat(messages, cache=cache, **options)),
+                         expected)
+        self.assertSameAsFresh(cache)
+        self.assertEqual(self.model.generate("hello", cache=cache, **options),
+                         self.model.generate("hello", **options))
+        self.assertEqual("".join(self.model.stream("hello", cache=cache, **options)),
+                         self.model.generate("hello", **options))
+        llm = LanguageModel.from_graph(self.model_path, **options)
+        self.addCleanup(llm.close)
+        llm_cache = llm.backend.model.new_cache()
+        self.assertEqual(llm.chat(messages, cache=llm_cache), expected)
+        self.assertEqual(llm_cache.tokens[:len(ids)], ids)
+        self.assertEqual(GraphBackend(llm.backend.model).complete(
+            "hello", cache=llm_cache, **options)["text"], self.model.generate("hello", **options))
+        # A cache is per call: shared defaults would mix conversations.
+        with self.assertRaisesRegex(ValueError, "per call"):
+            GraphBackend(self.model, cache=self.model.new_cache())
+
+    def test_foreign_caches_are_refused(self):
+        other = self.load(self.model_path)
+        qwen2 = self.convert(write_gguf(self.path("q2.gguf"), QWEN2, random_weights(QWEN2)), "q2")
+        for cache, error in ((other.new_cache(), ValueError), (qwen2.new_cache(), ValueError),
+                             (GraphCache([2]), ValueError), ("cache", TypeError)):
+            with self.subTest(cache=cache):
+                with self.assertRaises(error):
+                    self.model.generate(PROMPT, cache=cache, **GREEDY)
+        # A cache built by hand with the same layout is fine.
+        layout = GraphCache(self.model._attention_heads, self.model._attention_dims)
+        self.assertEqual(self.model.generate(PROMPT, cache=layout, **GREEDY),
+                         self.model.generate(PROMPT, **GREEDY))
+        broken = self.model.new_cache()
+        broken.tokens.append(1)
+        with self.assertRaises(ValueError):
+            self.model.generate(PROMPT, cache=broken, **GREEDY)
+
+    def test_a_bad_prompt_leaves_the_cache_untouched(self):
+        cache = self.model.new_cache()
+        self.run_ids(self.model, PROMPT, cache, **GREEDY)
+        before = self.snapshot(cache)
+        for prompt in (PROMPT[:3] + [MODEL_VOCAB] + PROMPT, PROMPT + [-1], PROMPT + ["x"]):
+            with self.subTest(prompt=prompt):
+                with self.assertRaises(ValueError):
+                    self.run_ids(self.model, prompt, cache, **GREEDY)
+                self.assertEqual(self.snapshot(cache), before)
+        with self.assertRaises(ValueError):
+            self.model._prefill(PROMPT[:2] + [MODEL_VOCAB], cache)
+        self.assertEqual(self.snapshot(cache), before)
+
+    def fail_after(self, calls):
+        """Make the last attention of block 1 raise on call ``calls``, after it
+        has appended its keys and values."""
+        ops = self.model._blocks[1]
+        index = max(i for i, op in enumerate(self.model.spec["graph"]["blocks"]["ops"])
+                    if op["op"] == "attention")
+        original = ops[index]
+        self.assertIsNone(getattr(original, "batch", None))
+        count = [0]
+
+        def run(env, ctx):
+            original(env, ctx)
+            count[0] += 1
+            if count[0] == calls:
+                raise _Failure("backend failed")
+
+        ops[index] = run
+        self.addCleanup(ops.__setitem__, index, original)
+        return lambda: ops.__setitem__(index, original)
+
+    def test_a_failing_prefill_keeps_the_finished_batches(self):
+        with mock.patch("wsbuilder.graph.PREFILL_BATCH", 4):
+            cache = self.model.new_cache()
+            restore = self.fail_after(6)  # second token of the second batch
+            with self.assertRaises(_Failure):
+                self.run_ids(self.model, PROMPT, cache, **GREEDY)
+            self.assertEqual(cache.tokens, PROMPT[:4])
+            self.assertSameAsFresh(cache)
+            restore()
+            text, state = self.run_ids(self.model, PROMPT, cache, **GREEDY)
+        self.assertEqual(state["cached_tokens"], 4)
+        self.assertEqual(text, self.run_ids(self.model, PROMPT, **GREEDY)[0])
+        self.assertSameAsFresh(cache)
+
+    def test_a_failing_step_is_undone(self):
+        cache = self.model.new_cache()
+        self.model._prefill(PROMPT[:5], cache)
+        before = self.snapshot(cache)
+        restore = self.fail_after(1)
+        with self.assertRaises(_Failure):
+            self.model.forward(PROMPT[5], 5, cache)
+        self.assertEqual(self.snapshot(cache), before)
+        restore()
+        self.assertEqual(self.model.forward(PROMPT[5], 5, cache),
+                         graph_logits(self.model, PROMPT[:6])[-1])
+        self.assertSameAsFresh(cache)
+
+    def test_a_closed_generator_leaves_a_usable_cache(self):
+        cache = self.model.new_cache()
+        pieces = self.model.stream(PROMPT, cache=cache, max_tokens=10, temperature=0)
+        next(pieces, None)
+        pieces.close()
+        self.assertGreaterEqual(cache.length, len(PROMPT))
+        self.assertEqual(cache.tokens[:len(PROMPT)], PROMPT)
+        self.assertSameAsFresh(cache)
+        prompt = cache.tokens + [7, 104]
+        self.assertEqual(self.run_ids(self.model, prompt, cache, **GREEDY)[0],
+                         self.run_ids(self.model, prompt, **GREEDY)[0])
+
+    def test_truncate_and_common_prefix(self):
+        cache = self.model.new_cache()
+        self.assertEqual(cache.common_prefix(PROMPT), 0)
+        self.model._prefill(PROMPT, cache)
+        self.assertEqual(cache.common_prefix(PROMPT + [1]), len(PROMPT))
+        self.assertEqual(cache.common_prefix(PROMPT[:3]), 3)
+        self.assertEqual(cache.common_prefix(PROMPT[:3] + [0]), 3)
+        self.assertEqual(cache.common_prefix([]), 0)
+        for bad in (-1, len(PROMPT) + 1, True, 1.0, None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                cache.truncate(bad)
+        cache.truncate(len(PROMPT))
+        self.assertEqual(cache.tokens, PROMPT)
+        cache.truncate(5)
+        self.assertEqual((cache.length, cache.tokens), (5, PROMPT[:5]))
+        self.assertSameAsFresh(cache)
+        cache.truncate(0)
+        self.assertEqual((cache.length, cache.tokens), (0, []))
+        self.assertConsistent(cache)
+        # A cache built without head_dims still truncates a consistent state.
+        plain = GraphCache(self.model._attention_heads)
+        self.model._prefill(PROMPT, plain)
+        plain.truncate(4)
+        self.assertConsistent(plain)
+        # A failing step repairs it with the model's head sizes.
+        restore = self.fail_after(1)
+        with self.assertRaises(_Failure):
+            self.model.forward(PROMPT[4], 4, plain)
+        restore()
+        self.assertEqual(plain.tokens, PROMPT[:4])
+        self.assertConsistent(plain)
+        with self.assertRaises(ValueError):
+            GraphCache([2, 2], [8])
 
 
 # -- speed and a real model -------------------------------------------------

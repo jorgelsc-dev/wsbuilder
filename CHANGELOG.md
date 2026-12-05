@@ -29,6 +29,14 @@ next pull request moves those entries under the new version heading.
 
 ### Added
 
+- Graph models reuse the key/value cache between calls: `generate`, `stream`,
+  `chat` and `stream_chat` accept `cache=` (a `new_cache()` of the same model)
+  and compute only the part of the prompt that differs from the cached tokens,
+  with output identical bit for bit to a run from scratch. `GraphCache` keeps
+  the fed ids (`tokens`) and gains `common_prefix()` and `truncate()`; a step
+  or prefill that fails half way leaves the cache consistent.
+- `benchmarks/graph_llm.py`: load time, prefill and decode speed, time to the
+  first token and cache reuse across chat turns of a graph model.
 - Path parameters in routes: `/users/{id:int}`, `/files/{rest:path}`, exposed as
   `request.path_params`; static routes take precedence (#88).
 - `App(redirect_slashes=True)`: `/items/` answers 308 to `/items` when only the

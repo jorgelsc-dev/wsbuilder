@@ -467,7 +467,14 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   (`_graph_tensors(graph, limit=)` los expande).
   `generate`/`stream`/`chat`/`stream_chat`/`encode_chat` (sin inyección de
   control), `GraphBackend` (interfaz de `NativeBackend`) y
-  `LanguageModel.from_graph`. `convert_to_graph(source, out_dir, dtype=None)`
+  `LanguageModel.from_graph`. `cache=` (una `new_cache()` del mismo modelo) en
+  `generate`/`stream`/`chat`/`stream_chat` (y vía `GraphBackend`) reutiliza el
+  prefijo común con `GraphCache.tokens` (`common_prefix`, `truncate`;
+  `head_dims` por slot) y solo calcula el resto, bit a bit igual que desde
+  cero; `_pieces` deja `state["cached_tokens"]`. Si `_step`/`_prefill` fallan a
+  mitad, la caché se recorta a `length`; una caché de otro modelo lanza
+  `ValueError`. Una caché por conversación, nunca usada por dos hilos a la vez.
+  `convert_to_graph(source, out_dir, dtype=None)`
   guarda un GGUF (solo ficheros; un directorio lanza `ValueError`) de qwen3,
   qwen2, llama, mistral, gemma/gemma2/gemma3, phi3 y qwen2moe/qwen3moe (`ARCHITECTURES`;
   Mixtral es `llama` con expertos, `_moe_params`); los expertos 3-D
