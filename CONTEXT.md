@@ -89,7 +89,7 @@ examples/full-project/  proyecto de ejemplo
 .github/workflows/      CI, empaquetado, docs, release y política de PR
 .github/rulesets/       protect-main y protect-tags-v (sincronizados por workflow)
 .github/SECURITY.md     política de seguridad y reporte privado
-benchmarks/             benchmarks manuales (http1_keepalive.py)
+benchmarks/             benchmarks manuales (http1_keepalive.py, graph_llm.py)
 CHANGELOG.md            registro de cambios (sección Unreleased → notas de la release)
 .github/CODEOWNERS, .github/dependabot.yml
 CONTRIBUTING.md, SUPPORT.md, LICENSE, MANIFEST.in, requirements-docs.txt
@@ -451,7 +451,12 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   `weights.ndjson`. `GraphModel.load` valida el grafo (op, atributo, clave,
   tensor, forma o valor desconocidos → `GraphFormatError`) y ejecuta por token
   con caché KV (`GraphCache`, `array("d")`); el runtime no tiene código por
-  arquitectura. Ops v1 en `GRAPH_OPS` (rms_norm, layer_norm, linear, add, mul,
+  arquitectura. El prompt va por lotes (`_prefill`, `PREFILL_BATCH` = 32
+  tokens): `linear` tiene un runner por lotes (atributo `run.batch`, un
+  `matmul` por lote) y el resto de ops corre token a token en orden (la
+  atención añade K/V y mira posiciones ≤ la suya); logits y caché idénticos
+  bit a bit a `_step` por token.
+  Ops v1 en `GRAPH_OPS` (rms_norm, layer_norm, linear, add, mul,
   scale, silu, gelu, gelu_tanh, relu, split, head_rms_norm, rope neox/interleaved
   con `freq_factors`, `scaling` linear/yarn y `mscale`, attention con
   GQA/sliding_window/softcap, softcap, moe con router softmax/sigmoid, top-k,
@@ -462,7 +467,14 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   (`_graph_tensors(graph, limit=)` los expande).
   `generate`/`stream`/`chat`/`stream_chat`/`encode_chat` (sin inyección de
   control), `GraphBackend` (interfaz de `NativeBackend`) y
-  `LanguageModel.from_graph`. `convert_to_graph(source, out_dir, dtype=None)`
+  `LanguageModel.from_graph`. `cache=` (una `new_cache()` del mismo modelo) en
+  `generate`/`stream`/`chat`/`stream_chat` (y vía `GraphBackend`) reutiliza el
+  prefijo común con `GraphCache.tokens` (`common_prefix`, `truncate`;
+  `head_dims` por slot) y solo calcula el resto, bit a bit igual que desde
+  cero; `_pieces` deja `state["cached_tokens"]`. Si `_step`/`_prefill` fallan a
+  mitad, la caché se recorta a `length`; una caché de otro modelo lanza
+  `ValueError`. Una caché por conversación, nunca usada por dos hilos a la vez.
+  `convert_to_graph(source, out_dir, dtype=None)`
   guarda un GGUF (solo ficheros; un directorio lanza `ValueError`) de qwen3,
   qwen2, llama, mistral, gemma/gemma2/gemma3, phi3 y qwen2moe/qwen3moe (`ARCHITECTURES`;
   Mixtral es `llama` con expertos, `_moe_params`); los expertos 3-D
@@ -477,8 +489,12 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   Llama en GGUF usa RoPE `interleaved` (Q/K permutados por llama.cpp); Qwen,
   Gemma y Phi-3, `neox`. Gemma en GGUF ya trae el +1 en las normas. `ModelStore` los guarda y carga (formato `graph`).
 - Aceleración (`accel.py`): `linear` y `attention` del grafo usan un backend
-  (`prepare_matrix`, `matvec`, `attend`), genérico para cualquier modelo de
-  grafo. `GraphModel.load(path, accel=None)` o `$WSBUILDER_ACCEL`
+  (`prepare_matrix`, `matvec`, `matmul`, `attend`), genérico para cualquier
+  modelo de grafo. `matmul(matrix, xs, bias)` = `matvec` por vector, bit a bit
+  (por defecto un bucle; `native` usa `wsb_matmul`, ABI 3: decodifica cada
+  fila una vez a double y la aplica a grupos de 4 vectores con el mismo orden
+  de sumas que `wsb_matvec`; `MATMUL_RANGES_PER_THREAD` rangos de filas por
+  hilo). `GraphModel.load(path, accel=None)` o `$WSBUILDER_ACCEL`
   (`ACCEL_BACKENDS`: `auto`, `native`, `process`, `python`). `auto` prueba
   `native` y cae a `python`; `process` (pool con `multiprocessing.shared_memory`)
   solo si se pide, porque con spawn/forkserver los workers reimportan el script

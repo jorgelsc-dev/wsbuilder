@@ -455,6 +455,53 @@ detiene con `finish_reason="length"` al llegar al limite.
   almacen](#modelos-de-grafo-en-el-almacen)). Un GGUF del almacen se ejecuta tal
   cual; un safetensors suelto lanza `NotImplementedError`.
 
+### Reutilizar la cache entre turnos
+
+En un chat, el system prompt y el historial se repiten en cada turno. Con
+`cache=` (una `new_cache()` del mismo modelo) `generate`, `stream`, `chat` y
+`stream_chat` reutilizan las posiciones en las que el prompt empieza igual que
+lo que ya hay en la cache y solo calculan el resto:
+
+```python
+from wsbuilder.graph import GraphModel
+
+model = GraphModel.load("qwen3/model.json")
+cache = model.new_cache()              # una cache por conversacion
+messages = [{"role": "user", "content": "Hola"}]
+answer = model.chat(messages, system="Responde breve", cache=cache)
+messages += [{"role": "assistant", "content": answer},
+             {"role": "user", "content": "Y en una frase?"}]
+model.chat(messages, system="Responde breve", cache=cache)  # system + turno 1 ya estan
+```
+
+- Las claves y valores de una posicion solo dependen de los tokens anteriores,
+  asi que el resultado es identico bit a bit a procesar el prompt desde cero
+  (tambien con `temperature > 0` y `seed`).
+- `GraphCache.tokens` guarda los ids de cada posicion (`len(tokens) ==
+  length`), `common_prefix(ids)` cuenta los que coinciden y `truncate(n)`
+  descarta las posiciones `>= n`. Si el prompt diverge, la cache se recorta en
+  ese punto; el ultimo token del prompt siempre se calcula (sus logits eligen
+  el primer token de la respuesta). Al terminar, la cache guarda el prompt y la
+  respuesta salvo su ultimo token, para el turno siguiente.
+- Los tokens reutilizados no cambian el limite: prompt + respuesta siguen sin
+  superar `max_context`.
+- Una cache pertenece a una conversacion y a un modelo: la de otro modelo, o
+  con otras capas de atencion, lanza `ValueError` (otro objeto, `TypeError`).
+  No es segura entre hilos: no la uses desde dos hilos a la vez.
+- Si un paso falla a mitad (token invalido, error del backend) o cierras el
+  generador antes de terminar, la cache queda coherente con `tokens` y se
+  puede seguir usando. Un prompt con ids invalidos no la toca.
+- `GraphBackend` y `LanguageModel.from_graph(...).chat(messages, cache=...)`
+  pasan `cache` al modelo; `model._pieces(..., cache=)` deja en
+  `state["cached_tokens"]` cuantos tokens se reutilizaron.
+
+`python benchmarks/graph_llm.py MODELO [--accel native] [--decode 16]
+[--turns 2] [--max-context N] [--json out.json]` mide la carga, el prefill, el
+primer token y la decodificacion de un chat fijo en espanol, y con `--turns 2`
+o mas el primer token de los turnos siguientes con `cache=` frente a desde cero.
+`--src RUTA` elige el codigo de wsbuilder que se mide (por defecto el `src`
+junto al script); con el `src` de otro checkout se mide el "antes".
+
 ### Aceleracion
 
 Los productos matriz-vector y la atencion se ejecutan en un *backend* de
@@ -546,8 +593,12 @@ Un bloque completo del tamano de Qwen3-0.6B (normas, RoPE, atencion y
 residuales incluidos, que siguen en Python salvo la atencion) tarda 4-6 ms con
 `native` entre 16 y 256 tokens de contexto, de modo que Qwen3-0.6B queda en
 **~0,13-0,2 s por token** (5-7 tokens/s); con `process` unos 2-4 s y con
-`python` unos 8-10 s. El prompt se procesa token a token con las mismas
-matrices preparadas. Los hilos solo compensan en matrices grandes: cada hilo
+`python` unos 8-10 s. El prompt se procesa por lotes de `PREFILL_BATCH` (32)
+tokens: cada `linear` hace un `matmul` que lee y decodifica cada fila una vez
+para todo el lote, con los mismos resultados bit a bit que token a token
+(Qwen3-0.6B Q8_0: de ~5 a ~13 tokens de prompt/s; Qwen3-4B Q4_K_M: de ~0,5 a
+~1,6); el resto de ops (normas, RoPE, SiLU) sigue en Python por token. Los
+hilos solo compensan en matrices grandes: cada hilo
 recibe al menos 2^18 multiplicaciones-suma (`NATIVE_CHUNK_MACS`); `process`
 deja en el proceso principal las matrices de menos de 2^18 (`PROCESS_MIN_MACS`),
 donde la comunicacion costaria mas que el calculo, y escala poco (4-6x con 12

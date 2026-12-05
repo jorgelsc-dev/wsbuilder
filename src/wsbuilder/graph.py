@@ -85,6 +85,9 @@ DEFAULT_MAX_CONTEXT = 4096
 MAX_EXPERTS = 1024
 DEFAULT_GENERATION = {"max_tokens": 256, "temperature": 0.8, "top_k": None, "top_p": None,
                       "repeat_penalty": None}
+#: Prompt tokens computed together: each matrix is read once per batch
+#: (``AccelBackend.matmul``); the batch's intermediate values stay in memory.
+PREFILL_BATCH = 32
 _GENERATION_KEYS = ("max_tokens", "temperature", "top_k", "top_p", "repeat_penalty")
 _REPEAT_WINDOW = 64
 _MAX_SPEC_BYTES = 16 * 1024 * 1024
@@ -353,14 +356,67 @@ def _rope_frequencies(theta, rotary_dim, scaling, freq_factors, where):
 
 
 class GraphCache:
-    """The key/value cache of one sequence: create it with :meth:`GraphModel.new_cache`."""
+    """The key/value cache of one sequence: create it with :meth:`GraphModel.new_cache`.
 
-    def __init__(self, slots):
+    ``length`` counts the positions held and ``tokens`` lists their ids, in
+    order. The keys and values of a position depend only on the tokens up to
+    it, so a later call whose prompt starts with the same ids can keep those
+    positions (:meth:`common_prefix`, :meth:`truncate`) instead of computing
+    them again: pass the cache as ``cache=`` to :meth:`GraphModel.generate`,
+    :meth:`~GraphModel.stream`, :meth:`~GraphModel.chat` or
+    :meth:`~GraphModel.stream_chat`. A cache belongs to one sequence (one
+    conversation) and is not thread safe: never use it from two threads at once.
+    """
+
+    def __init__(self, slots, head_dims=None):
+        slots = list(slots)
         # One (keys, values) pair per attention op, each with an array("d") per
         # KV head holding head_dim values per position: exact like the floats.
         self.slots = [([array.array("d") for _ in range(heads)],
                        [array.array("d") for _ in range(heads)]) for heads in slots]
+        if head_dims is not None:
+            head_dims = list(head_dims)
+            if len(head_dims) != len(slots):
+                raise ValueError("head_dims needs one value per slot")
+        self.head_dims = head_dims
         self.length = 0
+        self.tokens = []
+        self._owner = None
+
+    def common_prefix(self, token_ids):
+        """How many leading ids of ``token_ids`` equal the cached tokens."""
+        count = 0
+        for cached, token in zip(self.tokens, token_ids):
+            if cached != token:
+                break
+            count += 1
+        return count
+
+    def truncate(self, length):
+        """Keep only the first ``length`` positions (``0 <= length <= self.length``)."""
+        if type(length) is not int or not 0 <= length <= self.length:
+            raise ValueError(f"length must be an integer from 0 to {self.length}")
+        self._trim(length)
+
+    def _trim(self, length, head_dims=None):
+        # Also repairs a step that failed half way: every slot goes back to
+        # exactly ``length`` positions, whatever it had appended. That needs
+        # the head sizes (``self.head_dims`` or the model's); without them the
+        # width is inferred, which is only right for a consistent cache.
+        head_dims = self.head_dims if self.head_dims is not None else head_dims
+        for index, (keys, values) in enumerate(self.slots):
+            for arrays in (keys, values):
+                for row in arrays:
+                    if head_dims is not None:
+                        width = head_dims[index]
+                    else:
+                        width = len(row) // self.length if self.length else 0
+                    del row[length * width:]
+        del self.tokens[length:]
+        self.length = length
+
+    def _layout(self):
+        return [len(keys) for keys, _values in self.slots], self.head_dims
 
 
 class _Context:
@@ -420,6 +476,7 @@ class _Compiler:
     def __init__(self, weights):
         self.weights = weights
         self.attention_heads = []  # KV heads of each attention op, in order
+        self.attention_dims = []  # and their head_dim
         self._ropes = {}
 
     # -- helpers ---------------------------------------------------------
@@ -566,10 +623,17 @@ class _Compiler:
         bias = (None if bias_name is None else self.weights.backend.prepare_vector(
             self.weights.vector(bias_name, where, rows_count)))
         matvec = self.weights.backend.matvec
+        matmul = self.weights.backend.matmul
         sizes[out] = rows_count
 
         def run(env, _ctx):
             env[out] = matvec(matrix, env[source], bias)
+
+        def run_batch(envs):
+            for env, result in zip(envs, matmul(matrix, [env[source] for env in envs], bias)):
+                env[out] = result
+        # GraphModel._prefill runs the op once for the tokens of a batch.
+        run.batch = run_batch
         return run
 
     def _binary(function):
@@ -715,6 +779,7 @@ class _Compiler:
             softcap = _number(softcap, where, "logit_softcap", positive=True)
         slot = len(self.attention_heads)
         self.attention_heads.append(kv_heads)
+        self.attention_dims.append(head_dim)
         attend = self.weights.backend.attend
         sizes[out] = heads * head_dim
 
@@ -1136,6 +1201,7 @@ class GraphModel:
         self.reader = reader
         self.defaults = dict(DEFAULT_GENERATION)
         self.defaults.update(spec.get("generation") or {})
+        self._cache_key = object()  # marks the caches of this model
         self._compile(spec["graph"])
         context = self.config.get("context_length") or DEFAULT_MAX_CONTEXT
         if max_context is None:
@@ -1234,6 +1300,7 @@ class GraphModel:
             raise GraphFormatError("graph.head must produce the value 'logits'")
         self.logits_size = sizes["logits"]
         self._attention_heads = list(compiler.attention_heads)
+        self._attention_dims = list(compiler.attention_dims)
         # Tied embeddings: the head already stored the matrix; reuse its rows.
         self._embed_matrix = compiler.weights.matrices.get(embed_name)
         self._embed_tensor = self.reader.tensor(embed_name)
@@ -1262,13 +1329,29 @@ class GraphModel:
     # -- computation -----------------------------------------------------
 
     def new_cache(self):
-        """An empty :class:`GraphCache` for one sequence."""
-        return GraphCache(self._attention_heads)
+        """An empty :class:`GraphCache` for one sequence of this model."""
+        cache = GraphCache(self._attention_heads, self._attention_dims)
+        cache._owner = self._cache_key
+        return cache
 
-    def _embedding(self, token_id):
+    def _check_cache(self, cache):
+        if not isinstance(cache, GraphCache):
+            raise TypeError("cache must come from new_cache()")
+        if cache._owner is not None and cache._owner is not self._cache_key:
+            raise ValueError("the cache belongs to another model")
+        heads, dims = cache._layout()
+        if heads != self._attention_heads or dims not in (None, self._attention_dims):
+            raise ValueError("the cache does not match this model's attention layers")
+        if len(cache.tokens) != cache.length:
+            raise ValueError("the cache tokens do not match its length")
+
+    def _check_token(self, token_id):
         if type(token_id) is not int or not 0 <= token_id < self.vocab_size:
             raise ValueError(f"token id {token_id!r} is outside the vocabulary "
                              f"(0..{self.vocab_size - 1})")
+
+    def _embedding(self, token_id):
+        self._check_token(token_id)
         if self._embed_matrix is not None:
             row = self._embed_matrix.row(token_id)
         else:
@@ -1288,19 +1371,66 @@ class GraphModel:
         if position >= self.max_context:
             raise ValueError(f"the sequence exceeds max_context ({self.max_context} tokens)")
         ctx = _Context(position, cache)
-        x = self._embedding(token_id)
-        for ops in self._blocks:
+        x = self._embedding(token_id)  # checks the token before touching the cache
+        try:
+            for ops in self._blocks:
+                env = {"x": x}
+                for run in ops:
+                    run(env, ctx)
+                x = env["x"]
+            cache.length += 1
+            cache.tokens.append(token_id)
+            if not want_logits:
+                return None
             env = {"x": x}
-            for run in ops:
+            for run in self._head:
                 run(env, ctx)
-            x = env["x"]
-        cache.length += 1
-        if not want_logits:
-            return None
-        env = {"x": x}
-        for run in self._head:
-            run(env, ctx)
-        return env["logits"]
+            return env["logits"]
+        except BaseException:
+            cache._trim(position, self._attention_dims)  # the step never happened
+            raise
+
+    def _prefill(self, token_ids, cache):
+        """Feed ``token_ids`` after the tokens of ``cache``, without logits.
+
+        The results equal one :meth:`_step` per token, bit for bit. Tokens go
+        :data:`PREFILL_BATCH` at a time: an op with a batched runner
+        (``linear``: one ``matmul`` reads each matrix once for the batch) runs
+        once for all of them; the other ops run token by token, in order, so
+        each attention appends its keys and values and attends to the
+        positions up to its own, as when stepping.
+        """
+        if self._closed:
+            raise ValueError("the model is closed")
+        if not isinstance(cache, GraphCache):
+            raise TypeError("cache must come from new_cache()")
+        token_ids = list(token_ids)
+        if cache.length + len(token_ids) > self.max_context:
+            raise ValueError(f"the sequence exceeds max_context ({self.max_context} tokens)")
+        for token_id in token_ids:
+            self._check_token(token_id)
+        size = max(1, PREFILL_BATCH)
+        for offset in range(0, len(token_ids), size):
+            chunk = token_ids[offset:offset + size]
+            start = cache.length
+            try:
+                contexts = [_Context(start + index, cache) for index in range(len(chunk))]
+                xs = [self._embedding(token_id) for token_id in chunk]
+                for ops in self._blocks:
+                    envs = [{"x": x} for x in xs]
+                    for run in ops:
+                        batch = getattr(run, "batch", None)
+                        if batch is not None:
+                            batch(envs)
+                        else:
+                            for env, ctx in zip(envs, contexts):
+                                run(env, ctx)
+                    xs = [env["x"] for env in envs]
+            except BaseException:
+                cache._trim(start, self._attention_dims)  # keep the finished chunks only
+                raise
+            cache.length += len(chunk)
+            cache.tokens.extend(chunk)
 
     def forward(self, token_id, position, cache):
         """Logits (a list of floats) of the token after ``token_id`` at ``position``.
@@ -1364,11 +1494,12 @@ class GraphModel:
         merged.update({key: value for key, value in options.items() if value is not None})
         return merged
 
-    def _pieces(self, prompt_ids, state, *, max_tokens=256, temperature=0.8, top_k=None,
-                top_p=None, repeat_penalty=None, stop=None, seed=None, **_ignored):
+    def _pieces(self, prompt_ids, state, *, cache=None, max_tokens=256, temperature=0.8,
+                top_k=None, top_p=None, repeat_penalty=None, stop=None, seed=None, **_ignored):
         state["finish_reason"] = "length"
         state["prompt_tokens"] = len(prompt_ids)
         state["completion_tokens"] = 0
+        state["cached_tokens"] = 0
         max_tokens = int(max_tokens)
         if max_tokens < 0:
             raise ValueError("max_tokens must not be negative")
@@ -1379,6 +1510,10 @@ class GraphModel:
                              f"{self.max_context}")
         if repeat_penalty is not None and not repeat_penalty > 0:
             raise ValueError("repeat_penalty must be positive")
+        if cache is not None:
+            self._check_cache(cache)
+            for token_id in prompt_ids:  # a bad prompt leaves the cache untouched
+                self._check_token(token_id)
         stops = [stop] if isinstance(stop, str) else [text for text in (stop or ()) if text]
         holdback = max((len(text) for text in stops), default=1) - 1
         temperature = float(temperature)
@@ -1386,9 +1521,16 @@ class GraphModel:
         decoder = (self.tokenizer.stream_decoder() if self.tokenizer is not None else None)
         if max_tokens == 0:
             return
-        cache = self.new_cache()
-        for position, token in enumerate(prompt_ids[:-1]):
-            self._step(token, position, cache, False)
+        if cache is None:
+            cache = self.new_cache()
+            reused = 0
+        else:
+            # Keep the positions shared with the cached tokens; the last prompt
+            # token always runs, since its logits pick the first answer token.
+            reused = min(cache.common_prefix(prompt_ids), len(prompt_ids) - 1)
+            cache.truncate(reused)
+        state["cached_tokens"] = reused
+        self._prefill(prompt_ids[reused:-1], cache)
         tokens = list(prompt_ids)
         pending = ""
         for _ in range(max_tokens):
@@ -1437,7 +1579,7 @@ class GraphModel:
             if pending:
                 yield pending
 
-    def stream(self, prompt, **options):
+    def stream(self, prompt, *, cache=None, **options):
         """Yield text pieces continuing ``prompt`` (a string or token ids).
 
         Options: ``max_tokens`` (tokens), ``temperature`` (0 = greedy),
@@ -1445,21 +1587,34 @@ class GraphModel:
         ``seed``. Defaults come from ``generation`` in ``model.json``.
         Generation ends at an end-of-sequence token, at ``max_tokens``, at
         ``max_context`` or before a ``stop`` string.
+
+        ``cache`` (a :meth:`new_cache` of this model) carries the key/value
+        cache from one call to the next: the positions where the prompt
+        starts like the cached tokens are reused, the rest is dropped, and the
+        prompt and answer stay in it for the next call (all but the last
+        answer token, which runs on the next call). The text is the same as
+        without it, bit for bit. Use one cache per conversation and never
+        from two threads at once.
         """
-        return self._pieces(self.encode(prompt), {}, **self._options(options))
+        return self._pieces(self.encode(prompt), {}, **self._options(options), cache=cache)
 
-    def generate(self, prompt, **options):
+    def generate(self, prompt, *, cache=None, **options):
         """The text continuing ``prompt`` (see :meth:`stream` for the options)."""
-        return "".join(self.stream(prompt, **options))
+        return "".join(self.stream(prompt, cache=cache, **options))
 
-    def stream_chat(self, messages, *, enable_thinking=True, system=None, **options):
-        """Yield the assistant's answer to ``messages`` piece by piece."""
+    def stream_chat(self, messages, *, enable_thinking=True, system=None, cache=None,
+                    **options):
+        """Yield the assistant's answer to ``messages`` piece by piece.
+
+        With ``cache`` (see :meth:`stream`), the system prompt and the turns
+        already in it are not computed again.
+        """
         ids = self.encode_chat(messages, enable_thinking=enable_thinking, system=system)
-        return self._pieces(ids, {}, **self._options(options))
+        return self._pieces(ids, {}, **self._options(options), cache=cache)
 
-    def chat(self, messages, **options):
+    def chat(self, messages, *, cache=None, **options):
         """The assistant's answer to ``messages`` (see :meth:`stream_chat`)."""
-        return "".join(self.stream_chat(messages, **options))
+        return "".join(self.stream_chat(messages, cache=cache, **options))
 
     def close(self):
         """Close the weights file and free the matrices and the backend's pools and
@@ -1489,7 +1644,8 @@ class GraphBackend:
     ``model`` is a ``GraphModel`` or the path of a ``model.json`` (or its
     directory). ``defaults`` are generation options for calls that do not
     give them. ``usage`` counts real tokens. Chat calls accept
-    ``enable_thinking`` and ``system``.
+    ``enable_thinking`` and ``system``. A ``cache`` (see
+    :meth:`GraphModel.stream`) goes per call, never in ``defaults``.
     """
 
     name = "wsbuilder-graph"
@@ -1499,6 +1655,9 @@ class GraphBackend:
             model = GraphModel.load(model)
         if not isinstance(model, GraphModel):
             raise TypeError("model must be a GraphModel or the path of a model.json")
+        if "cache" in defaults:
+            # One cache shared by every call (and HTTP thread) would mix them.
+            raise ValueError("a GraphCache is per conversation: pass cache= per call")
         self.model = model
         self.defaults = dict(defaults)
 
@@ -1509,7 +1668,7 @@ class GraphBackend:
 
     def _run(self, ids, options, stream):
         state = {}
-        pieces = self.model._pieces(ids, state, **options)
+        pieces = self.model._pieces(ids, state, **options)  # ``cache`` passes through
         if stream:
             return pieces
         text = "".join(pieces)
