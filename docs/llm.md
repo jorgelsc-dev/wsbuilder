@@ -555,8 +555,25 @@ model = GraphModel.load("qwen3-graph", accel=backend)  # el llamador cierra back
 compilar Python (`sysconfig`), o de `cc`, `gcc` o `clang`, y se ejecuta sin
 shell, con lista de argumentos, tiempo limite y flags `-O3 -ffp-contract=off
 -fPIC -shared`: sin `-march=native` (la cache se puede copiar a otra CPU), sin
-`-ffast-math` ni FMA (cambiarian los resultados segun la plataforma). La
-biblioteca se guarda en `$WSBUILDER_CACHE/accel` (por defecto
+`-ffast-math` ni FMA (cambiarian los resultados segun la plataforma).
+
+**SIMD.** Con GCC 5 o posterior o Clang en x86-64, el mismo `.c` trae variantes AVX2 de los
+productos (atributos `target`, sin FMA), y la biblioteca las elige al cargarse
+si la CPU y el sistema soportan AVX2 y F16C; en otras CPUs o compiladores usa
+el codigo escalar. Las variantes AVX2 hacen las mismas operaciones float y
+double en el mismo orden (las ocho sumas parciales son los carriles de dos
+registros de 4 doubles), asi que los resultados son identicos bit a bit a los
+escalares. Un producto matriz-vector Q8_0, Q4_K o Q6_K va 3-4 veces mas rapido
+en un nucleo, y Qwen3-0.6B Q8_0 decodifica unas 3 veces mas rapido con un hilo
+(de 2,3 a 7,3 tokens/s en un i7-1355U); con todos los hilos la mejora es menor
+(limitada por la memoria).
+Para forzar el codigo escalar: `NativeAccel(simd="none")` o
+`WSBUILDER_ACCEL_SIMD=none` (`auto` por defecto). Pedir `avx2` donde no esta
+disponible lanza `AccelError`; con `accel="auto"` eso hace caer al backend
+`python` con un aviso, no al `native` escalar, asi que en esas CPUs deja
+`auto`. `backend.describe()["simd"]` indica el nivel activo.
+
+La biblioteca se guarda en `$WSBUILDER_CACHE/accel` (por defecto
 `~/.cache/wsbuilder/accel`):
 
 - El directorio y los padres que falten se crean con modo 0700. Se rechaza si

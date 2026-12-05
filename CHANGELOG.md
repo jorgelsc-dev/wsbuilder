@@ -163,6 +163,16 @@ next pull request moves those entries under the new version heading.
 - `wsbuilder.proxyi` is now a package (`_common`, `stats`, `routing`, `core`);
   every name is still importable from `wsbuilder.proxyi` (#78).
 - The IA and LLM modules are documented as experimental (#79).
+- The native accelerator runs AVX2 kernels (`wsb_matvec` and `wsb_matmul`,
+  kernel ABI 4) on x86-64 CPUs with AVX2 and F16C when built with GCC 5+ or Clang,
+  chosen at run time; other CPUs and compilers use the scalar C code. They
+  make the same float and double operations in the same order, without fused
+  multiply-add, so the results stay bit-identical to the scalar kernels. A
+  Q8_0 or Q4_K matrix-vector product runs about 3-4x faster on one core, and
+  Qwen3-0.6B Q8_0 decodes about 3x faster on one thread (2.3 to 7.3 tokens/s
+  on an i7-1355U); with all threads the gain is smaller (memory-bound).
+  `NativeAccel(simd="none")` or `WSBUILDER_ACCEL_SIMD=none` forces the scalar
+  kernels; `describe()` reports the level in use.
 
 ### Fixed
 

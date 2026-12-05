@@ -772,5 +772,200 @@ class TestPackaging(unittest.TestCase):
         self.assertTrue(accel._kernel_source().startswith(b"/*"))
 
 
+
+# -- SIMD kernels -------------------------------------------------------------
+
+
+class _RawTensor:
+    """A tensor in its file layout, as the native backend reads it."""
+
+    encoding = "raw"
+
+    def __init__(self, dtype, data):
+        self.dtype = dtype
+        self.data = data
+
+    def raw_chunks(self):
+        yield self.data
+
+
+def raw_values(dtype, count, rng):
+    """``count`` random weights of a plain dtype, as file bytes."""
+    values = [rng.uniform(-2.0, 2.0) for _ in range(count)]
+    if dtype == "BF16":  # the high half of each float32
+        return b"".join(struct.pack("<f", value)[2:] for value in values)
+    code = {"F32": "f", "F64": "d", "F16": "e"}[dtype]
+    return struct.pack(f"<{count}{code}", *values)
+
+
+def ordered_dot(weights, x, dtype):
+    """The native kernels' sum: eight partial sums (value j in sum j % 8,
+    the tail of a row in sum 0), Q4_0 in its block order, then a fixed tree."""
+    acc = [0.0] * 8
+    if dtype == "Q4_0":
+        for block in range(0, len(weights), 32):
+            for k in range(16):
+                j = block + k
+                acc[k & 7] += weights[j] * x[j]
+                acc[k & 7] += weights[j + 16] * x[j + 16]
+    else:
+        whole = len(weights) - len(weights) % 8
+        for j in range(whole):
+            acc[j & 7] += weights[j] * x[j]
+        for j in range(whole, len(weights)):
+            acc[0] += weights[j] * x[j]
+    return ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
+
+
+def simd_cases():
+    """(dtype, rows, cols, bytes) for every dtype of the runtime and several shapes."""
+    rng = random.Random(41)
+    cases = []
+    for dtype in ("F32", "F64", "F16", "BF16"):
+        for rows, cols in ((1, 1), (3, 7), (2, 8), (4, 13), (5, 69)):
+            cases.append((dtype, rows, cols, raw_values(dtype, rows * cols, rng)))
+    for dtype in RUNTIME_TYPES:
+        block = accel.DEQUANTIZED_TYPES[dtype][0]
+        for rows, blocks in ((1, 1), (5, 3)):
+            data = random_blocks(dtype, rows * blocks, rng)
+            cases.append((dtype, rows, blocks * block, data))
+    return cases
+
+
+@unittest.skipUnless(HAS_COMPILER, "no C compiler")
+class TestNativeSimd(unittest.TestCase):
+    """Every SIMD level gives the scalar kernels' results, bit for bit."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = simd_cases()
+
+    def backend(self, simd, **options):
+        try:
+            backend = accel.NativeAccel(simd=simd, **options)
+        except accel.AccelError as exc:
+            self.skipTest(f"no {simd} kernels: {exc}")
+        self.addCleanup(backend.close)
+        return backend
+
+    def check_exact(self, backend):
+        rng = random.Random(7)
+        for dtype, rows, cols, data in self.cases:
+            with self.subTest(dtype=dtype, rows=rows, cols=cols):
+                matrix = backend.prepare_matrix(rows, cols, _RawTensor(dtype, data))
+                self.assertEqual(matrix.dtype, dtype)
+                weights = accel._convert(dtype, memoryview(data), rows * cols).tolist()
+                xs = [[rng.uniform(-1.0, 1.0) for _ in range(cols)] for _ in range(9)]
+                bias = [rng.uniform(-1.0, 1.0) for _ in range(rows)]
+                expected = [[ordered_dot(weights[r * cols:(r + 1) * cols], x, dtype)
+                             for r in range(rows)] for x in xs]
+                with_bias = [[value + b for value, b in zip(row, bias)] for row in expected]
+                for x, plain, biased in zip(xs, expected, with_bias):
+                    self.assertEqual(backend.matvec(matrix, x), plain)
+                    self.assertEqual(backend.matvec(matrix, x, bias), biased)
+                for count in (1, 3, 4, 6, 9):  # whole groups of 4 and the rest
+                    self.assertEqual(backend.matmul(matrix, xs[:count], bias),
+                                     with_bias[:count])
+                self.assertEqual(backend.matmul(matrix, xs), expected)
+
+    def test_scalar_kernels_are_exact(self):
+        backend = self.backend("none", threads=1)
+        self.assertEqual(backend.describe()["simd"], "none")
+        self.check_exact(backend)
+
+    def test_avx2_kernels_are_exact(self):
+        backend = self.backend("avx2", threads=1)
+        self.assertEqual(backend.describe()["simd"], "avx2")
+        self.check_exact(backend)
+
+    def test_avx2_threaded_rows_are_exact(self):
+        backend = self.backend("avx2", threads=3, chunk_macs=1)
+        self.check_exact(backend)
+
+    def test_levels_agree_on_larger_matrices(self):
+        scalar = self.backend("none", threads=1)
+        auto = self.backend("auto", threads=1)
+        if auto.simd == "none":
+            self.skipTest("the CPU has no SIMD kernels")
+        rng = random.Random(5)
+        rows, cols = 7, 1024
+        for dtype in ("F32", "F64", "F16", "BF16") + RUNTIME_TYPES:
+            with self.subTest(dtype=dtype):
+                if dtype in accel.DEQUANTIZED_TYPES:
+                    count = rows * cols // accel.DEQUANTIZED_TYPES[dtype][0]
+                    data = random_blocks(dtype, count, rng)
+                else:
+                    data = raw_values(dtype, rows * cols, rng)
+                tensor = _RawTensor(dtype, data)
+                a = scalar.prepare_matrix(rows, cols, tensor)
+                b = auto.prepare_matrix(rows, cols, tensor)
+                xs = [[rng.uniform(-1.0, 1.0) for _ in range(cols)] for _ in range(5)]
+                self.assertEqual(scalar.matvec(a, xs[0]), auto.matvec(b, xs[0]))
+                self.assertEqual(scalar.matmul(a, xs), auto.matmul(b, xs))
+
+    def test_half_floats_special_values(self):
+        # Subnormals, signed zeros, the largest values and infinities: the
+        # AVX2 conversion (F16C, bit shifts) gives the scalar table's values.
+        # One row per value, repeated over 8 + 1 columns (vector and tail).
+        scalar = self.backend("none", threads=1)
+        auto = self.backend("auto", threads=1)
+        if auto.simd == "none":
+            self.skipTest("the CPU has no SIMD kernels")
+        cases = {
+            "F16": (0x0001, 0x03FF, 0x8001, 0x83FF, 0x0000, 0x8000, 0x7BFF, 0xFBFF, 0x0400,
+                    0x7C00, 0xFC00, 0x3C00, 0x3555, 0xC000, 0x0200, 0x8200, 0x1234),
+            "BF16": (0x0001, 0x007F, 0x8001, 0x807F, 0x0000, 0x8000, 0x7F7F, 0xFF7F, 0x0080,
+                     0x7F80, 0xFF80, 0x3F80, 0x3EAB, 0xC000, 0x0040, 0x8040, 0x1234),
+        }
+        cols = 9
+        for dtype, halves in cases.items():
+            rows = len(halves)
+            data = struct.pack(f"<{rows * cols}H", *(h for h in halves for _ in range(cols)))
+            weights = accel._convert(dtype, memoryview(data), rows * cols).tolist()
+            a = scalar.prepare_matrix(rows, cols, _RawTensor(dtype, data))
+            b = auto.prepare_matrix(rows, cols, _RawTensor(dtype, data))
+            # One sign per vector: no inf - inf, so no NaN in the sums.
+            for x in ([1.0] * cols, [-0.75, -2.0, -1e-300, -3.5, -0.5, -1.0, -1.0, -7.0, -1e300]):
+                expected = [ordered_dot(weights[r * cols:(r + 1) * cols], x, dtype)
+                            for r in range(rows)]
+                bits = struct.pack(f"<{rows}d", *expected)
+                for name, result in (("matvec", auto.matvec(b, x)),
+                                     ("matmul", auto.matmul(b, [x] * 5)[4]),
+                                     ("scalar", scalar.matvec(a, x))):
+                    with self.subTest(dtype=dtype, x=x[0], result=name):
+                        # Bit patterns: the signs of zeros and infinities too.
+                        self.assertEqual(struct.pack(f"<{rows}d", *result), bits)
+
+    def test_level_selection(self):
+        backend = self.backend("none", threads=1)
+        with mock.patch.dict(os.environ, {accel.ENV_SIMD: "NONE"}):
+            self.assertEqual(self.backend(None, threads=1).simd, "none")
+        with mock.patch.dict(os.environ, {accel.ENV_SIMD: "fast"}):
+            with self.assertRaises(ValueError):
+                accel.NativeAccel(threads=1)
+        for bad in ("sse", 1):
+            with self.assertRaises(ValueError):
+                accel.NativeAccel(simd=bad)
+        self.assertIn(self.backend("auto", threads=1).simd, ("none", "avx2"))
+        self.assertIn("simd", accel.describe())
+        self.assertIn("avx2", accel.SIMD_LEVELS)
+        # A CPU without AVX2: auto falls back to scalar, avx2 is refused.
+        no_simd = mock.Mock(wsb_simd_level=mock.Mock(return_value=0))
+        self.assertEqual(accel._simd_level(no_simd, "auto"), "none")
+        self.assertEqual(accel._simd_level(no_simd, "none"), "none")
+        with self.assertRaises(accel.AccelError):
+            accel._simd_level(no_simd, "avx2")
+        # The kernels refuse a level the CPU does not run.
+        matrix = backend.prepare_matrix(1, 8, [[1.0] * 8])
+        x = array.array("d", [1.0] * 8)
+        out = array.array("d", [0.0])
+        kernel = backend._matvec.func
+        self.assertEqual(kernel(99, matrix.code, matrix.address, x.buffer_info()[0], None,
+                                out.buffer_info()[0], 1, 8, 0, 1), -1)
+        self.assertEqual(kernel(0, matrix.code, matrix.address, x.buffer_info()[0], None,
+                                out.buffer_info()[0], 1, 8, 0, 1), 0)
+        self.assertEqual(out[0], 8.0)
+
+
 if __name__ == "__main__":
     unittest.main()

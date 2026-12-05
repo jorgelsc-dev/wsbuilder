@@ -14,7 +14,10 @@ this repository and using only the standard library:
   split by rows over a thread pool (ctypes releases the GIL). A batch of
   vectors (``matmul``: the prompt of a graph model) decodes each row once
   for all of them, with the same additions as one product per vector.
-  Attention runs in C too.
+  Attention runs in C too. On x86-64 CPUs with AVX2 and F16C, built with GCC
+  or Clang, the products use AVX2 kernels with the same operations in the
+  same order, so the results are bit-identical to the scalar kernels;
+  ``simd="none"`` (or ``$WSBUILDER_ACCEL_SIMD=none``) forces the scalar code.
 * ``process``: no compiler needed. Large matrices live in
   :mod:`multiprocessing.shared_memory` and a pool of processes computes row
   ranges with the Python reference loop, so the results are the same as
@@ -38,6 +41,7 @@ older versions stay in the directory until it is deleted.
 
 import array
 import ctypes
+import functools
 import hashlib
 import json
 import math
@@ -74,12 +78,17 @@ __all__ = [
     "NativeAccel",
     "ProcessAccel",
     "PythonAccel",
+    "SIMD_LEVELS",
     "create_backend",
     "describe",
 ]
 
 ACCEL_BACKENDS = ("auto", "native", "process", "python")
 ENV_ACCEL = "WSBUILDER_ACCEL"
+ENV_SIMD = "WSBUILDER_ACCEL_SIMD"
+#: SIMD kernels of the native backend: ``auto`` (the best the CPU runs),
+#: ``avx2`` (an error without it) or ``none`` (scalar C).
+SIMD_LEVELS = ("auto", "avx2", "none")
 ENV_CACHE = "WSBUILDER_CACHE"
 KERNEL_SOURCE = "_accel_kernels.c"
 #: Compiler flags. No -march=native (the cache may be copied to another CPU),
@@ -97,7 +106,8 @@ MATMUL_RANGES_PER_THREAD = 4
 #: Matrices with fewer multiply-adds stay in the parent process.
 PROCESS_MIN_MACS = 1 << 18
 MAX_THREADS = 32
-_ABI_VERSION = 3
+_ABI_VERSION = 4
+_SIMD_CODES = {"none": 0, "avx2": 1}
 _DTYPE_CODES = {"F32": 0, "F64": 1, "F16": 2, "BF16": 3, "Q8_0": 4, "Q4_0": 5, "Q4_1": 6,
                 "Q5_0": 7, "Q5_1": 8, "Q2_K": 9, "Q3_K": 10, "Q4_K": 11, "Q5_K": 12,
                 "Q6_K": 13}
@@ -407,20 +417,27 @@ class NativeAccel(AccelBackend):
 
     ``threads`` (default: the CPU count, at most 32) split large matrices by
     rows, one range per ``chunk_macs`` multiply-adds at most. ``compiler`` overrides
-    ``$CC``; ``cache_dir`` the cache directory. Raises :class:`AccelError`
-    when the library cannot be built or loaded.
+    ``$CC``; ``cache_dir`` the cache directory. ``simd`` (default
+    ``$WSBUILDER_ACCEL_SIMD`` or ``auto``) picks the kernels, one of
+    :data:`SIMD_LEVELS`; all give the same results. Raises :class:`AccelError`
+    when the library cannot be built or loaded, or ``avx2`` is not available
+    (so :func:`create_backend` with ``auto`` then falls back to ``python``:
+    leave ``simd`` at ``auto`` to get the scalar kernels on such CPUs).
     """
 
     name = "native"
 
     def __init__(self, *, threads=None, cache_dir=None, compiler=None,
-                 chunk_macs=NATIVE_CHUNK_MACS):
+                 chunk_macs=NATIVE_CHUNK_MACS, simd=None):
         self.threads = _thread_count(threads)
         self.chunk_macs = max(1, int(chunk_macs))
+        requested = _requested_simd(simd)
         library, self.library_path, self.compiled = load_native_library(
             cache_dir=cache_dir, compiler=compiler)
-        self._matvec = library.wsb_matvec
-        self._matmul = library.wsb_matmul
+        self.simd = _simd_level(library, requested)
+        code = _SIMD_CODES[self.simd]
+        self._matvec = functools.partial(library.wsb_matvec, code)
+        self._matmul = functools.partial(library.wsb_matmul, code)
         self._attend = library.wsb_attend
         self._pool = None
         self._pool_lock = threading.Lock()
@@ -543,8 +560,8 @@ class NativeAccel(AccelBackend):
         return out.tolist()
 
     def describe(self):
-        return {"name": self.name, "threads": self.threads, "library": self.library_path,
-                "compiled_now": self.compiled}
+        return {"name": self.name, "threads": self.threads, "simd": self.simd,
+                "library": self.library_path, "compiled_now": self.compiled}
 
     def close(self):
         with self._pool_lock:
@@ -981,13 +998,15 @@ def _open_library(path):
     library.wsb_init.restype = None
     library.wsb_init.argtypes = []
     library.wsb_init()
+    library.wsb_simd_level.restype = ctypes.c_int
+    library.wsb_simd_level.argtypes = []
     pointer, int64 = ctypes.c_void_p, ctypes.c_int64
     library.wsb_matvec.restype = ctypes.c_int
-    library.wsb_matvec.argtypes = [ctypes.c_int, pointer, pointer, pointer, pointer,
-                                   int64, int64, int64, int64]
+    library.wsb_matvec.argtypes = [ctypes.c_int, ctypes.c_int, pointer, pointer, pointer,
+                                   pointer, int64, int64, int64, int64]
     library.wsb_matmul.restype = ctypes.c_int
-    library.wsb_matmul.argtypes = [ctypes.c_int, pointer, pointer, int64, pointer, pointer,
-                                   int64, int64, int64, int64]
+    library.wsb_matmul.argtypes = [ctypes.c_int, ctypes.c_int, pointer, pointer, int64, pointer,
+                                   pointer, int64, int64, int64, int64]
     library.wsb_attend.restype = ctypes.c_int
     library.wsb_attend.argtypes = [pointer, pointer, pointer, pointer, pointer, int64, int64,
                                    int64, int64, ctypes.c_double, ctypes.c_double]
@@ -1031,6 +1050,25 @@ def load_native_library(*, cache_dir=None, compiler=None):
             os.close(lock)  # releases the lock
         _LIBRARIES[(directory, key)] = (library, path)
         return library, path, compiled
+
+
+def _requested_simd(simd):
+    if simd is None:
+        simd = os.environ.get(ENV_SIMD) or "auto"
+    if not isinstance(simd, str) or simd.strip().lower() not in SIMD_LEVELS:
+        raise ValueError(f"simd must be one of {', '.join(SIMD_LEVELS)}, not {simd!r}")
+    return simd.strip().lower()
+
+
+def _simd_level(library, requested):
+    """The SIMD level name to run: ``requested`` resolved against the CPU."""
+    supported = "avx2" if library.wsb_simd_level() >= _SIMD_CODES["avx2"] else "none"
+    if requested == "auto":
+        return supported
+    if requested == "avx2" and supported != "avx2":
+        raise AccelError("the AVX2 kernels need an x86-64 CPU with AVX2 and F16C and GCC 5+ "
+                         "or Clang")
+    return requested
 
 
 # -- selection -------------------------------------------------------------
@@ -1081,5 +1119,6 @@ def describe(cache_dir=None, compiler=None):
                             f"wsbaccel-{_library_key(_kernel_source(), command)[:40]}.so")
         cached = path if os.path.exists(path) else None
     return {"requested": os.environ.get(ENV_ACCEL) or "auto", "backends": ACCEL_BACKENDS,
+            "simd": os.environ.get(ENV_SIMD) or "auto",
             "cpu_count": os.cpu_count() or 1, "compiler": command, "cache_dir": directory,
             "cached_library": cached}
