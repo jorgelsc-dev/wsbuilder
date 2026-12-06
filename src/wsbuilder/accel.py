@@ -9,9 +9,11 @@ this repository and using only the standard library:
   demand with the system C compiler (``$CC``, the compiler Python was built
   with, ``cc``, ``gcc`` or ``clang``) and called through :mod:`ctypes`. The
   matrices keep their file dtype (F32, F64, F16, BF16, the ggml blocks Q8_0,
-  Q4_0, Q4_1, Q5_0, Q5_1 or the K-quants Q2_K to Q6_K) in one contiguous
-  buffer and products accumulate in double. One ctypes call (which releases
-  the GIL) runs a product on a thread pool written in C: the calling thread
+  Q4_0, Q4_1, Q5_0, Q5_1 or the K-quants Q2_K to Q6_K) and products
+  accumulate in double. A matrix is one contiguous buffer, or, for a GGUF
+  file run directly, the bytes of the memory-mapped file used where they are
+  (no copy; a fused matrix has one part per tensor). One ctypes call
+  (which releases the GIL) runs a product on a thread pool written in C: the calling thread
   and the workers take small blocks of rows from an atomic counter, so fast
   and slow cores share the work as they can, and the results do not depend
   on the number of threads. A batch of
@@ -51,6 +53,7 @@ older versions stay in the directory until it is deleted.
 """
 
 import array
+import bisect
 import ctypes
 import hashlib
 import json
@@ -122,7 +125,7 @@ NATIVE_SPIN_NS = 20_000
 #: Matrices with fewer multiply-adds stay in the parent process.
 PROCESS_MIN_MACS = 1 << 18
 MAX_THREADS = 32
-_ABI_VERSION = 8
+_ABI_VERSION = 9
 #: ``array`` typecode of a C pointer (the KV head addresses passed to C).
 _POINTER_TYPECODE = next(code for code in "QLI" if array.array(code).itemsize
                          == ctypes.sizeof(ctypes.c_void_p))
@@ -344,30 +347,153 @@ class _RowsMatrix:
         return list(self.row_list[index])
 
 
-class _NativeMatrix:
-    """One contiguous buffer: the raw file bytes, or float32/float64 values."""
+class _PyBuffer(ctypes.Structure):
+    """``Py_buffer`` (its layout is part of the stable ABI since Python 3.11)."""
 
-    __slots__ = ("rows", "cols", "dtype", "code", "buffer", "address", "row_bytes")
+    _fields_ = [("buf", ctypes.c_void_p), ("obj", ctypes.c_void_p),
+                ("len", ctypes.c_ssize_t), ("itemsize", ctypes.c_ssize_t),
+                ("readonly", ctypes.c_int), ("ndim", ctypes.c_int),
+                ("format", ctypes.c_char_p), ("shape", ctypes.c_void_p),
+                ("strides", ctypes.c_void_p), ("suboffsets", ctypes.c_void_p),
+                ("internal", ctypes.c_void_p)]
+
+
+def _buffer_functions():
+    """``PyObject_GetBuffer`` and ``PyBuffer_Release``, or ``None`` (not CPython).
+
+    Own prototypes, so the shared ``ctypes.pythonapi`` functions keep theirs.
+    """
+    api = getattr(ctypes, "pythonapi", None)
+    if api is None:
+        return None
+    try:
+        get = ctypes.PYFUNCTYPE(ctypes.c_int, ctypes.py_object, ctypes.POINTER(_PyBuffer),
+                                ctypes.c_int)(("PyObject_GetBuffer", api))
+        release = ctypes.PYFUNCTYPE(None, ctypes.POINTER(_PyBuffer))(("PyBuffer_Release", api))
+        probe = array.array("B", b"probe")
+        with memoryview(probe) as view, view[1:].toreadonly() as part:
+            if _buffer_address(part, (get, release)) != probe.buffer_info()[0] + 1:
+                return None
+    except (AttributeError, OSError, TypeError, ValueError, BufferError):
+        return None
+    return get, release
+
+
+def _buffer_address(view, functions):
+    """The address of the bytes of ``view``, a contiguous buffer (read-only too).
+
+    The address stays valid while ``view`` is alive and not released: a view
+    of a memory map keeps the map from being closed (``BufferError``).
+    """
+    get, release = functions
+    info = _PyBuffer()
+    get(view, ctypes.byref(info), 0)  # PyBUF_SIMPLE: contiguous bytes, read-only allowed
+    try:
+        return info.buf or 0
+    finally:
+        release(ctypes.byref(info))
+
+
+_BUFFER_FUNCTIONS = []  # filled on first use: [functions or None]
+
+
+def _zero_copy_functions():
+    if not _BUFFER_FUNCTIONS:
+        _BUFFER_FUNCTIONS.append(_buffer_functions())
+    return _BUFFER_FUNCTIONS[0]
+
+
+def _release_views(views):
+    for view in views:
+        if isinstance(view, memoryview):
+            view.release()
+
+
+class _NativeMatrix:
+    """The matrix for the C kernels, in parts of whole rows (usually one).
+
+    A tensor whose bytes are in a memory-mapped file (``raw_views()``: a
+    GGUF file run directly) is used where it is, without a copy: the parts
+    are read-only views of the map, which keep it mapped while the matrix
+    lives (``mapped_bytes`` counts them), and a matrix stacked from several
+    tensors (a fused product) has one part per tensor. Other sources are
+    copied into one buffer: the raw file bytes, or float32/float64 values.
+    """
+
+    __slots__ = ("rows", "cols", "dtype", "code", "row_bytes", "buffers", "part_ends",
+                 "parts", "parts_address", "ends_address", "part_count", "address",
+                 "mapped_bytes")
 
     def __init__(self, rows, cols, source):
         self.rows = rows
         self.cols = cols
+        self.mapped_bytes = 0
         dtype = getattr(source, "dtype", None)
         if (_LITTLE and dtype in _DTYPE_CODES and getattr(source, "encoding", None) in ("base64", "raw")
                 and callable(getattr(source, "raw_chunks", None))):
-            self._from_raw(source, dtype)
+            row_bytes = self._raw_row_bytes(dtype)
+            views = None
+            functions = _zero_copy_functions()
+            if functions is not None and callable(getattr(source, "raw_views", None)):
+                views = source.raw_views()
+            if views is not None:
+                self._from_views(views, dtype, row_bytes, functions)
+            else:
+                self._from_raw(source, dtype, row_bytes)
+            self.dtype = dtype
+            self.code = _DTYPE_CODES[dtype]
+            self.row_bytes = row_bytes
         else:
             self._from_rows(source)
-        self.address = self.buffer.buffer_info()[0]
+        addresses = [buffer.buffer_info()[0] if isinstance(buffer, array.array)
+                     else _buffer_address(buffer, _zero_copy_functions())
+                     for buffer in self.buffers]
+        self.parts = array.array(_POINTER_TYPECODE, addresses)
+        self.part_ends = array.array("q", self.part_ends)
+        self.parts_address = self.parts.buffer_info()[0]
+        self.ends_address = self.part_ends.buffer_info()[0]
+        self.part_count = len(self.parts)
+        self.address = addresses[0]
 
-    def _from_raw(self, tensor, dtype):
+    def _raw_row_bytes(self, dtype):
         if dtype in DEQUANTIZED_TYPES:
             block, block_bytes = DEQUANTIZED_TYPES[dtype]
             if self.cols % block:
                 raise ValueError(f"{dtype} rows must hold a multiple of {block} values")
-            row_bytes = self.cols // block * block_bytes
-        else:
-            row_bytes = self.cols * (8 if dtype == "F64" else 4 if dtype == "F32" else 2)
+            return self.cols // block * block_bytes
+        return self.cols * (8 if dtype == "F64" else 4 if dtype == "F32" else 2)
+
+    def _from_views(self, views, dtype, row_bytes, functions):
+        """The parts straight from read-only views of whole rows (no copy, except
+        an F32/F64 part that is not aligned for its values: the kernels read
+        those as floats or doubles)."""
+        views = list(views)
+        align = 8 if dtype == "F64" else 4 if dtype == "F32" else 1
+        buffers, ends, rows = [], [], 0
+        try:
+            for index, view in enumerate(views):
+                size = view.nbytes
+                if not size or size % row_bytes:
+                    raise ValueError(f"a part of the tensor has {size} bytes, not whole rows "
+                                     f"of {row_bytes}")
+                if _buffer_address(view, functions) % align:
+                    copy = array.array("B", view)
+                    view.release()
+                    views[index] = view = copy
+                else:
+                    self.mapped_bytes += size
+                rows += size // row_bytes
+                buffers.append(view)
+                ends.append(rows)
+            if rows != self.rows:
+                raise ValueError(f"the tensor has {rows} rows of bytes, expected {self.rows}")
+        except BaseException:
+            _release_views(views)
+            raise
+        self.buffers = buffers
+        self.part_ends = ends
+
+    def _from_raw(self, tensor, dtype, row_bytes):
         total = row_bytes * self.rows
         buffer = array.array("B", [0]) * max(1, total)
         view = memoryview(buffer)
@@ -383,10 +509,8 @@ class _NativeMatrix:
             view.release()
         if position != total:
             raise ValueError("the tensor has fewer bytes than its shape")
-        self.dtype = dtype
-        self.code = _DTYPE_CODES[dtype]
-        self.buffer = buffer
-        self.row_bytes = row_bytes
+        self.buffers = [buffer]
+        self.part_ends = [self.rows]
 
     def _from_rows(self, source):
         iterator = _rows_of(source)
@@ -414,16 +538,25 @@ class _NativeMatrix:
             raise ValueError(f"the matrix has {count} rows, expected {self.rows}")
         self.dtype = "F64" if typecode == "d" else "F32"
         self.code = _DTYPE_CODES[self.dtype]
-        self.buffer = buffer
+        self.buffers = [buffer]
+        self.part_ends = [self.rows]
         self.row_bytes = self.cols * buffer.itemsize
+
+    @property
+    def nbytes(self):
+        """Bytes of the matrix (its parts together)."""
+        return self.rows * self.row_bytes
 
     def row(self, index):
         if not 0 <= index < self.rows:
             raise IndexError(f"row {index} is out of range")
-        if self.buffer.typecode != "B":
-            return self.buffer[index * self.cols:(index + 1) * self.cols].tolist()
+        part = bisect.bisect_right(self.part_ends, index)
+        buffer = self.buffers[part]
+        index -= self.part_ends[part - 1] if part else 0
+        if isinstance(buffer, array.array) and buffer.typecode != "B":
+            return buffer[index * self.cols:(index + 1) * self.cols].tolist()
         start = index * self.row_bytes
-        with memoryview(self.buffer)[start:start + self.row_bytes] as view:
+        with memoryview(buffer)[start:start + self.row_bytes] as view:
             return _convert(self.dtype, view, self.cols).tolist()
 
 
@@ -860,8 +993,9 @@ class NativeAccel(AccelBackend):
         out = array.array("d", bytes(8 * rows))
         if self.fast and matrix.dtype in DEQUANTIZED_TYPES:
             self._fast_product(pool, matrix, xs, 1, bias, out)
-        elif self._matvec(pool, self._simd_code, matrix.code, matrix.address,
-                          xs.buffer_info()[0], None if bias is None else bias.buffer_info()[0],
+        elif self._matvec(pool, self._simd_code, matrix.code, matrix.parts_address,
+                          matrix.ends_address, matrix.part_count, xs.buffer_info()[0],
+                          None if bias is None else bias.buffer_info()[0],
                           out.buffer_info()[0], rows, cols, self.chunk_macs):
             raise AccelError("the native matvec kernel refused its arguments")
         return out
@@ -892,8 +1026,8 @@ class NativeAccel(AccelBackend):
         out = array.array("d", bytes(8 * rows * count))
         if self.fast and matrix.dtype in DEQUANTIZED_TYPES:
             self._fast_product(pool, matrix, packed, count, bias, out)
-        elif self._matmul(pool, self._simd_code, matrix.code, matrix.address,
-                          packed.buffer_info()[0], count,
+        elif self._matmul(pool, self._simd_code, matrix.code, matrix.parts_address,
+                          matrix.ends_address, matrix.part_count, packed.buffer_info()[0], count,
                           None if bias is None else bias.buffer_info()[0], out.buffer_info()[0],
                           rows, cols, self.chunk_macs):
             raise AccelError("the native matmul kernel refused its arguments")
@@ -901,8 +1035,9 @@ class NativeAccel(AccelBackend):
 
     def _fast_product(self, pool, matrix, packed, count, bias, out):
         """The int8 product of ``count`` vectors (``packed``) into ``out``."""
-        code = self._matmul_q8(pool, self._simd_code, matrix.code, matrix.address,
-                               packed.buffer_info()[0], count,
+        code = self._matmul_q8(pool, self._simd_code, matrix.code, matrix.parts_address,
+                               matrix.ends_address, matrix.part_count, packed.buffer_info()[0],
+                               count,
                                None if bias is None else bias.buffer_info()[0],
                                out.buffer_info()[0], matrix.rows, matrix.cols, self.chunk_macs)
         if code == -2:
@@ -1523,14 +1658,17 @@ def _open_library(path):
     library.wsb_pool_destroy.restype = None
     library.wsb_pool_destroy.argtypes = [pointer]
     library.wsb_pool_matvec.restype = ctypes.c_int
+    # (handle, simd, dtype, parts, part_ends, part_count, x...): see check_parts in the C.
     library.wsb_pool_matvec.argtypes = [pointer, ctypes.c_int, ctypes.c_int, pointer, pointer,
-                                        pointer, pointer, int64, int64, int64]
+                                        int64, pointer, pointer, pointer, int64, int64, int64]
     library.wsb_pool_matmul.restype = ctypes.c_int
     library.wsb_pool_matmul.argtypes = [pointer, ctypes.c_int, ctypes.c_int, pointer, pointer,
-                                        int64, pointer, pointer, int64, int64, int64]
+                                        int64, pointer, int64, pointer, pointer, int64, int64,
+                                        int64]
     library.wsb_pool_matmul_q8.restype = ctypes.c_int
     library.wsb_pool_matmul_q8.argtypes = [pointer, ctypes.c_int, ctypes.c_int, pointer, pointer,
-                                           int64, pointer, pointer, int64, int64, int64]
+                                           int64, pointer, int64, pointer, pointer, int64, int64,
+                                           int64]
     library.wsb_pool_attend_heads.restype = ctypes.c_int
     library.wsb_pool_attend_heads.argtypes = [pointer, pointer, pointer, pointer, pointer, int64,
                                               int64, int64, int64, pointer, pointer,

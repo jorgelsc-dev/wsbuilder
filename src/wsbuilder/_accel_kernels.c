@@ -79,7 +79,7 @@
 #define WSB_SIMD_NONE 0
 #define WSB_SIMD_AVX2 1
 
-#define WSB_ABI_VERSION 8
+#define WSB_ABI_VERSION 9
 
 static float f16_table[65536];
 static int f16_ready = 0;
@@ -1313,7 +1313,7 @@ WSB_AVX2 static void matvec_avx2(int dtype, const unsigned char *base, int64_t s
     block_decoder decode = size ? avx2_decoder(dtype) : NULL;
     row_kernel kquant = size == 256 ? kquant_kernel(dtype) : NULL;
     for (r = row_start; r < row_end; r++) {
-        const unsigned char *row = base + stride * r;
+        const unsigned char *row = base + stride * (r - row_start);
         double value;
         switch (dtype) {
         case WSB_F32: value = dot_f32_avx2((const float *)row, x, cols); break;
@@ -1349,7 +1349,7 @@ static int check_matvec(int simd, int dtype, const void *weights, const double *
     return 0;
 }
 
-/* wsb_matvec without the checks. */
+/* wsb_matvec without the checks; base points to row row_start. */
 static void matvec_rows(int simd, int dtype, const unsigned char *base, const double *x,
                         const double *bias, double *out, int64_t cols, int64_t row_start,
                         int64_t row_end)
@@ -1365,7 +1365,7 @@ static void matvec_rows(int simd, int dtype, const unsigned char *base, const do
     (void)simd;
 #endif
     for (r = row_start; r < row_end; r++) {
-        const unsigned char *row = base + stride * r;
+        const unsigned char *row = base + stride * (r - row_start);
         double value;
         switch (dtype) {
         case WSB_F32: value = dot_f32((const float *)row, x, cols); break;
@@ -1392,8 +1392,8 @@ int wsb_matvec(int simd, int dtype, const void *weights, const double *x, const 
 {
     if (check_matvec(simd, dtype, weights, x, out, rows, cols, row_start, row_end))
         return -1;
-    matvec_rows(simd, dtype, (const unsigned char *)weights, x, bias, out, cols, row_start,
-                row_end);
+    matvec_rows(simd, dtype, (const unsigned char *)weights + row_bytes(dtype, cols) * row_start,
+                x, bias, out, cols, row_start, row_end);
     return 0;
 }
 
@@ -1666,7 +1666,8 @@ static double *matmul_scratch(int dtype, int64_t cols, int *failed)
     return decoded;
 }
 
-/* wsb_matmul without the checks; decoded comes from matmul_scratch. */
+/* wsb_matmul without the checks; base points to row row_start and decoded
+ * comes from matmul_scratch. */
 static void matmul_rows(int simd, int dtype, const unsigned char *base, const double *xs,
                         int64_t count, const double *bias, double *out, int64_t rows,
                         int64_t cols, int64_t row_start, int64_t row_end, double *decoded)
@@ -1679,14 +1680,15 @@ static void matmul_rows(int simd, int dtype, const unsigned char *base, const do
     (void)simd;
 #endif
     for (r = row_start; r < row_end; r++) {
-        const double *w = (const double *)(base + stride * r);
+        const unsigned char *row = base + stride * (r - row_start);
+        const double *w = (const double *)row;
         if (decoded) {
 #ifdef WSB_X86_SIMD
             if (simd == WSB_SIMD_AVX2)
-                decode_row_avx2(dtype, base + stride * r, decoded, cols);
+                decode_row_avx2(dtype, row, decoded, cols);
             else
 #endif
-                decode_row(dtype, base + stride * r, decoded, cols);
+                decode_row(dtype, row, decoded, cols);
             w = decoded;
         }
         for (v = 0; v < count; v += WSB_GROUP) {
@@ -1729,8 +1731,8 @@ int wsb_matmul(int simd, int dtype, const void *weights, const double *xs, int64
     decoded = matmul_scratch(dtype, cols, &failed);
     if (failed)
         return -1;
-    matmul_rows(simd, dtype, (const unsigned char *)weights, xs, count, bias, out, rows, cols,
-                row_start, row_end, decoded);
+    matmul_rows(simd, dtype, (const unsigned char *)weights + row_bytes(dtype, cols) * row_start,
+                xs, count, bias, out, rows, cols, row_start, row_end, decoded);
     free(decoded);
     return 0;
 }
@@ -2587,8 +2589,8 @@ static double dot_row_q8(int simd, int64_t size, const wsb_qblock *blocks,
     return dot_row_32(blocks, (const signed char *)w, x, dx, bsum, cols);
 }
 
-/* Rows [row_start, row_end) of the fast product; scratch holds
- * q8_scratch_bytes(dtype, cols) bytes. */
+/* Rows [row_start, row_end) of the fast product (base points to row
+ * row_start); scratch holds q8_scratch_bytes(dtype, cols) bytes. */
 static void q8_rows(int simd, int dtype, const unsigned char *base, const wsb_q8 *act,
                     int64_t count, const double *bias, double *out, int64_t rows, int64_t cols,
                     int64_t row_start, int64_t row_end, void *scratch)
@@ -2597,7 +2599,7 @@ static void q8_rows(int simd, int dtype, const unsigned char *base, const wsb_q8
     wsb_qblock *blocks = (wsb_qblock *)scratch;
     unsigned char *w = (unsigned char *)(blocks + cols / size);
     for (r = row_start; r < row_end; r++) {
-        unpack_row_q8(simd, dtype, base + stride * r, cols, blocks, w);
+        unpack_row_q8(simd, dtype, base + stride * (r - row_start), cols, blocks, w);
         for (v = 0; v < count; v++) {
             double value = dot_row_q8(simd, size, blocks, w, act, v, cols);
             out[v * rows + r] = bias ? value + bias[r] : value;
@@ -2606,7 +2608,7 @@ static void q8_rows(int simd, int dtype, const unsigned char *base, const wsb_q8
 }
 
 /*
- * Thread pool (ABI 8). wsb_pool_create(threads, spin_ns) starts threads - 1
+ * Thread pool (ABI 9). wsb_pool_create(threads, spin_ns) starts threads - 1
  * POSIX threads; wsb_pool_matvec, wsb_pool_matmul and wsb_pool_attend_heads
  * split one product (the rows of a matrix, or the (query, KV head) items of
  * an attention) in blocks of about block_macs multiply-adds that the calling
@@ -2647,7 +2649,10 @@ static int64_t wsb_fetch_add(int64_t *p, int64_t v)
 
 typedef struct {
     int kind, simd, dtype;
-    const unsigned char *weights;
+    /* products: the matrix in parts of whole rows, part p holding the rows
+     * [part_ends[p - 1], part_ends[p]) (from 0 for the first part) */
+    const unsigned char *const *parts;
+    const int64_t *part_ends;
     const double *x; /* matvec: the vector; matmul: count vectors; attention: q */
     int64_t count;
     const double *bias;
@@ -2686,6 +2691,37 @@ static double *job_scratch(const wsb_job *job, int *failed)
     return scratch;
 }
 
+/* Rows [start, end) of a product, cut where one part of the matrix ends and
+ * the next begins: every row is computed by the same code as in one part. */
+static void job_rows(const wsb_job *job, int64_t start, int64_t end, void *scratch)
+{
+    int64_t stride = row_bytes(job->dtype, job->cols), part = 0;
+    while (start < end) {
+        int64_t first, stop;
+        const unsigned char *base;
+        while (job->part_ends[part] <= start)
+            part++;
+        first = part ? job->part_ends[part - 1] : 0;
+        stop = job->part_ends[part] < end ? job->part_ends[part] : end;
+        base = job->parts[part] + stride * (start - first);
+        switch (job->kind) {
+        case WSB_JOB_MATVEC:
+            matvec_rows(job->simd, job->dtype, base, job->x, job->bias, job->out, job->cols,
+                        start, stop);
+            break;
+        case WSB_JOB_MATMUL:
+            matmul_rows(job->simd, job->dtype, base, job->x, job->count, job->bias, job->out,
+                        job->rows, job->cols, start, stop, (double *)scratch);
+            break;
+        default:
+            q8_rows(job->simd, job->dtype, base, job->act, job->count, job->bias, job->out,
+                    job->rows, job->cols, start, stop, scratch);
+            break;
+        }
+        start = stop;
+    }
+}
+
 /* Takes blocks until none is left; called by every thread of the product. */
 static void run_job(wsb_job *job)
 {
@@ -2702,26 +2738,13 @@ static void run_job(wsb_job *job)
             WSB_STORE(&job->failed, 1);
             break;
         }
-        switch (job->kind) {
-        case WSB_JOB_MATVEC:
-            matvec_rows(job->simd, job->dtype, job->weights, job->x, job->bias, job->out,
-                        job->cols, start, end);
-            break;
-        case WSB_JOB_MATMUL:
-            matmul_rows(job->simd, job->dtype, job->weights, job->x, job->count, job->bias,
-                        job->out, job->rows, job->cols, start, end, scratch);
-            break;
-        case WSB_JOB_Q8:
-            q8_rows(job->simd, job->dtype, job->weights, job->act, job->count, job->bias,
-                    job->out, job->rows, job->cols, start, end, scratch);
-            break;
-        default:
+        if (job->kind == WSB_JOB_ATTEND)
             /* checked by wsb_pool_attend_heads: wsb_attend cannot refuse */
             attend_items(job->x, job->keys, job->values, job->out, job->heads, job->kv_heads,
                          job->head_dim, job->starts, job->lengths, job->scale, job->softcap,
                          start, end, scratch);
-            break;
-        }
+        else
+            job_rows(job, start, end, scratch);
     }
     free(scratch);
 }
@@ -3024,23 +3047,54 @@ static int64_t rows_per_block(int64_t rows, int64_t macs_per_row, int64_t block_
 }
 
 /*
- * wsb_matvec of every row, on the pool (NULL: the calling thread) in
- * blocks of about block_macs multiply-adds; a product of fewer than two
- * blocks runs in the calling thread. Returns 0, or -1 like wsb_matvec.
+ * The parts of a matrix of `rows` rows: part p starts at parts[p] (any
+ * address: the kernels read the weights byte by byte or with unaligned
+ * loads, except F32 and F64, which need their natural alignment) and holds
+ * the rows [part_ends[p - 1], part_ends[p]), from 0 for the first part. The
+ * ends must rise strictly to `rows` (a matrix of no rows reads nothing).
+ * One part is a contiguous matrix; more let a matrix stacked from separate
+ * tensors (fused products) use each tensor where it already is, in a
+ * memory-mapped file for one. Returns 0 or -1.
  */
-int wsb_pool_matvec(void *handle, int simd, int dtype, const void *weights, const double *x,
+static int check_parts(int dtype, const void *const *parts, const int64_t *part_ends,
+                       int64_t part_count, int64_t rows)
+{
+    int64_t p, previous = 0;
+    uintptr_t align = dtype == WSB_F64 ? sizeof(double) : dtype == WSB_F32 ? sizeof(float) : 1;
+    if (part_count < 1 || !parts || !part_ends)
+        return -1;
+    if (!rows) /* nothing to read */
+        return 0;
+    for (p = 0; p < part_count; p++) {
+        if (!parts[p] || part_ends[p] <= previous || ((uintptr_t)parts[p] & (align - 1)))
+            return -1;
+        previous = part_ends[p];
+    }
+    return previous == rows ? 0 : -1;
+}
+
+/*
+ * wsb_matvec of every row of the matrix in parts (see check_parts), on the
+ * pool (NULL: the calling thread) in blocks of about block_macs
+ * multiply-adds; a product of fewer than two blocks runs in the calling
+ * thread. Returns 0, or -1 like wsb_matvec or for bad parts.
+ */
+int wsb_pool_matvec(void *handle, int simd, int dtype, const void *const *parts,
+                    const int64_t *part_ends, int64_t part_count, const double *x,
                     const double *bias, double *out, int64_t rows, int64_t cols,
                     int64_t block_macs)
 {
     wsb_job job;
     int64_t blocks;
-    if (check_matvec(simd, dtype, weights, x, out, rows, cols, 0, rows))
+    if (check_matvec(simd, dtype, parts, x, out, rows, cols, 0, rows)
+        || check_parts(dtype, parts, part_ends, part_count, rows))
         return -1;
     memset(&job, 0, sizeof job);
     job.kind = WSB_JOB_MATVEC;
     job.simd = simd;
     job.dtype = dtype;
-    job.weights = (const unsigned char *)weights;
+    job.parts = (const unsigned char *const *)parts;
+    job.part_ends = part_ends;
     job.x = x;
     job.count = 1;
     job.bias = bias;
@@ -3052,15 +3106,17 @@ int wsb_pool_matvec(void *handle, int simd, int dtype, const void *weights, cons
     return 0;
 }
 
-/* wsb_matmul of every row, split like wsb_pool_matvec. Returns 0, or -1
- * like wsb_matmul. */
-int wsb_pool_matmul(void *handle, int simd, int dtype, const void *weights, const double *xs,
+/* wsb_matmul of every row of the matrix in parts, split like
+ * wsb_pool_matvec. Returns 0, or -1 like wsb_matmul or for bad parts. */
+int wsb_pool_matmul(void *handle, int simd, int dtype, const void *const *parts,
+                    const int64_t *part_ends, int64_t part_count, const double *xs,
                     int64_t count, const double *bias, double *out, int64_t rows, int64_t cols,
                     int64_t block_macs)
 {
     wsb_job job;
     int64_t blocks;
-    if (check_matmul(simd, dtype, weights, xs, count, out, rows, cols, 0, rows))
+    if (check_matmul(simd, dtype, parts, xs, count, out, rows, cols, 0, rows)
+        || check_parts(dtype, parts, part_ends, part_count, rows))
         return -1;
     if (count == 0 || rows == 0)
         return 0;
@@ -3068,7 +3124,8 @@ int wsb_pool_matmul(void *handle, int simd, int dtype, const void *weights, cons
     job.kind = WSB_JOB_MATMUL;
     job.simd = simd;
     job.dtype = dtype;
-    job.weights = (const unsigned char *)weights;
+    job.parts = (const unsigned char *const *)parts;
+    job.part_ends = part_ends;
     job.x = xs;
     job.count = count;
     job.bias = bias;
@@ -3083,10 +3140,11 @@ int wsb_pool_matmul(void *handle, int simd, int dtype, const void *weights, cons
 /*
  * The fast product (see "Fast mode"): out[v * rows + r] = row r of w times
  * xs[v] with int8 activations, for the block dtypes only, split like
- * wsb_pool_matmul. Returns 0, -1 for bad arguments (or a plain dtype) or -2
- * for no memory.
+ * wsb_pool_matmul (the matrix in parts). Returns 0, -1 for bad arguments (or
+ * a plain dtype) or -2 for no memory.
  */
-int wsb_pool_matmul_q8(void *handle, int simd, int dtype, const void *weights, const double *xs,
+int wsb_pool_matmul_q8(void *handle, int simd, int dtype, const void *const *parts,
+                       const int64_t *part_ends, int64_t part_count, const double *xs,
                        int64_t count, const double *bias, double *out, int64_t rows,
                        int64_t cols, int64_t block_macs)
 {
@@ -3094,7 +3152,8 @@ int wsb_pool_matmul_q8(void *handle, int simd, int dtype, const void *weights, c
     wsb_q8 act;
     int64_t blocks, v, size = block_size(dtype);
     int failed;
-    if (!size || check_matmul(simd, dtype, weights, xs, count, out, rows, cols, 0, rows))
+    if (!size || check_matmul(simd, dtype, parts, xs, count, out, rows, cols, 0, rows)
+        || check_parts(dtype, parts, part_ends, part_count, rows))
         return -1;
     if (count == 0 || rows == 0)
         return 0;
@@ -3115,7 +3174,8 @@ int wsb_pool_matmul_q8(void *handle, int simd, int dtype, const void *weights, c
     job.kind = WSB_JOB_Q8;
     job.simd = simd;
     job.dtype = dtype;
-    job.weights = (const unsigned char *)weights;
+    job.parts = (const unsigned char *const *)parts;
+    job.part_ends = part_ends;
     job.act = &act;
     job.count = count;
     job.bias = bias;

@@ -12,7 +12,10 @@ import os
 import random
 import struct
 import tempfile
+import threading
 import unittest
+import weakref
+from unittest import mock
 
 from test_graph import (
     GGUF_ARRAY,
@@ -888,6 +891,217 @@ class TestMistralConverted(TestMistral):
     """The same, through model.json + weights.ndjson + tokenizer.json."""
 
     direct = False
+
+
+HAS_NATIVE = os.name == "posix" and accel.find_compiler() is not None
+
+#: dtypes of the mixed model of TestMappedWeights: fused q/k/v and gate/up of
+#: every kind the native backend reads in place.
+MAPPED_DTYPES = {
+    "blk.0.attn_q.weight": "Q4_K", "blk.0.attn_k.weight": "Q4_K", "blk.0.attn_v.weight": "Q4_K",
+    "blk.0.ffn_gate.weight": "Q8_0", "blk.0.ffn_up.weight": "Q8_0",
+    "blk.0.ffn_down.weight": "Q6_K", "blk.0.attn_output.weight": "F16",
+    "blk.1.attn_q.weight": "F32", "blk.1.attn_k.weight": "F32", "blk.1.attn_v.weight": "F32",
+    "blk.1.ffn_gate.weight": "F16", "blk.1.ffn_up.weight": "F16",
+    "blk.1.ffn_down.weight": "Q5_K", "blk.1.attn_output.weight": "Q4_0",
+    "token_embd.weight": "Q8_0", "output.weight": "Q6_K",
+}
+
+
+def write_mixed_gguf(path, *, tied):
+    """A small Qwen3 GGUF with F32, F16, Q8_0, Q4_0 and K-quant matrices."""
+    from test_graph import tokenizer_metadata
+
+    cfg = base_cfg("qwen3", hidden=256, layers=2, heads=4, kv_heads=2, head_dim=64, inter=256,
+                   tied=tied)
+    weights = make_weights(cfg, 300)
+    rng = random.Random(5)
+    quantized = {}
+    for name, value in weights.items():
+        kind = MAPPED_DTYPES.get(name)
+        if kind is None or kind == "F32" or name not in weights:
+            continue
+        count = len(value) * len(value[0])
+        if kind == "F16":
+            raw = struct.pack(f"<{count}e", *(item for row in value for item in row))
+        else:
+            raw = random_blocks(kind, count // (32 if kind in ("Q8_0", "Q4_0") else 256), rng,
+                                (-12, -7))
+        quantized[name] = (kind, raw)
+    return write_model_gguf(path, cfg, weights,
+                            [(key, kind, value) for key, kind, value in tokenizer_metadata()],
+                            quantized)
+
+
+@unittest.skipUnless(HAS_NATIVE, "the native backend needs a C compiler")
+class TestMappedWeights(_Case):
+    """The native backend multiplies straight from the mapped GGUF file."""
+
+    tokens = [3, 104, 257, 12, 40]
+
+    def load(self, path, **options):
+        model = GraphModel.load(path, accel="native", **options)
+        self.addCleanup(model.close)
+        return model
+
+    def copied(self, path, **options):
+        """The model with every matrix copied into memory (no zero-copy)."""
+        with mock.patch.object(accel, "_zero_copy_functions", return_value=None):
+            return self.load(path, **options)
+
+    def assert_same_run(self, model, expected):
+        self.assertEqual(stepped(model, self.tokens), expected[0])
+        logits, cache = prefilled(model, self.tokens, 3)
+        self.assertEqual((logits, cache.slots), expected[1])
+
+    @staticmethod
+    def runs(model):
+        logits, cache = stepped(model, TestMappedWeights.tokens)
+        batched, batched_cache = prefilled(model, TestMappedWeights.tokens, 3)
+        return (logits, cache), (batched, batched_cache.slots)
+
+    def test_in_place_matrices_give_the_doubles_of_copied_ones(self):
+        for tied in (False, True):
+            path = write_mixed_gguf(self.path(f"m{int(tied)}.gguf"), tied=tied)
+            for fast in (False, True):
+                with self.subTest(tied=tied, fast=fast):
+                    mapped = self.load(path, fast=fast)
+                    copied = self.copied(path, fast=fast)
+                    self.assertEqual(copied.mapped_bytes, 0)
+                    # Every matrix in place: all 2-D tensors but an untied embedding
+                    # (read row by row), the tied one once.
+                    tensors = mapped.reader._tensors
+                    expected = sum(tensor.nbytes for name, tensor in tensors.items()
+                                   if len(tensor.shape) == 2
+                                   and (tied or name != "token_embd.weight"))
+                    self.assertEqual(mapped.mapped_bytes, expected)
+                    self.assertEqual(mapped.fused_linears, 4)
+                    stepped_run, batched_run = self.runs(mapped)
+                    expected_step, expected_batch = self.runs(copied)
+                    self.assertEqual(stepped_run[0], expected_step[0])
+                    self.assertEqual(stepped_run[1].slots, expected_step[1].slots)
+                    self.assertEqual(batched_run, expected_batch)
+                    if not fast:
+                        reference = GraphModel.load(path, accel="python")
+                        self.addCleanup(reference.close)
+                        logits = stepped(reference, self.tokens)[0]
+                        scale = max(map(abs, logits))
+                        for a, b in zip(stepped_run[0], logits):
+                            self.assertLessEqual(abs(a - b), 1e-9 * scale)
+
+    def test_close_unmaps_the_file(self):
+        path = write_mixed_gguf(self.path("m.gguf"), tied=True)
+        model = self.load(path)
+        self.assertGreater(model.mapped_bytes, 0)
+        stepped(model, self.tokens)
+        mapping = weakref.ref(model.reader._reader._mm)
+        prefetcher = model.reader._prefetcher
+        model.close()  # no BufferError: the matrices go first
+        self.assertTrue(mapping() is None or mapping().closed)
+        self.assertTrue(prefetcher is None or not prefetcher.is_alive())
+        with self.assertRaisesRegex(ValueError, "closed"):
+            model.forward(3, 0, model.new_cache())
+        model.close()  # idempotent
+
+    def test_a_matrix_keeps_the_map_until_it_goes(self):
+        from wsbuilder.graph_convert import open_gguf
+
+        path = write_mixed_gguf(self.path("m.gguf"), tied=False)
+        _spec, _tokenizer, weights = open_gguf(path)
+        self.addCleanup(weights.close)
+        try:
+            backend = accel.NativeAccel(threads=2)
+        except accel.AccelError as exc:
+            self.skipTest(str(exc))
+        self.addCleanup(backend.close)
+        tensor = weights.tensor("blk.0.ffn_down.weight")
+        matrix = backend.prepare_matrix(*tensor.shape, tensor)
+        self.assertEqual(matrix.mapped_bytes, tensor.nbytes)
+        x = [math.sin(index) for index in range(tensor.shape[1])]
+        before = list(backend.matvec(matrix, x))
+        mapping = weakref.ref(weights._reader._mm)
+        weights.close()  # the reader lets go; the matrix still reads the map
+        self.assertIsNotNone(mapping())
+        self.assertEqual(list(backend.matvec(matrix, x)), before)
+        del matrix
+        self.assertIsNone(mapping())
+
+    def test_a_prefetch_that_cannot_start_is_ignored(self):
+        from wsbuilder import graph_convert
+
+        path = write_mixed_gguf(self.path("m.gguf"), tied=False)
+        with mock.patch.object(graph_convert._GGUFWeights, "prefetch",
+                               side_effect=RuntimeError("can't start new thread")):
+            model = self.load(path)
+        self.assertEqual(len(stepped(model, self.tokens)[0]), model.logits_size)
+
+    def test_two_models_on_one_file(self):
+        path = write_mixed_gguf(self.path("m.gguf"), tied=False)
+        first, second = self.load(path), self.load(path)
+        expected = stepped(first, self.tokens)[0]
+        self.assertEqual(stepped(second, self.tokens)[0], expected)
+        first.close()
+        self.assertEqual(stepped(second, self.tokens)[0], expected)
+
+    def test_truncated_or_corrupt_files_are_refused_clearly(self):
+        path = write_mixed_gguf(self.path("m.gguf"), tied=False)
+        with open(path, "rb") as handle:
+            data = handle.read()
+        cases = {"truncated": (data[:len(data) // 2], "outside the file"),
+                 "version": (data[:4] + struct.pack("<I", 99) + data[8:], "version 99")}
+        for label, (content, message) in cases.items():
+            with self.subTest(label):
+                broken = self.path(f"{label}.gguf")
+                with open(broken, "wb") as handle:
+                    handle.write(content)
+                with self.assertRaisesRegex(ValueError, message):
+                    GraphModel.load(broken, accel="native")
+
+    def test_prefetch_reads_ahead_and_stops(self):
+        from wsbuilder import graph_convert
+        from wsbuilder.graph_convert import open_gguf
+
+        path = write_mixed_gguf(self.path("m.gguf"), tied=False)
+        size = os.path.getsize(path)
+        for sendfile in (True, False):
+            with self.subTest(sendfile=sendfile):
+                _spec, _tokenizer, weights = open_gguf(path)
+                self.addCleanup(weights.close)
+                read = []
+                real_preadv = os.preadv
+
+                def preadv(handle, buffers, position):
+                    count = real_preadv(handle, buffers, position)
+                    read.append(count)
+                    return count
+
+                patches = [mock.patch.object(graph_convert.os, "preadv", preadv)]
+                if not sendfile:
+                    patches.append(mock.patch.object(graph_convert.os, "sendfile",
+                                                     side_effect=OSError("unsupported")))
+                for patch in patches:
+                    patch.start()
+                    self.addCleanup(patch.stop)
+                thread = weights.prefetch()
+                self.assertIs(weights.prefetch(), thread)  # one thread per file
+                thread.join(10)
+                self.assertFalse(thread.is_alive())
+                for patch in reversed(patches):
+                    patch.stop()
+                expected = 0 if sendfile else size - weights._reader.data_offset
+                if hasattr(os, "sendfile") or not sendfile:
+                    self.assertEqual(sum(read), expected)
+                weights.close()
+        _spec, _tokenizer, weights = open_gguf(path)
+        self.addCleanup(weights.close)
+        with mock.patch.object(graph_convert, "PREFETCH_MAX_MEMORY_FRACTION", 0.0):
+            self.assertIsNone(weights.prefetch())  # too large for the memory: skipped
+        # A file that went away: the prefetch thread just ends.
+        thread = threading.Thread(target=graph_convert._read_ahead,
+                                  args=(self.path("missing"), 0, 10, threading.Event()))
+        thread.start()
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
 
 
 @unittest.skipUnless(os.environ.get("WSBUILDER_GGUF"), "set WSBUILDER_GGUF to a Qwen3 0.6B "

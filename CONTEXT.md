@@ -443,6 +443,22 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   `_plan`/`_spec` compartidos con `convert_to_graph`, `_GGUFWeights` y
   `_MappedTensor` leen del mmap con la interfaz de `ModelTensor`, `encoding`
   `"raw"` que `accel` acepta como base64); `store.load` de un GGUF también.
+  Con `native` las matrices del GGUF no se copian (zero-copy, ABI 9):
+  `_MappedTensor.raw_views()` (y `_StackedTensor.raw_views()`, una vista por
+  tensor fusionado: en el GGUF las partes no son contiguas, llama.cpp ordena
+  por nombre) da `memoryview` de solo lectura del mmap; `_NativeMatrix` guarda
+  las vistas como partes (`parts`/`part_ends`, dirección con
+  `PyObject_GetBuffer` vía `ctypes.pythonapi`; F32/F64 sin alinear se copian) y
+  los `wsb_pool_matvec/matmul/matmul_q8` reciben `(parts, part_ends,
+  part_count)` (`check_parts`; `job_rows` corta los bloques en los límites de
+  parte). Las vistas mantienen vivo el mmap: `GraphModel.close()` suelta las
+  matrices antes de cerrar el lector (sin `BufferError`); si otro hilo aún
+  calcula, el mapa se va con la última vista. `model.mapped_bytes` cuenta los
+  bytes en sitio; `_GGUFWeights.prefetch()` (hilo que lee el archivo en orden,
+  `sendfile` a `/dev/null`, si ocupa ≤ `PREFETCH_MAX_MEMORY_FRACTION` de la RAM)
+  llena la caché de páginas tras cargar. No modificar el `.gguf` en sitio
+  mientras está cargado (truncarlo daría `SIGBUS`; reemplazarlo con `rename` es
+  seguro).
 - Modelos de grafo (`graph.py`, `graph_convert.py`): `model.json`
   (`"format": "wsbuilder-graph"`, `config`, `weights` y `tokenizer` relativos sin
   `..`, `tokenizer.type` `bpe`/`sentencepiece` (`load_tokenizer`),
@@ -513,7 +529,7 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   principal (requiere `if __name__ == "__main__":`). `native` (solo POSIX) compila
   `_accel_kernels.c` en tiempo de ejecución con el compilador del sistema
   (`$CC`, `CFLAGS` sin `-march=native` ni `-ffast-math`, con `-pthread`), lo
-  carga con `ctypes`. Hilos (ABI 8): pool POSIX en C por instancia
+  carga con `ctypes`. Hilos (ABI 9): pool POSIX en C por instancia
   (`wsb_pool_create(threads, spin_ns)`/`wsb_pool_destroy`, guardado con
   `weakref.finalize`, `atexit=False`); `wsb_pool_matvec`/`wsb_pool_matmul`/
   `wsb_pool_attend_heads` (una llamada ctypes por producto, argumentos
