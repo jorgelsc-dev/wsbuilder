@@ -428,8 +428,9 @@ rapido que un denso de su tamano.
 
 ### Ejecutar
 
-`GraphModel.load(path, max_context=None, accel=None)` acepta `model.json` o su
-directorio; `accel` elige el backend de calculo (ver [Aceleracion](#aceleracion)).
+`GraphModel.load(path, max_context=None, accel=None, fuse=True)` acepta
+`model.json` o su directorio; `accel` elige el backend de calculo (ver
+[Aceleracion](#aceleracion)) y `fuse` la fusion de matrices al cargar.
 `max_context` (por defecto el menor de `config.context_length` y 4096) limita
 prompt + respuesta; un prompt mas largo lanza `ValueError` y la generacion se
 detiene con `finish_reason="length"` al llegar al limite.
@@ -555,6 +556,18 @@ model = GraphModel.load("qwen3-graph", accel=backend)  # el llamador cierra back
   vectores aleatorios y casos limite; la que no coincida se queda en Python
   (aviso en `wsbuilder.logs`). `backend.vector_ops` lista las que van en C y
   `NativeAccel(vector_ops=False)` las deja todas en Python.
+- **Fusion de matrices**: al cargar, las ops `linear` seguidas que leen el
+  mismo valor (Q/K/V, gate/up) se apilan por filas en una sola matriz y corren
+  como un unico `matvec`/`matmul`: menos llamadas al backend y menos
+  sincronizaciones de hilos. La deteccion es generica (sin codigo por
+  arquitectura) y solo se fusionan ops con las mismas `layers`, matrices del
+  mismo dtype, codificacion y ancho, todas con bias o ninguna, y tensores que
+  ninguna otra op usa (embeddings atados y matrices compartidas quedan
+  aparte); una op que reescribe su entrada corta el grupo. Cada fila da los
+  mismos doubles que sola, asi que logits y cache KV son **identicos bit a
+  bit**; las partes no se guardan por separado (sin memoria extra).
+  `model.fused_linears` cuenta los grupos y `GraphModel.load(..., fuse=False)`
+  la desactiva.
 - **Memoria**: `native` guarda cada matriz en un unico buffer con el dtype del
   archivo (F32, F64, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1 o Q2_K a Q6_K)
   y la multiplica directamente: Q4_K ocupa ~0,56 bytes por parametro, Q6_K

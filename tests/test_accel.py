@@ -19,6 +19,7 @@ from pathlib import Path
 from unittest import mock
 
 from test_graph import (
+    QWEN2,
     QWEN3,
     TOKENS,
     graph_logits,
@@ -27,6 +28,7 @@ from test_graph import (
 )
 from test_quants import RUNTIME_TYPES, random_blocks
 from wsbuilder import GraphModel, ModelReader, ModelWriter, accel, convert_to_graph
+from wsbuilder.graph import _StackedTensor
 from wsbuilder.weights import DEQUANTIZED_TYPES
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -588,8 +590,8 @@ class TestGraphModels(_Close):
                           q8_tensor="blk.0.ffn_down.weight")
         self.q8 = convert_to_graph(gguf, os.path.join(self.directory, "q8"))
 
-    def load(self, path, accel_option):
-        model = GraphModel.load(path, accel=accel_option)
+    def load(self, path, accel_option, **options):
+        model = GraphModel.load(path, accel=accel_option, **options)
         self.addCleanup(model.close)
         return model
 
@@ -664,7 +666,9 @@ class TestGraphModels(_Close):
         def check(fused):
             with open(self.f32) as handle:
                 spec_ops = len(json.load(handle)["graph"]["blocks"]["ops"])
-            model, reference = self.load(self.f32, fast), self.load(self.f32, plain)
+            # Without the linear fusion, so that only silu/mul change the count.
+            model = self.load(self.f32, fast, fuse=False)
+            reference = self.load(self.f32, plain, fuse=False)
             self.assertEqual(len(model._blocks[0]), spec_ops - fused)
             self.assertEqual(len(reference._blocks[0]), spec_ops)
             self.assertEqual(graph_logits(model, TOKENS), graph_logits(reference, TOKENS))
@@ -747,7 +751,8 @@ class TestGraphModels(_Close):
                                   window=window):
                     model = self.load(self.f32, backend)
                     attention = [run for run in model._blocks[0] if hasattr(run, "batch")]
-                    self.assertEqual(len(attention), 8)  # 7 linear + 1 attention
+                    # q/k/v, o, gate/up and down (fused) + attention
+                    self.assertEqual(len(attention), 5)
                     self.batched_equals_stepped(model, tokens)
 
     @unittest.skipUnless(HAS_COMPILER, "no C compiler")
@@ -1337,6 +1342,209 @@ class TestNativeSimd(unittest.TestCase):
         self.assertEqual(kernel(0, matrix.code, matrix.address, x.buffer_info()[0], None,
                                 out.buffer_info()[0], 1, 8, 0, 1), 0)
         self.assertEqual(out[0], 8.0)
+
+
+class TestFusedLinear(_Close):
+    """Consecutive linear ops on one input run as one stacked product."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = directory.name
+
+    def convert(self, cfg, name, dtype=None):
+        source = write_gguf(os.path.join(self.directory, f"{name}.gguf"), cfg,
+                            random_weights(cfg))
+        return convert_to_graph(source, os.path.join(self.directory, name), dtype=dtype)
+
+    def backends(self):
+        yield "python", "python"
+        if HAS_COMPILER:
+            native = accel.NativeAccel(threads=3)
+            self.addCleanup(native.close)
+            yield "native", native
+
+    def pair(self, path, backend):
+        models = []
+        for fuse in (True, False):
+            model = GraphModel.load(path, accel=backend, fuse=fuse)
+            self.addCleanup(model.close)
+            models.append(model)
+        self.assertEqual(models[1].fused_linears, 0)
+        return models
+
+    def assert_same(self, fused, plain):
+        """Same logits and cache, token by token (matvec) and in batches (matmul)."""
+        self.assertEqual(graph_logits(fused, TOKENS), graph_logits(plain, TOKENS))
+        for batch in (32, 3):
+            with mock.patch("wsbuilder.graph.PREFILL_BATCH", batch):
+                caches = []
+                for model in (fused, plain):
+                    cache = model.new_cache()
+                    model._prefill(TOKENS[:-1], cache)
+                    caches.append((model.forward(TOKENS[-1], cache.length, cache), cache))
+            self.assertEqual(caches[0][0], caches[1][0])
+            self.assertEqual(caches[0][1].slots, caches[1][1].slots)
+        self.assertEqual(fused.generate(TOKENS[:4], max_tokens=5, temperature=0),
+                         plain.generate(TOKENS[:4], max_tokens=5, temperature=0))
+
+    def check(self, path, groups, merged):
+        """``groups`` stacked products in all, ``merged`` ops fewer per block."""
+        for label, backend in self.backends():
+            with self.subTest(model=os.path.basename(os.path.dirname(path)), accel=label):
+                fused, plain = self.pair(path, backend)
+                self.assertEqual(fused.fused_linears, groups)
+                self.assertEqual([len(plain_ops) - len(ops) for ops, plain_ops
+                                  in zip(fused._blocks, plain._blocks)], merged)
+                self.assert_same(fused, plain)
+
+    def edit(self, path, change, part="blocks"):
+        with open(path) as handle:
+            spec = json.load(handle)
+        change(spec["graph"][part]["ops"], spec)
+        with open(path, "w") as handle:
+            json.dump(spec, handle)
+
+    def test_qkv_and_gate_up_fuse_with_gqa_sizes(self):
+        # q has 32 rows, k and v 16 (GQA): q/k/v and gate/up merge per block.
+        for dtype in (None, "F16"):
+            path = self.convert(QWEN3, f"qwen3-{dtype}", dtype)
+            self.check(path, 4, [3, 3])
+
+    def test_biases_are_stacked_too(self):
+        path = self.convert(QWEN2, "qwen2")
+        with open(path) as handle:
+            ops = json.load(handle)["graph"]["blocks"]["ops"]
+        self.assertTrue(any(op.get("bias") for op in ops if op["op"] == "linear"))
+        self.check(path, 4, [3, 3])
+
+    def test_the_default_is_on_and_can_be_turned_off(self):
+        path = self.convert(QWEN3, "qwen3")
+        model = GraphModel.load(path, accel="python")
+        self.addCleanup(model.close)
+        self.assertEqual(model.fused_linears, 4)
+        model = GraphModel.load(path, accel="python", fuse=False)
+        self.addCleanup(model.close)
+        self.assertEqual(model.fused_linears, 0)
+
+    def test_process_backend_stacks_in_shared_memory(self):
+        backend = accel.ProcessAccel(workers=2, min_macs=0)
+        self.addCleanup(backend.close)
+        path = self.convert(QWEN3, "qwen3")
+        fused, plain = self.pair(path, backend)
+        self.assertEqual(fused.fused_linears, 4)
+        self.assert_same(fused, plain)
+        reference = GraphModel.load(path, accel="python", fuse=False)
+        self.addCleanup(reference.close)
+        self.assertEqual(graph_logits(fused, TOKENS), graph_logits(reference, TOKENS))
+
+    def test_a_bias_on_some_ops_only_is_not_merged(self):
+        path = self.convert(QWEN2, "qwen2")
+
+        def change(ops, _spec):
+            del ops[2]["bias"]  # q and v keep a bias, k has none: no q/k/v group
+        self.edit(path, change)
+        self.check(path, 2, [1, 1])
+
+    def test_a_part_with_the_wrong_size_is_refused(self):
+        class Part:
+            dtype, encoding = "F32", "raw"
+
+            def __init__(self, name, rows, data):
+                self.name, self.shape, self.data = name, (rows, 2), data
+
+            def raw_chunks(self):
+                yield self.data
+
+            def row_arrays(self):
+                values = array.array("f", self.data)
+                for start in range(0, len(values) - 1, 2):
+                    yield values[start:start + 2]
+
+        row = struct.pack("<2f", 1.0, 2.0)
+        # 3 + 1 rows of bytes for parts of 2 + 2 rows: the total alone would fit.
+        stacked = _StackedTensor([Part("a", 2, row * 3), Part("b", 2, row)])
+        backends = [accel.PythonAccel() if backend == "python" else backend
+                    for _label, backend in self.backends()]
+        for backend in backends:
+            with self.subTest(accel=backend.name):
+                with self.assertRaisesRegex(ValueError, "tensor '[ab]' has (3 rows|8 bytes)"):
+                    backend.prepare_matrix(4, 2, stacked)
+        good = _StackedTensor([Part("a", 2, row * 2), Part("b", 1, row)])
+        for backend in backends:
+            with self.subTest(accel=backend.name, parts="good"):
+                self.assertEqual(backend.prepare_matrix(3, 2, good).row(2), [1.0, 2.0])
+
+    def test_an_op_between_stops_the_group(self):
+        path = self.convert(QWEN3, "qwen3")
+
+        def change(ops, _spec):
+            # Rewrite h between q and k: k and v read the new value.
+            ops.insert(2, {"op": "scale", "in": ["h"], "out": "h", "value": 0.5})
+        self.edit(path, change)
+        self.check(path, 4, [2, 2])
+
+    def test_a_linear_that_writes_its_input_ends_the_group(self):
+        path = self.convert(QWEN3, "qwen3")
+
+        def change(ops, _spec):
+            # q, then v writing h (16 x 16), then k reading the new h.
+            q, k, v = ops[1:4]
+            v["out"] = "h"
+            ops[1:4] = [q, v, k]
+            for op in ops:
+                if op["op"] == "attention":
+                    op["in"] = ["q", "k", "h"]
+        self.edit(path, change)
+        self.check(path, 4, [2, 2])
+
+    def test_different_layers_are_not_merged(self):
+        path = self.convert(QWEN3, "qwen3")
+
+        def change(ops, _spec):
+            ops[3]["layers"] = [0, 1]  # v: every block, but not the same 'layers'
+        self.edit(path, change)
+        self.check(path, 4, [2, 2])
+
+    def test_different_dtypes_are_not_merged(self):
+        path = self.convert(QWEN3, "qwen3")
+        mixed = os.path.join(os.path.dirname(path), "mixed.ndjson")
+        with ModelReader(os.path.join(os.path.dirname(path), "weights.ndjson")) as reader:
+            writer = ModelWriter(architecture=reader.architecture, name="mixed")
+            for name in reader.names():
+                tensor = reader.tensor(name)
+                dtype = "F16" if name == "blk.0.attn_k.weight" else tensor.dtype
+                writer.add_tensor(name, list(tensor.to_array()), shape=tensor.shape,
+                                  dtype=dtype)
+            writer.write(mixed)
+
+        def change(_ops, spec):
+            spec["weights"] = "mixed.ndjson"
+        self.edit(path, change)
+        # Block 0: q (F32), k (F16), v (F32) stay apart; block 1 merges q/k/v.
+        self.check(path, 3, [1, 3])
+
+    def test_shared_matrices_are_not_merged(self):
+        path = self.convert(QWEN3, "qwen3")
+
+        def change(ops, _spec):
+            ops[3]["weight"] = "blk.{i}.attn_k.weight"  # k and v use one matrix
+        self.edit(path, change)
+        self.check(path, 2, [1, 1])
+
+    def test_the_embedding_matrix_is_never_merged(self):
+        path = self.convert(QWEN3, "qwen3")
+
+        def change(ops, _spec):
+            ops.insert(1, {"op": "linear", "in": ["x"], "out": "aux",
+                           "weight": "token_embd.weight"})
+        self.edit(path, change, part="head")
+        for label, backend in self.backends():
+            with self.subTest(accel=label):
+                fused, plain = self.pair(path, backend)
+                self.assertEqual(fused.fused_linears, 4)
+                self.assertEqual(len(fused._head), len(plain._head))
+                self.assert_same(fused, plain)
 
 
 if __name__ == "__main__":

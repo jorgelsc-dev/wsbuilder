@@ -29,6 +29,17 @@ next pull request moves those entries under the new version heading.
 
 ### Added
 
+- Graph models fuse matrices when they load: consecutive `linear` ops that read
+  the same value (Q/K/V, gate/up) run as one `matvec`/`matmul` over their
+  matrices stacked by rows, with fewer backend calls and thread-pool
+  synchronisations. The pattern is generic (same input and `layers`, same
+  dtype, encoding and width, a bias on all or none, tensors no other op uses;
+  an op that rewrites its input ends the group) and the parts are never stored
+  apart. Each row gives the doubles it gives alone, so logits and the KV cache
+  are identical bit for bit. `GraphModel(..., fuse=True)` and
+  `GraphModel.load(..., fuse=True)`; `fuse=False` turns it off and
+  `fused_linears` counts the groups. Qwen3-0.6B Q8_0 (native): decoding about
+  6-9% faster and prompt prefill 3-4% faster; Qwen3-4B Q4_K_M about 4-5%.
 - Graph models attend a whole prompt batch per layer in one call: the
   `attention` op has a batched runner that appends the keys and values of the
   batch and attends every query to the positions up to its own (sliding

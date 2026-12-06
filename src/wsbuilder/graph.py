@@ -482,6 +482,84 @@ def _integer(value, where, key):
     return value
 
 
+class _StackedTensor:
+    """2-D tensors of one dtype and width stacked by rows, read like one tensor
+    (``raw_chunks``/``row_arrays``): the backend builds the stacked matrix in a
+    single buffer straight from the parts, which are never stored alone."""
+
+    def __init__(self, tensors):
+        self.tensors = tensors
+        self.dtype = tensors[0].dtype
+        self.encoding = getattr(tensors[0], "encoding", None)
+        self.shape = (sum(tensor.shape[0] for tensor in tensors), tensors[0].shape[1])
+
+    def raw_chunks(self):
+        # Every part must hold the bytes per row of the first one (the backend
+        # checks the total against the shape, which then fixes that size).
+        row_bytes = None
+        for tensor in self.tensors:
+            size = 0
+            for chunk in tensor.raw_chunks():
+                size += len(chunk)
+                yield chunk
+            if row_bytes is None and size % tensor.shape[0] == 0:
+                row_bytes = size // tensor.shape[0]
+            if size != (row_bytes or 0) * tensor.shape[0] or not size:
+                raise ValueError(f"tensor {_tensor_label(tensor)} has {size} bytes, which do "
+                                 f"not fit its {tensor.shape[0]} rows")
+
+    def row_arrays(self):
+        for tensor in self.tensors:
+            count = 0
+            for row in tensor.row_arrays():
+                count += 1
+                yield row
+            if count != tensor.shape[0]:
+                raise ValueError(f"tensor {_tensor_label(tensor)} has {count} rows, expected "
+                                 f"{tensor.shape[0]}")
+
+
+def _tensor_label(tensor):
+    name = getattr(tensor, "name", None)
+    return repr(name) if name is not None else f"of shape {list(tensor.shape)}"
+
+
+def _tensor_uses(graph, embed_name):
+    """How many times the graph names each tensor (``{i}`` and ``{e}`` expanded).
+
+    Only used to keep shared tensors out of fused ops: malformed parts are
+    skipped here and reported by the compiler.
+    """
+    uses = {embed_name: 1}
+
+    def add(name):
+        uses[name] = uses.get(name, 0) + 1
+
+    def scan(ops, block):
+        for op in ops if isinstance(ops, list) else ():
+            if not isinstance(op, dict):
+                continue
+            layers = op.get("layers")
+            if block is not None and isinstance(layers, list) and block not in layers:
+                continue
+            names = [op.get(key) for key in OP_TENSOR_KEYS]
+            experts = op.get("experts")
+            if op.get("op") == "moe" and type(experts) is int and 0 < experts <= MAX_EXPERTS:
+                names += [op[key].replace("{e}", str(expert)) for key in MOE_EXPERT_KEYS
+                          if isinstance(op.get(key), str) for expert in range(experts)]
+            for name in names:
+                if isinstance(name, str):
+                    add(name if block is None else name.replace("{i}", str(block)))
+
+    blocks, head = graph.get("blocks"), graph.get("head")
+    if isinstance(blocks, dict) and type(blocks.get("count")) is int:
+        for block in range(blocks["count"]):
+            scan(blocks.get("ops"), block)
+    if isinstance(head, dict):
+        scan(head.get("ops"), None)
+    return uses
+
+
 class _Compiler:
     """Turns graph ops into closures, checking names, attributes and shapes."""
 
@@ -490,6 +568,10 @@ class _Compiler:
         self.attention_heads = []  # KV heads of each attention op, in order
         self.attention_dims = []  # and their head_dim
         self._ropes = {}
+        #: How many times the graph names each tensor; ``None`` disables the
+        #: fusion of linear ops (a tensor used twice is never fused).
+        self.tensor_uses = None
+        self.fused_linears = 0
 
     def _vector_op(self, name, reference):
         """The backend's version of an element-wise op (see ``accel.VECTOR_OPS``),
@@ -570,6 +652,11 @@ class _Compiler:
                     raise GraphFormatError(f"{where} {kind}: 'layers' must list block numbers")
                 if block not in layers:
                     continue
+            group = self._linear_group(ops, index, sizes, block) if kind == "linear" else None
+            if group:
+                compiled.append(self._fused_linear(group, sizes, block))
+                fused.update(member for member, _op in group[1:])
+                continue
             run = builder(self, op, f"{where} {kind}", sizes, block)
             swiglu = self._swiglu(ops, index, sizes, location, block)
             if swiglu is not None:
@@ -577,6 +664,103 @@ class _Compiler:
                 fused.add(index + 1)
             compiled.append(run)
         return compiled
+
+    def _linear_group(self, ops, index, sizes, block):
+        """Consecutive ``linear`` ops from ``index`` that can run as one product.
+
+        The pattern is generic (no architecture names): ops right after one
+        another that read the same input, with the same ``layers``, matrices
+        of the same dtype, encoding and width, all with a bias or none, each
+        tensor used by no other op of the graph (tied embeddings and shared
+        matrices stay apart), and distinct outputs; an op that writes its own
+        input ends the group. Returns ``[(index, op), ...]`` with two or more
+        ops, or ``None``; anything unusual (a missing tensor, a wrong shape)
+        is left to the plain op, which reports it.
+        """
+        uses = self.tensor_uses
+        if uses is None:
+            return None
+        reader = self.weights.reader
+        first = ops[index]
+        source = first.get("in")
+        if not (isinstance(source, list) and len(source) == 1 and isinstance(source[0], str)
+                and source[0] in sizes):
+            return None
+        group, outs, kind = [], set(), None
+        for position in range(index, len(ops)):
+            op = ops[position]
+            if (not isinstance(op, dict) or op.get("op") != "linear" or op.get("in") != source
+                    or op.get("layers") != first.get("layers")
+                    or set(op) - _COMMON_KEYS - _OP_ATTRIBUTES["linear"]):
+                break
+            out, weight, bias = op.get("out"), op.get("weight"), op.get("bias")
+            if (not isinstance(out, str) or not out or out in outs
+                    or not isinstance(weight, str) or not weight
+                    or not (bias is None or isinstance(bias, str) and bias)):
+                break
+            weight = weight if block is None else weight.replace("{i}", str(block))
+            bias = bias if block is None or bias is None else bias.replace("{i}", str(block))
+            if weight not in reader or uses.get(weight) != 1 or (
+                    bias is not None and (bias not in reader or uses.get(bias) != 1)):
+                break
+            tensor = reader.tensor(weight)
+            if len(tensor.shape) != 2 or tensor.shape[1] != sizes[source[0]]:
+                break
+            if bias is not None:
+                bias_tensor = reader.tensor(bias)
+                if tuple(bias_tensor.shape) != (tensor.shape[0],):
+                    break
+            signature = (tensor.dtype, getattr(tensor, "encoding", None), tensor.shape[1],
+                         bias is None)
+            if kind is None:
+                kind = signature
+            elif signature != kind:
+                break
+            group.append((position, op))
+            outs.add(out)
+            if out == source[0]:
+                break  # later ops read the new value
+        return group if len(group) > 1 else None
+
+    def _fused_linear(self, group, sizes, block):
+        """One product with the matrices of ``group`` stacked by rows: each row
+        gives the doubles it gives alone, and the output is cut back into the
+        values of the original ops."""
+        reader = self.weights.reader
+        source = group[0][1]["in"][0]
+        tensors, outs, biases = [], [], []
+        for _index, op in group:
+            name = self._tensor_name(op, "weight", "fused linear", block)
+            tensor = reader.tensor(name)
+            tensors.append(tensor)
+            bias_name = self._tensor_name(op, "bias", "fused linear", block, None)
+            if bias_name is not None:
+                biases += self.weights.vector(bias_name, "fused linear", tensor.shape[0])
+            outs.append(op["out"])
+        stacked = _StackedTensor(tensors)
+        matrix = self.weights.backend.prepare_matrix(stacked.shape[0], stacked.shape[1], stacked)
+        bias = self.weights.backend.prepare_vector(biases) if biases else None
+        bounds = []
+        start = 0
+        for out, tensor in zip(outs, tensors):
+            bounds.append((out, start, start + tensor.shape[0]))
+            sizes[out] = tensor.shape[0]
+            start += tensor.shape[0]
+        self.fused_linears += 1
+        matvec = self.weights.backend.matvec
+        matmul = self.weights.backend.matmul
+
+        def run(env, _ctx):
+            result = matvec(matrix, env[source], bias)
+            for out, begin, end in bounds:
+                env[out] = result[begin:end]
+
+        def run_batch(envs, _contexts):
+            for env, result in zip(envs, matmul(matrix, [env[source] for env in envs], bias)):
+                for out, begin, end in bounds:
+                    env[out] = result[begin:end]
+        run.batch = run_batch
+        return run
 
     def _swiglu(self, ops, index, sizes, location, block):
         """``silu`` then ``mul`` by another value, as one op when the backend has
@@ -1266,15 +1450,18 @@ class GraphModel:
     (``"auto"``, ``"native"``, ``"process"`` or ``"python"``; default
     ``$WSBUILDER_ACCEL`` or ``"auto"``) or an
     :class:`~wsbuilder.accel.AccelBackend`, which the caller then closes;
-    ``accel_name`` tells which one runs.
+    ``accel_name`` tells which one runs. ``fuse`` (default true) merges
+    consecutive ``linear`` ops that read the same value into one product
+    (see :meth:`_Compiler._linear_group`); the results are the same doubles.
     """
 
     def __init__(self, spec, reader, tokenizer=None, *, max_context=None, path=None,
-                 accel=None):
+                 accel=None, fuse=True):
         if isinstance(accel, AccelBackend):
             self.accel, self._owns_accel = accel, False
         else:
             self.accel, self._owns_accel = create_backend(accel), True
+        self._fuse = bool(fuse)
         try:
             self._setup(spec, reader, tokenizer, max_context, path)
         except BaseException:
@@ -1314,14 +1501,15 @@ class GraphModel:
         return self.accel.name
 
     @classmethod
-    def load(cls, path, *, max_context=None, accel=None):
+    def load(cls, path, *, max_context=None, accel=None, fuse=True):
         """Load ``model.json`` (or the directory holding it), its weights and tokenizer,
         or a ``.gguf`` file directly.
 
         A GGUF file (recognised by its magic bytes) runs as it is: the graph
         comes from its metadata (:func:`~wsbuilder.graph_convert.open_gguf`) and
         the matrices are read from the file in their own dtype, without a
-        conversion step. See the class docstring for ``max_context`` and ``accel``.
+        conversion step. See the class docstring for ``max_context``, ``accel`` and
+        ``fuse``.
         """
         from .ndjson_model import ModelReader
 
@@ -1334,7 +1522,7 @@ class GraphModel:
             spec, tokenizer, weights = open_gguf(path)
             try:
                 return cls(spec, weights, tokenizer, max_context=max_context, path=path,
-                           accel=accel)
+                           accel=accel, fuse=fuse)
             except BaseException:
                 weights.close()
                 raise
@@ -1343,7 +1531,8 @@ class GraphModel:
         tokenizer = _spec_tokenizer(spec, base_dir)
         reader = ModelReader(_safe_path(base_dir, spec["weights"], "weights"))
         try:
-            return cls(spec, reader, tokenizer, max_context=max_context, path=path, accel=accel)
+            return cls(spec, reader, tokenizer, max_context=max_context, path=path, accel=accel,
+                       fuse=fuse)
         except BaseException:
             reader.close()
             raise
@@ -1375,6 +1564,8 @@ class GraphModel:
                 f"graph.blocks.count is {count} but the weights hold only {tensor_total} "
                 f"tensors"
             )
+        if self._fuse:
+            compiler.tensor_uses = _tensor_uses(graph, embed_name)
         self._blocks = []
         for block in range(count):
             sizes = {"x": self.hidden_size}
@@ -1395,6 +1586,8 @@ class GraphModel:
         self.logits_size = sizes["logits"]
         self._attention_heads = list(compiler.attention_heads)
         self._attention_dims = list(compiler.attention_dims)
+        #: Number of fused linear groups (``fuse=True``); 0 when nothing matched.
+        self.fused_linears = compiler.fused_linears
         # Tied embeddings: the head already stored the matrix; reuse its rows.
         self._embed_matrix = compiler.weights.matrices.get(embed_name)
         self._embed_tensor = self.reader.tensor(embed_name)

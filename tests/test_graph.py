@@ -831,6 +831,22 @@ class TestGraphValidation(_Model):
         self.assertRefused(change, "weights hold only")
         self.assertLess(time.monotonic() - started, 5.0)
 
+    def test_errors_inside_a_fusable_group_are_still_reported(self):
+        # ops 1-3 are q/k/v; the linear fusion leaves a bad op to the plain check.
+        with open(self.model_path) as handle:
+            original = handle.read()
+        for change, message in (
+                (lambda s: self.ops(s)[2].update(weight="blk.{i}.nope.weight"),
+                 "'blk.0.nope.weight' is missing"),
+                (lambda s: self.ops(s)[3].update(weight="blk.{i}.ffn_down.weight"),
+                 "has shape [16, 32]"),
+                (lambda s: self.ops(s)[3].update(extra=1), "unknown attribute(s) extra"),
+                (lambda s: s["graph"].update(head=["x"]), "graph.head must be an object")):
+            with self.subTest(message=message):
+                with open(self.model_path, "w") as handle:
+                    handle.write(original)
+                self.assertRefused(change, message)
+
     def test_head_must_produce_logits(self):
         self.assertRefused(lambda s: s["graph"]["head"]["ops"][-1].update(out="scores"),
                            "logits")
@@ -891,7 +907,7 @@ class TestGraphValidation(_Model):
         # A softcap in block 1 only changes block 1.
         self.edit_spec(lambda s: self.ops(s).append(
             {"op": "softcap", "in": ["x"], "out": "x", "cap": 0.5, "layers": [1]}))
-        model = self.load(self.model_path, accel="python")  # no fused ops
+        model = self.load(self.model_path, accel="python", fuse=False)  # no fused ops
         self.assertEqual([len(ops) for ops in model._blocks],
                          [len(self.ops(model.spec)) - 1, len(self.ops(model.spec))])
 
@@ -1380,8 +1396,9 @@ class TestCacheReuse(_Model):
         """Make the last attention of block 1 raise on call ``calls`` (a token
         stepped or a prefill batch), after it has appended its keys and values."""
         ops = self.model._blocks[1]
-        index = max(i for i, op in enumerate(self.model.spec["graph"]["blocks"]["ops"])
-                    if op["op"] == "attention")
+        # Compiled ops, not graph ops: fused linears leave fewer closures.
+        index = max(i for i, op in enumerate(ops)
+                    if op.__qualname__.startswith("_Compiler._attention."))
         original = ops[index]
         count = [0]
 
