@@ -425,6 +425,19 @@ class _Case(unittest.TestCase):
             self.assertLessEqual(worst, tolerance * max(1.0, max(map(abs, ref))),
                                  f"position {position}")
 
+    def assert_fusion_exact(self, model, tokens):
+        """The fused linear ops give the doubles of the plain ones (``fuse=False``),
+        token by token and in prefill batches."""
+        plain = GraphModel.load(model.path, accel=model.accel, fuse=False)
+        self.addCleanup(plain.close)
+        self.assertEqual(plain.fused_linears, 0)
+        self.assertEqual(stepped(model, tokens)[0], stepped(plain, tokens)[0])
+        for batch in (1, 3, 32):
+            (logits, cache), (expected, expected_cache) = (
+                prefilled(model, tokens, batch), prefilled(plain, tokens, batch))
+            self.assertEqual(logits, expected, f"batch {batch}")
+            self.assertEqual(cache.slots, expected_cache.slots, f"batch {batch}")
+
 
 GEMMA_SPECIALS = [("<start_of_turn>", 4), ("<end_of_turn>", 4)]
 PHI3_SPECIALS = [("<|system|>", 4), ("<|user|>", 4), ("<|assistant|>", 4), ("<|end|>", 4),
@@ -445,6 +458,7 @@ class TestArchitectures(_Case):
             logits, cache = prefilled(model, self.tokens, batch)
             self.assertEqual(logits, expected_logits, f"batch {batch}")
             self.assertEqual(cache.slots, expected_cache.slots, f"batch {batch}")
+        self.assert_fusion_exact(model, self.tokens)
         if model.accel_name == "native":
             # The element-wise ops in C give the doubles of their Python versions.
             self.assertTrue(model.accel.vector_ops)
@@ -600,16 +614,25 @@ class TestKQuants(_Case):
             weights[name] = [values[row * cols:(row + 1) * cols] for row in range(len(value))]
         path = write_model_gguf(self.path("q.gguf"), cfg, weights, tokenizer_kv, quantized)
         model = self.convert(path)
-        with ModelReader(self.path("out", "weights.ndjson")) as reader:
-            dtypes = {name: reader.tensor(name).dtype for name in reader.names()}
+        dtypes = {name: model.reader.tensor(name).dtype for name in model.reader.names()}
         self.assertEqual(dtypes["token_embd.weight"], "Q6_K")
         self.assertEqual(dtypes["blk.0.attn_q.weight"], "Q4_K")
         self.assertEqual(dtypes["blk.0.ffn_down.weight"], "Q5_K")
         self.assertEqual(dtypes["blk.0.attn_norm.weight"], "F32")
-        # The NDJSON file is about 4/3 of the GGUF (base64), far from F32's 8x.
-        self.assertLess(os.path.getsize(self.path("out", "weights.ndjson")),
-                        2 * os.path.getsize(path))
+        if not self.direct:
+            # The NDJSON file is about 4/3 of the GGUF (base64), far from F32's 8x.
+            self.assertLess(os.path.getsize(self.path("out", "weights.ndjson")),
+                            2 * os.path.getsize(path))
         self.assert_logits(model, cfg, weights, [3, 104, 257, 12], tolerance=1e-7)
+        # q/k/v and gate/up per block; in block 1 only q/k (v is Q6_K, not Q4_K).
+        self.assertEqual(model.fused_linears, 4)
+        self.assert_fusion_exact(model, [3, 104, 257, 12])
+
+
+class TestKQuantsFromGGUF(TestKQuants):
+    """The same K-quant model read straight from the .gguf file (``raw`` encoding)."""
+
+    direct = True
 
 
 class TestSentencePiece(unittest.TestCase):

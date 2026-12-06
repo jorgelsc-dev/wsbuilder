@@ -463,6 +463,12 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   `extend` por cabeza); `native` usa `wsb_attend_heads` (ABI 6: items
   (query, cabeza KV) en rangos `item_start`/`item_end` para hilos, cada uno con
   `wsb_attend`, también para `attend` de un token) y `wsb_kv_scatter`.
+  Fusión al cargar (`fuse=True` en `GraphModel`/`load`; `fused_linears` cuenta
+  los grupos): `_Compiler._linear_group` junta las `linear` seguidas con la
+  misma entrada, `layers`, dtype/encoding/ancho y bias (todas o ninguna) cuyos
+  tensores no usa otra op (`_tensor_uses`); `_StackedTensor` las apila por
+  filas en una sola matriz del backend (sin copias aparte) y la salida se corta
+  por op. Bit a bit igual que sin fusión.
   Ops v1 en `GRAPH_OPS` (rms_norm, layer_norm, linear, add, mul,
   scale, silu, gelu, gelu_tanh, relu, split, head_rms_norm, rope neox/interleaved
   con `freq_factors`, `scaling` linear/yarn y `mscale`, attention con
@@ -501,7 +507,7 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   (por defecto un bucle; `native` usa `wsb_matmul`: decodifica cada
   fila una vez a double y la aplica a grupos de 4 vectores con el mismo orden
   de sumas que `wsb_matvec`; `MATMUL_RANGES_PER_THREAD` rangos de filas por
-  hilo). `GraphModel.load(path, accel=None)` o `$WSBUILDER_ACCEL`
+  hilo). `GraphModel.load(path, accel=None, fuse=True)` o `$WSBUILDER_ACCEL`
   (`ACCEL_BACKENDS`: `auto`, `native`, `process`, `python`). `auto` prueba
   `native` y cae a `python`; `process` (pool con `multiprocessing.shared_memory`)
   solo si se pide, porque con spawn/forkserver los workers reimportan el script
