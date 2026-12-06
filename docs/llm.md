@@ -428,9 +428,10 @@ rapido que un denso de su tamano.
 
 ### Ejecutar
 
-`GraphModel.load(path, max_context=None, accel=None, fuse=True)` acepta
+`GraphModel.load(path, max_context=None, accel=None, fuse=True, fast=None)` acepta
 `model.json` o su directorio; `accel` elige el backend de calculo (ver
-[Aceleracion](#aceleracion)) y `fuse` la fusion de matrices al cargar.
+[Aceleracion](#aceleracion)), `fuse` la fusion de matrices al cargar y
+`fast=True` el [modo rapido int8](#modo-rapido-int8), desactivado por defecto.
 `max_context` (por defecto el menor de `config.context_length` y 4096) limita
 prompt + respuesta; un prompt mas largo lanza `ValueError` y la generacion se
 detiene con `finish_reason="length"` al llegar al limite.
@@ -599,6 +600,62 @@ Para forzar el codigo escalar: `NativeAccel(simd="none")` o
 disponible lanza `AccelError`; con `accel="auto"` eso hace caer al backend
 `python` con un aviso, no al `native` escalar, asi que en esas CPUs deja
 `auto`. `backend.describe()["simd"]` indica el nivel activo.
+
+#### Modo rapido int8
+
+Opcional y **desactivado por defecto**: `GraphModel.load(path, fast=True)`
+(tambien `LanguageModel.from_file/from_graph(..., fast=True)`,
+`store.load(id, fast=True)`, `NativeAccel(fast=True)` o
+`create_backend("native", fast=True)`), o la variable `WSBUILDER_ACCEL_FAST=1`
+cuando no se pasa `fast`. Multiplica las matrices cuantizadas por bloques
+como llama.cpp: cada vector de entrada se cuantiza una vez por producto a
+int8 por bloques (32 valores, escala `amax/127`, para Q8_0, Q4_0, Q4_1, Q5_0 y
+Q5_1; 256 valores para Q2_K..Q6_K), los pesos se desempaquetan a enteros y
+los productos son sumas enteras (exactas) que solo al final se multiplican
+por las escalas de los bloques, en double. En AVX2 usa
+`_mm256_maddubs_epi16`/`_mm256_madd_epi16`.
+
+- **Que rompe:** los logits ya no son identicos bit a bit a los del backend
+  `python` ni a los del modo exacto: cada producto tiene un error relativo de
+  ~1e-3 respecto a `sum |w x|` (la cuantizacion de la entrada), del orden del
+  de llama.cpp. El texto greedy puede separarse del exacto tras unos tokens.
+- **Que conserva:** los resultados no dependen del numero de hilos ni del
+  nivel SIMD (escalar y AVX2 dan los mismos doubles: la parte entera es exacta
+  y la combinacion con las escalas sigue el mismo orden), y el prefill por
+  lotes da los mismos logits que token a token. Las matrices F32, F16, BF16 y
+  F64 siguen exactas.
+- **Donde:** solo el backend `native`. `accel="python"` o `"process"` con
+  `fast=True` lanzan `ValueError`; `auto` que cae a `python` corre exacto
+  (`model.fast` es `False`). Con un backend ya creado, `fast` debe ser `None`
+  o igual al suyo. `model.fast` y `backend.describe()["fast"]` dicen si esta
+  activo. Una entrada no finita da `NaN` en las filas cuantizadas.
+
+Cifras (Intel i7-1355U, 12 hilos, AVX2, `benchmarks/graph_llm.py --fast`,
+ejecuciones exacta y rapida intercaladas, carga media por debajo de 1,5 al
+empezar cada una; rangos de 2-3 rondas):
+
+| Modelo | Modo | Prompt (tokens/s) | Generacion (tokens/s) | Primer token |
+| --- | --- | --- | --- | --- |
+| Qwen3-4B Q4_K_M | exacto | 5,8-6,2 | 2,0-2,2 | 37-40 s |
+| Qwen3-4B Q4_K_M | rapido | 15,3-16,6 | 4,3-5,3 | 14-15 s |
+| Qwen3-0.6B Q8_0 | exacto | 74-85 | 26-28 | 2,7-3,1 s |
+| Qwen3-0.6B Q8_0 | rapido | 78-90 | 20-24 | 2,6-3,0 s |
+
+Con K-quants el modo rapido multiplica la velocidad por 2-2,7: el producto
+exacto decodifica cada peso a float y el entero no (un matvec Q4_K de
+9728x2560 pasa de ~22 a ~42 GMAC/s con 12 hilos). Con Q8_0 la generacion
+ya esta limitada por el ancho de banda de memoria (~30 GB/s): los productos
+tardan ~20 % menos, pero el tiempo por token queda dentro del ruido de la
+maquina, y en estas rondas fue algo peor. Para Q8_0 no compensa salvo en
+el prompt. En CPUs sin AVX2 el modo rapido acelera la generacion (matvec)
+pero no el prompt: el matmul entero escalar es mas lento que el exacto.
+
+Calidad: la perplejidad de un texto fijo en espanol cambia de 21,04 a 20,85
+(0.6B, 160 tokens) y de 17,10 a 17,19 (4B, 96 tokens). El token mas probable
+coincide con el del modo exacto en 154 de 159 posiciones (0.6B) y en 93 de 95
+(4B). En greedy, el 4B da los mismos 8 tokens. El 0.6B coincide en los
+primeros 15 de 32 y despues reformula con sentido ("...si la latencia esta
+causada por la conexion fria" frente a "...si la conexion esta fria").
 
 La biblioteca se guarda en `$WSBUILDER_CACHE/accel` (por defecto
 `~/.cache/wsbuilder/accel`):
@@ -824,7 +881,7 @@ store.verify(record.id)                          # comprueba todos los archivos
   arquitectura no soportada, el `NotImplementedError` del conversor. El
   origen queda como `convert:<id o ruta>`.
 - **`load(id, accel=None, max_context=None, **opciones)`.** Usa
-  `LanguageModel.from_graph`; `accel` y `max_context` van a `GraphModel` y el
+  `LanguageModel.from_graph`; `accel`, `max_context` y `fast` van a `GraphModel` y el
   resto son opciones de generacion por defecto.
 - **`open(id)`** devuelve el `ModelReader` de los pesos (no ejecuta el modelo).
 

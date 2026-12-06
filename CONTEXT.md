@@ -513,7 +513,7 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   principal (requiere `if __name__ == "__main__":`). `native` (solo POSIX) compila
   `_accel_kernels.c` en tiempo de ejecución con el compilador del sistema
   (`$CC`, `CFLAGS` sin `-march=native` ni `-ffast-math`, con `-pthread`), lo
-  carga con `ctypes`. Hilos (ABI 7): pool POSIX en C por instancia
+  carga con `ctypes`. Hilos (ABI 8): pool POSIX en C por instancia
   (`wsb_pool_create(threads, spin_ns)`/`wsb_pool_destroy`, guardado con
   `weakref.finalize`, `atexit=False`); `wsb_pool_matvec`/`wsb_pool_matmul`/
   `wsb_pool_attend_heads` (una llamada ctypes por producto, argumentos
@@ -561,6 +561,20 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   `$WSBUILDER_ACCEL_SIMD` (`SIMD_LEVELS`: `auto`, `avx2`, `none`; `avx2` sin
   soporte → `AccelError`, y `auto` cae entonces a `python`); `describe()["simd"]`
   da el nivel activo.
+  Modo rápido opcional (inexacto, desactivado por defecto): `fast=True` en
+  `GraphModel.load`/`__init__`, `LanguageModel.from_file`/`from_graph`,
+  `ModelStore.load`, `NativeAccel` o `create_backend`, o `$WSBUILDER_ACCEL_FAST=1`
+  (`ENV_FAST`, solo si `fast` es `None`; solo lo sigue `native`). Para matrices
+  de bloques, `wsb_pool_matmul_q8` (job `WSB_JOB_Q8`, zona propia antes del
+  pool en `_accel_kernels.c`) cuantiza cada vector una vez en el llamante a int8
+  por bloque (32 o 256, escala `amax/127` en double, sumas por 16) y hace
+  productos enteros con los pesos desempaquetados (`wsb_qblock`; K-quants como
+  valores cuantizados sin signo ≤ 63 con escala y mínimo por 16), combinados con las
+  escalas en double y en orden fijo: escalar = AVX2 (`maddubs`/`madd`) y
+  cualquier número de hilos dan los mismos doubles; `matvec` = `matmul` de
+  uno. F32/F16/BF16/F64 siguen exactos. `python`/`process` con `fast=True` →
+  `ValueError`; `auto` que cae a `python` corre exacto. `model.fast` y
+  `describe()["fast"]` lo indican.
 - Formato de modelos (`ndjson_model.py`): único formato de modelo y pesos del
   proyecto. Archivo NDJSON: línea 1 `{"format": "wsbuilder-model", "version": 1,
   "architecture", "name", "metadata", "tensor_count"}`; cada línea siguiente un

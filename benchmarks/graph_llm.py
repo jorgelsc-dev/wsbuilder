@@ -16,7 +16,10 @@ another checkout gives the "before"::
 
     python benchmarks/graph_llm.py path/to/model.gguf --src ../other-checkout/src
 
-Versions without ``cache=`` still run the first turn.
+Versions without ``cache=`` still run the first turn. ``--fast`` loads the
+model with ``fast=True`` (the inexact int8 products of the native backend);
+the first answer's token ids go to the JSON report, so two runs can be
+compared for agreement.
 """
 
 import argparse
@@ -154,15 +157,21 @@ def run(args):
     package = os.path.dirname(os.path.abspath(wsbuilder.graph.__file__))
     report = {"model": os.path.abspath(args.model), "src": os.path.dirname(package),
               "cpu_count": os.cpu_count(), "loadavg_before": _loadavg()}
+    options = {"fast": True} if args.fast else {}
     start = time.perf_counter()
-    model = GraphModel.load(args.model, accel=args.accel, max_context=args.max_context)
+    model = GraphModel.load(args.model, accel=args.accel, max_context=args.max_context,
+                            **options)
     try:
         report["load_s"] = time.perf_counter() - start
         report["accel"] = getattr(model, "accel_name", None)
+        report["fast"] = bool(getattr(model, "fast", False))
         report["max_context"] = model.max_context
         messages = [{"role": "user", "content": QUESTIONS[0]}]
         ids = _encode(model, messages, args.system_repeat)
         cache, answer, report["turn1"] = first_turn(model, ids, args.decode)
+        report["answer_ids"] = list(answer)
+        if model.tokenizer is not None:
+            report["answer_text"] = model.tokenizer.decode(answer)
         report["turns"] = []
         supports_cache = "cache" in inspect.signature(model._pieces).parameters
         if args.turns > 1 and not supports_cache:
@@ -188,7 +197,7 @@ def run(args):
 
 def print_report(report):
     rows = [("model", report["model"]), ("src", report["src"]),
-            ("accel", report.get("accel")),
+            ("accel", report.get("accel")), ("fast", report.get("fast")),
             ("cpu_count", report["cpu_count"]), ("max_context", report.get("max_context")),
             ("loadavg_before", report["loadavg_before"]),
             ("loadavg_after", report["loadavg_after"]), ("load_s", report.get("load_s"))]
@@ -196,6 +205,8 @@ def print_report(report):
     for result in report.get("turns", []):
         rows += [(f"turn{result['turn']}.{key}", value) for key, value in result.items()
                  if key != "turn"]
+    if "answer_text" in report:
+        rows.append(("answer_text", repr(report["answer_text"][:80])))
     if "note" in report:
         rows.append(("note", report["note"]))
     width = max(len(name) for name, _value in rows)
@@ -207,6 +218,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("model", help="model.json, its directory or a .gguf file")
     parser.add_argument("--accel", default=None, help="auto, native, process or python")
+    parser.add_argument("--fast", action="store_true",
+                        help="int8 products (fast=True; not bit-identical to the exact mode)")
     parser.add_argument("--decode", type=int, default=16, help="tokens to generate per turn")
     parser.add_argument("--turns", type=int, default=1, help="chat turns (2+ uses cache=)")
     parser.add_argument("--max-context", type=int, default=None, help="max_context of the model")

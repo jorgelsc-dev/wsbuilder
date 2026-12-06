@@ -56,6 +56,7 @@ from collections.abc import Mapping
 
 from .accel import (
     AccelBackend,
+    _requested_fast,
     _softmax,
     create_backend,
     ref_add,
@@ -1453,14 +1454,26 @@ class GraphModel:
     ``accel_name`` tells which one runs. ``fuse`` (default true) merges
     consecutive ``linear`` ops that read the same value into one product
     (see :meth:`_Compiler._linear_group`); the results are the same doubles.
+
+    ``fast=True`` (off by default; ``None`` follows ``$WSBUILDER_ACCEL_FAST``)
+    runs the products of block-quantized matrices with int8 activations, like
+    llama.cpp (see :mod:`wsbuilder.accel`): faster, but the logits are no
+    longer bit-identical to the exact backends. It needs the ``native``
+    backend (``python`` and ``process`` raise ``ValueError``; ``auto``
+    falling back to ``python`` runs exact). With a backend object, ``fast``
+    must be left ``None`` or match its own ``fast``. :attr:`fast` tells
+    whether the mode is on.
     """
 
     def __init__(self, spec, reader, tokenizer=None, *, max_context=None, path=None,
-                 accel=None, fuse=True):
+                 accel=None, fuse=True, fast=None):
         if isinstance(accel, AccelBackend):
+            if fast is not None and _requested_fast(fast) != accel.fast:
+                raise ValueError(f"fast={fast!r} does not match the backend given (its fast is "
+                                 f"{accel.fast}); create the backend with the mode wanted")
             self.accel, self._owns_accel = accel, False
         else:
-            self.accel, self._owns_accel = create_backend(accel), True
+            self.accel, self._owns_accel = create_backend(accel, fast=fast), True
         self._fuse = bool(fuse)
         try:
             self._setup(spec, reader, tokenizer, max_context, path)
@@ -1500,16 +1513,21 @@ class GraphModel:
         """The name of the algebra backend: ``native``, ``process`` or ``python``."""
         return self.accel.name
 
+    @property
+    def fast(self):
+        """True when the products use the inexact int8 mode (``fast=True``)."""
+        return bool(getattr(self.accel, "fast", False))
+
     @classmethod
-    def load(cls, path, *, max_context=None, accel=None, fuse=True):
+    def load(cls, path, *, max_context=None, accel=None, fuse=True, fast=None):
         """Load ``model.json`` (or the directory holding it), its weights and tokenizer,
         or a ``.gguf`` file directly.
 
         A GGUF file (recognised by its magic bytes) runs as it is: the graph
         comes from its metadata (:func:`~wsbuilder.graph_convert.open_gguf`) and
         the matrices are read from the file in their own dtype, without a
-        conversion step. See the class docstring for ``max_context``, ``accel`` and
-        ``fuse``.
+        conversion step. See the class docstring for ``max_context``, ``accel``,
+        ``fuse`` and ``fast``.
         """
         from .ndjson_model import ModelReader
 
@@ -1522,7 +1540,7 @@ class GraphModel:
             spec, tokenizer, weights = open_gguf(path)
             try:
                 return cls(spec, weights, tokenizer, max_context=max_context, path=path,
-                           accel=accel, fuse=fuse)
+                           accel=accel, fuse=fuse, fast=fast)
             except BaseException:
                 weights.close()
                 raise
@@ -1532,7 +1550,7 @@ class GraphModel:
         reader = ModelReader(_safe_path(base_dir, spec["weights"], "weights"))
         try:
             return cls(spec, reader, tokenizer, max_context=max_context, path=path, accel=accel,
-                       fuse=fuse)
+                       fuse=fuse, fast=fast)
         except BaseException:
             reader.close()
             raise

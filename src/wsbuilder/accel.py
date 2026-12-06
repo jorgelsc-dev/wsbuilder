@@ -22,6 +22,13 @@ this repository and using only the standard library:
   same operations in the same order, so the results are bit-identical to the
   scalar kernels;
   ``simd="none"`` (or ``$WSBUILDER_ACCEL_SIMD=none``) forces the scalar code.
+  ``fast=True`` (or ``$WSBUILDER_ACCEL_FAST=1``; off by default) multiplies
+  the block-quantized matrices like llama.cpp: each input vector is
+  quantized to int8 per block (32 values, or 256 for the K-quants) and the
+  products are integer sums scaled by the block scales. Faster, but no
+  longer bit-identical to the reference (about 1e-3 relative error per
+  product); still the same doubles whatever the threads or SIMD level.
+  F32/F16/BF16/F64 matrices stay exact.
 * ``process``: no compiler needed. Large matrices live in
   :mod:`multiprocessing.shared_memory` and a pool of processes computes row
   ranges with the Python reference loop, so the results are the same as
@@ -92,6 +99,9 @@ __all__ = [
 ACCEL_BACKENDS = ("auto", "native", "process", "python")
 ENV_ACCEL = "WSBUILDER_ACCEL"
 ENV_SIMD = "WSBUILDER_ACCEL_SIMD"
+#: ``1``/``true``/``yes``/``on`` turns on the fast mode of the native backend
+#: when ``fast`` is not given; ``0``/``false``/``no``/``off`` or unset leaves it off.
+ENV_FAST = "WSBUILDER_ACCEL_FAST"
 #: SIMD kernels of the native backend: ``auto`` (the best the CPU runs),
 #: ``avx2`` (an error without it) or ``none`` (scalar C).
 SIMD_LEVELS = ("auto", "avx2", "none")
@@ -112,7 +122,7 @@ NATIVE_SPIN_NS = 20_000
 #: Matrices with fewer multiply-adds stay in the parent process.
 PROCESS_MIN_MACS = 1 << 18
 MAX_THREADS = 32
-_ABI_VERSION = 7
+_ABI_VERSION = 8
 #: ``array`` typecode of a C pointer (the KV head addresses passed to C).
 _POINTER_TYPECODE = next(code for code in "QLI" if array.array(code).itemsize
                          == ctypes.sizeof(ctypes.c_void_p))
@@ -479,6 +489,8 @@ class AccelBackend:
     """
 
     name = "base"
+    #: True when products may use the fast, inexact int8 mode (native only).
+    fast = False
 
     def prepare_matrix(self, rows, cols, source):
         raise NotImplementedError
@@ -561,7 +573,7 @@ class AccelBackend:
                     rows[head].extend(vector[head * head_dim:(head + 1) * head_dim])
 
     def describe(self):
-        return {"name": self.name}
+        return {"name": self.name, "fast": self.fast}
 
     def close(self):
         """Free pools and buffers (idempotent)."""
@@ -624,13 +636,18 @@ class NativeAccel(AccelBackend):
     reference when the backend starts and any that does not give the same
     doubles stays in Python (``vector_ops`` lists those in C;
     ``vector_ops=False`` keeps them all in Python).
+
+    ``fast`` (default ``$WSBUILDER_ACCEL_FAST``, else false) turns on the
+    int8 mode of the module docstring for the block-quantized matrices; the
+    attribute tells whether it is on. Off, every product is exact.
     """
 
     name = "native"
 
     def __init__(self, *, threads=None, cache_dir=None, compiler=None,
                  chunk_macs=NATIVE_CHUNK_MACS, simd=None, vector_ops=True,
-                 spin_ns=NATIVE_SPIN_NS):
+                 spin_ns=NATIVE_SPIN_NS, fast=None):
+        self.fast = _requested_fast(fast)
         self.threads = _native_threads(threads)
         self.chunk_macs = max(1, int(chunk_macs))
         self.spin_ns = max(0, int(spin_ns))
@@ -642,6 +659,7 @@ class NativeAccel(AccelBackend):
         self._library = library
         self._matvec = library.wsb_pool_matvec
         self._matmul = library.wsb_pool_matmul
+        self._matmul_q8 = library.wsb_pool_matmul_q8
         self._attend = library.wsb_attend
         self._attend_heads = library.wsb_pool_attend_heads
         self._kv_scatter = library.wsb_kv_scatter
@@ -840,9 +858,11 @@ class NativeAccel(AccelBackend):
             bias = array.array("d", bias)
         xs = _doubles(x)
         out = array.array("d", bytes(8 * rows))
-        if self._matvec(pool, self._simd_code, matrix.code, matrix.address, xs.buffer_info()[0],
-                        None if bias is None else bias.buffer_info()[0], out.buffer_info()[0],
-                        rows, cols, self.chunk_macs):
+        if self.fast and matrix.dtype in DEQUANTIZED_TYPES:
+            self._fast_product(pool, matrix, xs, 1, bias, out)
+        elif self._matvec(pool, self._simd_code, matrix.code, matrix.address,
+                          xs.buffer_info()[0], None if bias is None else bias.buffer_info()[0],
+                          out.buffer_info()[0], rows, cols, self.chunk_macs):
             raise AccelError("the native matvec kernel refused its arguments")
         return out
 
@@ -870,12 +890,25 @@ class NativeAccel(AccelBackend):
         for x in xs:
             packed.extend(_doubles(x))
         out = array.array("d", bytes(8 * rows * count))
-        if self._matmul(pool, self._simd_code, matrix.code, matrix.address,
-                        packed.buffer_info()[0], count,
-                        None if bias is None else bias.buffer_info()[0], out.buffer_info()[0],
-                        rows, cols, self.chunk_macs):
+        if self.fast and matrix.dtype in DEQUANTIZED_TYPES:
+            self._fast_product(pool, matrix, packed, count, bias, out)
+        elif self._matmul(pool, self._simd_code, matrix.code, matrix.address,
+                          packed.buffer_info()[0], count,
+                          None if bias is None else bias.buffer_info()[0], out.buffer_info()[0],
+                          rows, cols, self.chunk_macs):
             raise AccelError("the native matmul kernel refused its arguments")
         return [out[index * rows:(index + 1) * rows] for index in range(count)]
+
+    def _fast_product(self, pool, matrix, packed, count, bias, out):
+        """The int8 product of ``count`` vectors (``packed``) into ``out``."""
+        code = self._matmul_q8(pool, self._simd_code, matrix.code, matrix.address,
+                               packed.buffer_info()[0], count,
+                               None if bias is None else bias.buffer_info()[0],
+                               out.buffer_info()[0], matrix.rows, matrix.cols, self.chunk_macs)
+        if code == -2:
+            raise MemoryError("the native fast product could not allocate its buffers")
+        if code:
+            raise AccelError("the native fast product refused its arguments")
 
     def attend(self, q, keys, values, heads, kv_heads, head_dim, start, scale, softcap):
         length = _check_attention(q, keys, values, heads, kv_heads, head_dim, start)
@@ -963,7 +996,7 @@ class NativeAccel(AccelBackend):
 
     def describe(self):
         return {"name": self.name, "threads": self.threads, "pool_threads": self.pool_threads,
-                "simd": self.simd, "library": self.library_path,
+                "simd": self.simd, "fast": self.fast, "library": self.library_path,
                 "compiled_now": self.compiled, "vector_ops": list(self.vector_ops)}
 
     def close(self):
@@ -1259,8 +1292,8 @@ class ProcessAccel(AccelBackend):
             raise AccelError("the worker processes skipped rows")
 
     def describe(self):
-        return {"name": self.name, "workers": self.workers, "start_method": self.start_method,
-                "shared_segments": len(self._segments)}
+        return {"name": self.name, "fast": False, "workers": self.workers,
+                "start_method": self.start_method, "shared_segments": len(self._segments)}
 
     def close(self):
         with self._lock:
@@ -1495,6 +1528,9 @@ def _open_library(path):
     library.wsb_pool_matmul.restype = ctypes.c_int
     library.wsb_pool_matmul.argtypes = [pointer, ctypes.c_int, ctypes.c_int, pointer, pointer,
                                         int64, pointer, pointer, int64, int64, int64]
+    library.wsb_pool_matmul_q8.restype = ctypes.c_int
+    library.wsb_pool_matmul_q8.argtypes = [pointer, ctypes.c_int, ctypes.c_int, pointer, pointer,
+                                           int64, pointer, pointer, int64, int64, int64]
     library.wsb_pool_attend_heads.restype = ctypes.c_int
     library.wsb_pool_attend_heads.argtypes = [pointer, pointer, pointer, pointer, pointer, int64,
                                               int64, int64, int64, pointer, pointer,
@@ -1577,6 +1613,25 @@ def _requested_simd(simd):
     return simd.strip().lower()
 
 
+_TRUE = ("1", "true", "yes", "on")
+_FALSE = ("", "0", "false", "no", "off")
+
+
+def _requested_fast(fast):
+    """``fast`` as a bool; ``None`` reads ``$WSBUILDER_ACCEL_FAST`` (default off)."""
+    if fast is None:
+        value = os.environ.get(ENV_FAST, "").strip().lower()
+        if value in _TRUE:
+            return True
+        if value in _FALSE:
+            return False
+        raise ValueError(f"{ENV_FAST} must be one of 1, true, yes, on, 0, false, no, off, "
+                         f"not {value!r}")
+    if not isinstance(fast, bool):
+        raise ValueError(f"fast must be True, False or None, not {fast!r}")
+    return fast
+
+
 def _simd_level(library, requested):
     """The SIMD level name to run: ``requested`` resolved against the CPU."""
     supported = "avx2" if library.wsb_simd_level() >= _SIMD_CODES["avx2"] else "none"
@@ -1600,7 +1655,7 @@ def _requested(name):
 
 
 def create_backend(name=None, *, threads=None, cache_dir=None, compiler=None,
-                   start_method=None):
+                   start_method=None, fast=None):
     """A backend by name: ``auto`` (default, or ``$WSBUILDER_ACCEL``), ``native``,
     ``process`` or ``python``.
 
@@ -1610,16 +1665,27 @@ def create_backend(name=None, *, threads=None, cache_dir=None, compiler=None,
     :class:`ProcessAccel`). An explicit ``native`` that cannot build raises
     :class:`AccelError`. ``threads`` sets the native threads or the worker
     processes.
+
+    ``fast=True`` asks for the inexact int8 mode of the native backend (see
+    the module docstring); ``python`` and ``process`` refuse it with
+    :class:`ValueError` and ``auto`` falling back to ``python`` runs exact
+    (the backend's ``fast`` attribute is then false). ``None`` (the
+    default) reads ``$WSBUILDER_ACCEL_FAST``, which only the native backend
+    follows.
     """
     name = _requested(name)
+    if fast is not None:
+        fast = _requested_fast(fast)
+        if fast and name in ("python", "process"):
+            raise ValueError(f"fast=True needs the native backend, not {name!r}")
     if name == "python":
         return PythonAccel()
     if name == "process":
         return ProcessAccel(workers=threads, start_method=start_method)
     if name == "native":
-        return NativeAccel(threads=threads, cache_dir=cache_dir, compiler=compiler)
+        return NativeAccel(threads=threads, cache_dir=cache_dir, compiler=compiler, fast=fast)
     try:
-        return NativeAccel(threads=threads, cache_dir=cache_dir, compiler=compiler)
+        return NativeAccel(threads=threads, cache_dir=cache_dir, compiler=compiler, fast=fast)
     except AccelError as exc:
         get_log().warning("accel.fallback", f"native kernels unavailable ({exc}); using the "
                           "python backend (WSBUILDER_ACCEL=process runs worker processes)")
@@ -1637,5 +1703,6 @@ def describe(cache_dir=None, compiler=None):
         cached = path if os.path.exists(path) else None
     return {"requested": os.environ.get(ENV_ACCEL) or "auto", "backends": ACCEL_BACKENDS,
             "simd": os.environ.get(ENV_SIMD) or "auto",
+            "fast": os.environ.get(ENV_FAST) or "0",
             "cpu_count": os.cpu_count() or 1, "compiler": command, "cache_dir": directory,
             "cached_library": cached}
