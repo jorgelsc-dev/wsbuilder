@@ -206,6 +206,28 @@ next pull request moves those entries under the new version heading.
   on an i7-1355U); with all threads the gain is smaller (memory-bound).
   `NativeAccel(simd="none")` or `WSBUILDER_ACCEL_SIMD=none` forces the scalar
   kernels; `describe()` reports the level in use.
+- The native accelerator runs each product with one ctypes call on a thread
+  pool written in C (POSIX threads, kernel ABI 7) instead of a
+  `ThreadPoolExecutor`: `matvec`, `matmul` and the attention (`attend`,
+  `attend_batch`) are split in blocks of about `NATIVE_CHUNK_MACS` (2^14)
+  multiply-adds that the calling thread and the workers take from an atomic
+  counter, so performance and efficiency cores share the work dynamically,
+  and idle workers spin briefly (`NATIVE_SPIN_NS`, 20 us) before they sleep.
+  Results stay bit-identical with any number of threads. `NativeAccel`
+  defaults to the CPUs in the process's affinity mask
+  (`os.sched_getaffinity`); `describe()["pool_threads"]` reports the threads
+  started. `close()` waits for the products in progress, a collected backend
+  stops its pool, concurrent callers never block each other and a forked
+  child starts a pool of its own. `attend` and `attend_batch` on a closed
+  native backend now raise `ValueError` like `matvec` (before, only when the
+  work was split over threads). `MATMUL_RANGES_PER_THREAD` is gone. On an
+  i7-1355U (12 threads, load average below 1.5 at the start of each run),
+  Qwen3-0.6B Q8_0 with a 229-token prompt decodes at 20-23 tokens/s instead
+  of 10-12 and computes the prompt at 70-76 tokens/s instead of 42-44; with a
+  571-token prompt, 11-11.5 instead of 8.5-8.8 (prompt: 52-62 instead of 37).
+  Qwen3-4B Q4_K_M: 2.1 instead of 1.7 tokens/s (prompt: 6.4 instead of 5.5).
+  Logits and KV cache keep the same SHA-256 as before, with 1, 5 or 12
+  threads.
 
 ### Fixed
 

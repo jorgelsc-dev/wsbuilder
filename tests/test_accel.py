@@ -5,14 +5,15 @@ import math
 import operator
 import os
 import random
+import signal
 import stat
 import struct
 import sys
 import tempfile
 import threading
-import time
 import tomllib
 import unittest
+import warnings
 from concurrent.futures.process import BrokenProcessPool
 from multiprocessing import shared_memory
 from pathlib import Path
@@ -350,8 +351,8 @@ class TestNativeBackend(_BackendCases, _Close):
             self.backend.matvec(matrix, random_vector(8, 2))
 
     def test_single_range_products_after_close_raise(self):
-        # The direct kernel path does not call _executor: it must still honor
-        # close(), both because there is one thread and because work is small.
+        # Products that run in the calling thread must still honor close(),
+        # both because there is one thread and because the work is small.
         for threads, chunk_macs in ((1, 1), (4, 10**9)):
             with self.subTest(threads=threads, chunk_macs=chunk_macs):
                 backend = accel.NativeAccel(threads=threads, chunk_macs=chunk_macs)
@@ -365,42 +366,87 @@ class TestNativeBackend(_BackendCases, _Close):
                 with self.assertRaisesRegex(ValueError, "backend is closed"):
                     backend.matmul(matrix, [])
 
-    def test_close_during_submit_waits_for_submitted_ranges(self):
-        # close() can shut the pool down between two submits: the ranges
-        # already running write to the call's buffers, so the call must wait
-        # for them before raising (and freeing those buffers).
+    def test_close_waits_for_products_in_progress(self):
+        # close() must not stop the pool (and free it) under a running product.
         matrix = self.backend.prepare_matrix(8, 8, random_rows(8, 8, 1))
-        real_pool = self.backend._executor()
-        for name in ("_matvec", "_matmul"):
+        _rows, keys = kv_cache(2, 8, 5, 2)
+        q = random_vector(4 * 8, 3)
+        for name in ("_matvec", "_matmul", "_attend_heads"):
             with self.subTest(kernel=name):
-                kernel = getattr(self.backend, name)
-                finished = []
+                backend = accel.NativeAccel(threads=3, chunk_macs=1)
+                self.addCleanup(backend.close)
+                kernel = getattr(backend, name)
+                entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+                results, released = [], []
 
-                def slow(*args, kernel=kernel, finished=finished):
-                    time.sleep(0.2)
-                    code = kernel(*args)
-                    finished.append(args[-2:])
-                    return code
+                def slow(*args, kernel=kernel, entered=entered, release=release,
+                         released=released):
+                    entered.set()
+                    released.append(release.wait(30))
+                    return kernel(*args)
 
-                submitted = []
+                def call(backend=backend, name=name, results=results):
+                    if name == "_matvec":
+                        results.append(backend.matvec(matrix, random_vector(8, 2)))
+                    elif name == "_matmul":
+                        results.append(backend.matmul(matrix, [random_vector(8, 2)] * 3))
+                    else:
+                        results.append(backend.attend(q, keys, keys, 4, 2, 8, 0, 0.5, None))
 
-                def submit(function, *args):
-                    if submitted:
-                        raise RuntimeError("cannot schedule new futures after shutdown")
-                    submitted.append(real_pool.submit(function, *args))
-                    return submitted[-1]
+                def close(backend=backend, closed=closed):
+                    backend.close()
+                    closed.set()
 
-                pool = mock.Mock(submit=submit)
-                with mock.patch.object(self.backend, name, slow), \
-                        mock.patch.object(self.backend, "_executor", return_value=pool):
-                    with self.assertRaises(ValueError):
-                        if name == "_matvec":
-                            self.backend.matvec(matrix, random_vector(8, 2))
-                        else:
-                            self.backend.matmul(matrix, [random_vector(8, 2)] * 3)
-                self.assertEqual(len(submitted), 1)
-                self.assertTrue(submitted[0].done())
-                self.assertEqual(len(finished), 1)
+                with mock.patch.object(backend, name, slow):
+                    caller = threading.Thread(target=call)
+                    caller.start()
+                    self.assertTrue(entered.wait(30))
+                    closer = threading.Thread(target=close)
+                    closer.start()
+                    self.assertFalse(closed.wait(0.2))  # still waiting for the product
+                    release.set()
+                    caller.join(30)
+                    closer.join(30)
+                self.assertTrue(closed.is_set())
+                self.assertEqual(released, [True])
+                self.assertEqual(len(results), 1)
+                self.assertFalse(backend._finalizer.alive)
+                with self.assertRaises(ValueError):
+                    backend.matvec(matrix, random_vector(8, 2))
+                with self.assertRaises(ValueError):
+                    backend.attend(q, keys, keys, 4, 2, 8, 0, 0.5, None)
+                backend.close()  # idempotent
+
+    def test_close_from_inside_a_call_does_not_wait_for_itself(self):
+        # A signal handler may close the backend while its own thread is in a
+        # product: close() returns at once and the call stops the pool after.
+        matrix = self.backend.prepare_matrix(8, 8, random_rows(8, 8, 1))
+        x = random_vector(8, 2)
+        expected = list(self.backend.matvec(matrix, x))
+        backend = accel.NativeAccel(threads=3, chunk_macs=1)
+        self.addCleanup(backend.close)
+        kernel = backend._matvec
+        results, alive = [], []
+
+        def closing(*args):
+            backend.close()
+            alive.append(backend._finalizer.alive)  # not stopped under the call
+            return kernel(*args)
+
+        def call():
+            with mock.patch.object(backend, "_matvec", closing):
+                results.append(list(backend.matvec(matrix, x)))
+
+        caller = threading.Thread(target=call)
+        caller.start()
+        caller.join(30)
+        self.assertFalse(caller.is_alive())  # no deadlock
+        self.assertEqual(results, [expected])
+        self.assertEqual(alive, [True])
+        self.assertFalse(backend._finalizer.alive)  # stopped by the call's exit
+        with self.assertRaises(ValueError):
+            backend.matvec(matrix, x)
+        backend.close()
 
     def test_matmul_errors(self):
         matrix = self.backend.prepare_matrix(8, 8, random_rows(8, 8, 1))
@@ -1336,12 +1382,285 @@ class TestNativeSimd(unittest.TestCase):
         matrix = backend.prepare_matrix(1, 8, [[1.0] * 8])
         x = array.array("d", [1.0] * 8)
         out = array.array("d", [0.0])
-        kernel = backend._matvec.func
+        kernel = backend._library.wsb_matvec
         self.assertEqual(kernel(99, matrix.code, matrix.address, x.buffer_info()[0], None,
                                 out.buffer_info()[0], 1, 8, 0, 1), -1)
         self.assertEqual(kernel(0, matrix.code, matrix.address, x.buffer_info()[0], None,
                                 out.buffer_info()[0], 1, 8, 0, 1), 0)
         self.assertEqual(out[0], 8.0)
+        pooled = backend._library.wsb_pool_matvec
+        self.assertEqual(pooled(None, 99, matrix.code, matrix.address, x.buffer_info()[0], None,
+                                out.buffer_info()[0], 1, 8, 1), -1)
+
+
+
+# -- the native thread pool ---------------------------------------------------
+
+
+@unittest.skipUnless(HAS_COMPILER, "no C compiler")
+class TestNativePool(unittest.TestCase):
+    """The C pool: any number of threads gives the same results, bit for bit."""
+
+    @classmethod
+    def setUpClass(cls):
+        rng = random.Random(23)
+        cls.cases = []
+        for dtype, rows, cols in (("Q8_0", 97, 64), ("Q4_K", 33, 256), ("F32", 61, 45),
+                                  ("F16", 50, 19), ("Q6_K", 9, 512), ("Q4_0", 40, 64)):
+            if dtype in accel.DEQUANTIZED_TYPES:
+                data = random_blocks(dtype, rows * cols // accel.DEQUANTIZED_TYPES[dtype][0], rng)
+            else:
+                data = raw_values(dtype, rows * cols, rng)
+            weights = accel._convert(dtype, memoryview(data), rows * cols).tolist()
+            xs = [[rng.uniform(-1.0, 1.0) for _ in range(cols)] for _ in range(6)]
+            bias = [rng.uniform(-1.0, 1.0) for _ in range(rows)]
+            expected = [[ordered_dot(weights[r * cols:(r + 1) * cols], x, dtype) + bias[r]
+                         for r in range(rows)] for x in xs]
+            cls.cases.append((dtype, rows, cols, data, xs, bias, expected))
+        # A prompt batch over a cache: causal lengths, a sliding window.
+        cls.heads, cls.kv_heads, cls.head_dim, held = 8, 2, 16, 23
+        _rows, cls.keys = kv_cache(cls.kv_heads, cls.head_dim, held, 1)
+        _rows, cls.values = kv_cache(cls.kv_heads, cls.head_dim, held, 2)
+        cls.qs = [random_vector(cls.heads * cls.head_dim, 10 + index) for index in range(9)]
+        cls.lengths = [held - 8 + index for index in range(9)]
+        cls.starts = [max(0, length - 6) if index % 3 == 0 else 0
+                      for index, length in enumerate(cls.lengths)]
+
+    def backend(self, **options):
+        backend = accel.NativeAccel(**options)
+        self.addCleanup(backend.close)
+        return backend
+
+    def attention(self, backend, softcap=None):
+        return [list(out) for out in backend.attend_batch(
+            self.qs, self.keys, self.values, self.heads, self.kv_heads, self.head_dim,
+            self.starts, self.lengths, 0.25, softcap)]
+
+    def check(self, backend, reference=None):
+        for dtype, rows, cols, data, xs, bias, expected in self.cases:
+            with self.subTest(dtype=dtype, threads=backend.threads, chunk=backend.chunk_macs):
+                matrix = backend.prepare_matrix(rows, cols, _RawTensor(dtype, data))
+                for x, want in zip(xs, expected):
+                    self.assertEqual(list(backend.matvec(matrix, x, bias)), want)
+                self.assertEqual([list(out) for out in backend.matmul(matrix, xs, bias)],
+                                 expected)
+                self.assertEqual([list(out) for out in backend.matmul(matrix, xs[:1], bias)],
+                                 expected[:1])
+        if reference is not None:
+            for softcap in (None, 2.0):
+                with self.subTest(attention=softcap, threads=backend.threads):
+                    self.assertEqual(self.attention(backend, softcap), reference[softcap])
+
+    def reference_attention(self):
+        single = self.backend(threads=1)
+        reference = {softcap: self.attention(single, softcap) for softcap in (None, 2.0)}
+        # The same doubles as one attend() per query over its visible cache.
+        for index, (q, start, length) in enumerate(zip(self.qs, self.starts, self.lengths)):
+            size = length * self.head_dim
+            one = single.attend(q, [rows[:size] for rows in self.keys],
+                                [rows[:size] for rows in self.values], self.heads,
+                                self.kv_heads, self.head_dim, start, 0.25, None)
+            self.assertEqual(list(one), reference[None][index])
+        return reference
+
+    def test_any_thread_count_gives_the_same_results(self):
+        reference = self.reference_attention()
+        for threads in (1, 2, 3, 7, 12):
+            for chunk_macs in (1, 700, accel.NATIVE_CHUNK_MACS):
+                backend = self.backend(threads=threads, chunk_macs=chunk_macs)
+                self.assertEqual(backend.describe()["pool_threads"], backend.pool_threads)
+                self.assertLessEqual(backend.pool_threads, threads)
+                self.check(backend, reference)
+
+    def test_default_threads_follow_the_affinity_mask(self):
+        for cpus, expected in ((12, 12), (1, 1), (3, 3), (200, accel.MAX_THREADS)):
+            with mock.patch.object(accel.os, "sched_getaffinity", create=True,
+                                   return_value=set(range(cpus))):
+                self.assertEqual(accel._native_threads(None), expected)
+        with mock.patch.object(accel.os, "sched_getaffinity", create=True,
+                               side_effect=OSError("no affinity")), \
+                mock.patch.object(accel.os, "cpu_count", return_value=5):
+            self.assertEqual(accel._native_threads(None), 5)
+        self.assertEqual(accel._native_threads(5), 5)
+        with self.assertRaises(ValueError):
+            accel._native_threads(0)
+
+    def test_workers_that_sleep(self):
+        # spin_ns=0: every product wakes sleeping workers (no lost wake-ups).
+        reference = self.reference_attention()
+        backend = self.backend(threads=4, chunk_macs=1, spin_ns=0)
+        for _ in range(3):
+            self.check(backend, reference)
+
+    def test_concurrent_callers_share_one_backend(self):
+        # One product at a time on the pool; the others run in their own
+        # threads. No deadlock and the same results.
+        reference = self.reference_attention()[None]
+        backend = self.backend(threads=4, chunk_macs=1)
+        dtype, rows, cols, data, xs, bias, expected = self.cases[0]
+        matrix = backend.prepare_matrix(rows, cols, _RawTensor(dtype, data))
+        errors = []
+        barrier = threading.Barrier(5)
+
+        def work(index):
+            try:
+                barrier.wait(30)
+                for round_ in range(40):
+                    kind = (index + round_) % 3
+                    if kind == 0:
+                        self.assertEqual([list(out) for out in backend.matmul(matrix, xs, bias)],
+                                         expected)
+                    elif kind == 1:
+                        self.assertEqual(list(backend.matvec(matrix, xs[index], bias)),
+                                         expected[index])
+                    else:
+                        self.assertEqual(self.attention(backend), reference)
+            except BaseException as exc:  # noqa: BLE001 - reported below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=work, args=(index,)) for index in range(5)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(errors, [])
+
+    def test_without_a_pool(self):
+        # The system refuses threads: the products run in the calling thread.
+        reference = self.reference_attention()
+        with mock.patch.object(accel.load_native_library()[0], "wsb_pool_create",
+                               return_value=None):
+            backend = self.backend(threads=6, chunk_macs=1)
+        self.assertIsNone(backend._pool)
+        self.assertEqual(backend.describe()["pool_threads"], 1)
+        self.check(backend, reference)
+
+    def test_bad_arguments_are_refused_before_any_work(self):
+        backend = self.backend(threads=4, chunk_macs=1)
+        dtype, rows, cols, data, xs, bias, expected = self.cases[0]
+        matrix = backend.prepare_matrix(rows, cols, _RawTensor(dtype, data))
+        x = array.array("d", xs[0])
+        out = array.array("d", [7.0]) * rows
+        library = backend._library
+        pool = backend._pool
+        self.assertEqual(library.wsb_pool_matvec(pool, 0, 99, matrix.address, x.buffer_info()[0],
+                                                 None, out.buffer_info()[0], rows, cols, 1), -1)
+        self.assertEqual(library.wsb_pool_matmul(pool, 0, matrix.code, matrix.address,
+                                                 x.buffer_info()[0], -1, None,
+                                                 out.buffer_info()[0], rows, cols, 1), -1)
+        self.assertEqual(set(out), {7.0})
+        # Attention: a query that attends nothing refuses the whole call.
+        width = self.heads * self.head_dim
+        q = array.array("d", self.qs[0] + self.qs[1])
+        result = array.array("d", [7.0]) * (2 * width)
+        keys = backend._addresses(self.keys)
+        values = backend._addresses(self.values)
+        for starts, lengths in (([0, 5], [4, 5]), ([0, -1], [4, 5]), ([0, 0], [4, 0])):
+            first, ends = array.array("q", starts), array.array("q", lengths)
+            with self.subTest(starts=starts, lengths=lengths):
+                self.assertEqual(library.wsb_pool_attend_heads(
+                    pool, q.buffer_info()[0], keys.buffer_info()[0], values.buffer_info()[0],
+                    result.buffer_info()[0], 2, self.heads, self.kv_heads, self.head_dim,
+                    first.buffer_info()[0], ends.buffer_info()[0], 0.25, 0.0, 1), -1)
+                self.assertEqual(set(result), {7.0})
+        # The pool still works after the refused calls.
+        self.assertEqual(list(backend.matvec(matrix, xs[0], bias)), expected[0])
+
+    def test_collected_backend_stops_its_pool(self):
+        backend = accel.NativeAccel(threads=3)
+        finalizer = backend._finalizer
+        self.assertTrue(finalizer.alive)
+        del backend
+        gc.collect()
+        self.assertFalse(finalizer.alive)
+
+    def test_close_is_idempotent(self):
+        backend = self.backend(threads=3)
+        backend.close()
+        backend.close()
+        self.assertFalse(backend._finalizer.alive)
+
+    def test_pool_is_not_destroyed_at_exit(self):
+        # Daemon threads may still multiply while the interpreter exits.
+        backend = self.backend(threads=2)
+        self.assertFalse(backend._finalizer.atexit)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "no fork()")
+    def test_fork_during_a_product_in_another_thread(self):
+        # The child inherits no running call (only the forking thread is
+        # copied): its close() must not wait for the parent's products.
+        backend = self.backend(threads=4, chunk_macs=1)
+        dtype, rows, cols, data, xs, bias, expected = self.cases[0]
+        matrix = backend.prepare_matrix(rows, cols, _RawTensor(dtype, data))
+        running, stop = threading.Event(), threading.Event()
+
+        def loop():
+            while not stop.is_set():
+                backend.matvec(matrix, xs[0], bias)
+                running.set()
+
+        thread = threading.Thread(target=loop)
+        thread.start()
+        self.addCleanup(thread.join, 30)
+        self.addCleanup(stop.set)
+        self.assertTrue(running.wait(30))
+        for _ in range(5):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                pid = os.fork()
+            if pid == 0:
+                status = 1
+                try:
+                    signal.alarm(20)  # a hang ends the child instead of the suite
+                    ok = list(backend.matvec(matrix, xs[1], bias)) == expected[1]
+                    backend.close()
+                    status = 0 if ok else 2
+                finally:
+                    os._exit(status)
+            _, code = os.waitpid(pid, 0)
+            self.assertEqual(os.waitstatus_to_exitcode(code), 0)
+        self.assertEqual(list(backend.matvec(matrix, xs[2], bias)), expected[2])
+
+    @unittest.skipUnless(hasattr(os, "fork"), "no fork()")
+    def test_forked_child_uses_its_own_pool(self):
+        reference = self.reference_attention()[None]
+        backend = self.backend(threads=4, chunk_macs=1)
+        dtype, rows, cols, data, xs, bias, expected = self.cases[0]
+        matrix = backend.prepare_matrix(rows, cols, _RawTensor(dtype, data))
+        self.assertEqual(list(backend.matvec(matrix, xs[0], bias)), expected[0])
+        parent_pool = backend._pool
+        read, write = os.pipe()
+        with warnings.catch_warnings():
+            # Python warns about fork() in a process with threads.
+            warnings.simplefilter("ignore", DeprecationWarning)
+            pid = os.fork()
+        if pid == 0:  # the child: report and leave without cleanup
+            status = 1
+            try:
+                signal.alarm(20)
+                ok = (list(backend.matvec(matrix, xs[1], bias)) == expected[1]
+                      and [list(out) for out in backend.matmul(matrix, xs, bias)] == expected
+                      and self.attention(backend) == reference
+                      and backend._pid == os.getpid()
+                      and backend._pool != parent_pool)
+                backend.close()
+                status = 0 if ok else 2
+            finally:
+                os.write(write, bytes([status]))
+                os._exit(status)
+        os.close(write)
+        try:
+            reported = os.read(read, 1)
+        finally:
+            os.close(read)
+            _, code = os.waitpid(pid, 0)
+        self.assertEqual(reported, b"\x00")
+        self.assertEqual(os.waitstatus_to_exitcode(code), 0)
+        # The parent's pool still works.
+        self.assertEqual([list(out) for out in backend.matmul(matrix, xs, bias)], expected)
+        self.assertEqual(backend._pool, parent_pool)
+
 
 
 class TestFusedLinear(_Close):

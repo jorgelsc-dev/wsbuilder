@@ -514,7 +514,7 @@ numpy ni BLAS). El acelerador es generico: sirve para cualquier modelo de grafo
 
 | Backend | Como funciona | Cuando |
 | --- | --- | --- |
-| `native` | `_accel_kernels.c` (incluido en el paquete) compilado al vuelo con el compilador del sistema y llamado con `ctypes`; reparte las filas de las matrices grandes entre hilos (`ctypes` suelta el GIL) | por defecto si hay compilador |
+| `native` | `_accel_kernels.c` (incluido en el paquete) compilado al vuelo con el compilador del sistema y llamado con `ctypes`; un pool de hilos en C reparte bloques de filas de las matrices grandes y de la atencion (`ctypes` suelta el GIL) | por defecto si hay compilador |
 | `process` | pool de procesos con las matrices grandes en `multiprocessing.shared_memory`; cada proceso calcula un rango de filas con el bucle de Python | solo si se pide |
 | `python` | `sum(map(operator.mul, fila, x))` por fila: la referencia | sin compilador, o si se pide |
 
@@ -581,7 +581,7 @@ model = GraphModel.load("qwen3-graph", accel=backend)  # el llamador cierra back
 **Compilacion y cache.** El compilador sale de `$CC`, del que se uso para
 compilar Python (`sysconfig`), o de `cc`, `gcc` o `clang`, y se ejecuta sin
 shell, con lista de argumentos, tiempo limite y flags `-O3 -ffp-contract=off
--fPIC -shared`: sin `-march=native` (la cache se puede copiar a otra CPU), sin
+-fPIC -shared -pthread`: sin `-march=native` (la cache se puede copiar a otra CPU), sin
 `-ffast-math` ni FMA (cambiarian los resultados segun la plataforma).
 
 **SIMD.** Con GCC 5 o posterior o Clang en x86-64, el mismo `.c` trae variantes AVX2 de los
@@ -621,7 +621,10 @@ La biblioteca se guarda en `$WSBUILDER_CACHE/accel` (por defecto
   dato del paquete, sin extensiones compiladas al instalar.
 
 **Cifras medidas** (Intel i7-1355U, 12 hilos, Python 3.14, con ruido de otros
-procesos: rangos de varias ejecuciones). Matrices de Qwen3-0.6B: una capa
+procesos: rangos de varias ejecuciones; las tres primeras filas de `native`
+son anteriores a los kernels AVX2 y al pool en C, y las dos ultimas, con
+AVX2, comparan el reparto anterior en un `ThreadPoolExecutor` de Python con
+el pool en C). Matrices de Qwen3-0.6B: una capa
 (q, k, v, o, gate, up y down: 15,7·10^6 multiplicaciones-suma) y la cabeza de
 salida (151936x1024 = 155,6·10^6):
 
@@ -632,6 +635,8 @@ salida (151936x1024 = 155,6·10^6):
 | `native`, 1 hilo, F32 | 6,7-6,9 ms (2,3 GMAC/s) | 69-71 ms | 0,26 s |
 | `native`, 12 hilos, F32 | 1,9-2,8 ms (5,6-8,3 GMAC/s) | 18 ms (8,7 GMAC/s) | 0,07-0,10 s |
 | `native`, 12 hilos, Q8_0 | 2,4-2,6 ms (6-6,5 GMAC/s) | 16 ms (9,9 GMAC/s) | 0,08-0,09 s |
+| `native` AVX2, 12 hilos, Q8_0, `ThreadPoolExecutor` | 1,8-3,5 ms (4,5-8,5 GMAC/s) | 7,3-9,5 ms (16-21 GMAC/s) | 0,06-0,11 s |
+| `native` AVX2, 12 hilos, Q8_0, pool en C | 0,59-0,61 ms (26 GMAC/s) | 5,9-6,2 ms (25-27 GMAC/s) | 0,023 s |
 
 Un bloque completo del tamano de Qwen3-0.6B (normas, RoPE, atencion y
 residuales incluidos, que siguen en Python salvo la atencion) tarda 4-6 ms con
@@ -651,12 +656,35 @@ todo el lote a la cache y atiende las queries del lote en una sola llamada C
 deslizante y softcap); al generar, todas las cabezas de un token van en una
 llamada. Cada par (query, cabeza KV) usa el mismo kernel que antes, asi que
 los resultados son identicos bit a bit, y los pares se reparten entre hilos
-cuando el trabajo supera `NATIVE_CHUNK_MACS`. Qwen3-0.6B Q8_0 con carga media
+como las filas de un producto (ver abajo). Qwen3-0.6B Q8_0 con carga media
 6-9: prompt de 742 tokens de ~14 a ~24 tokens/s y generacion a ~770 de
 contexto de ~2,9 a ~4,1 tokens/s; con el prompt de 229 tokens, de ~19 a ~22
-tokens/s de prompt. Los
-hilos solo compensan en matrices grandes: cada hilo
-recibe al menos 2^18 multiplicaciones-suma (`NATIVE_CHUNK_MACS`); `process`
+tokens/s de prompt.
+
+**Hilos de `native`.** Cada producto (`matvec`, `matmul`, la atencion) es una
+sola llamada a C que lo reparte en un pool de hilos POSIX propio de cada
+`NativeAccel`: el hilo que llama y los trabajadores toman bloques de unas
+2^14 multiplicaciones-suma (`NATIVE_CHUNK_MACS`, `chunk_macs=`) de un contador
+atomico, asi que los nucleos rapidos (de rendimiento, o libres) hacen mas
+bloques que los lentos. Un producto de menos de dos bloques corre solo en el
+hilo que llama. Cada fila (o par query, cabeza KV) se calcula siempre con el
+mismo codigo: los resultados son identicos bit a bit con cualquier numero de
+hilos. Entre productos los trabajadores esperan girando 20 us
+(`NATIVE_SPIN_NS`, `spin_ns=`) y despues duermen. Por defecto `threads` son
+las CPUs que puede usar el proceso (`os.sched_getaffinity`, maximo 32). Un
+solo producto usa el pool a la vez: otro hilo que llame al mismo backend
+calcula en su propio hilo, sin bloquearse. `close()` espera los productos en
+curso y une los hilos (tambien al recolectar el backend sin cerrarlo); en un
+proceso hijo tras `fork()` el backend crea su propio pool.
+`describe()["pool_threads"]` dice cuantos hilos trabajan (menos que `threads`
+si el sistema no deja crear mas). En un i7-1355U (12 hilos, carga media por
+debajo de 1,5 al empezar cada medida, `benchmarks/graph_llm.py`), frente al
+reparto anterior con `ThreadPoolExecutor`: Qwen3-0.6B Q8_0 con un prompt de
+229 tokens genera a 20-23 tokens/s (antes 10-12) y procesa el prompt a 70-76
+tokens/s (antes 42-44); con 571 tokens de prompt, 11-11,5 tokens/s (antes
+8,5-8,8) y 52-62 de prompt (antes 37). Qwen3-4B Q4_K_M: 2,1 tokens/s (antes
+1,7) y 6,4 de prompt (antes 5,5). Los logits y la cache KV dan el mismo
+SHA-256 que antes, con 1, 5 o 12 hilos. `process`
 deja en el proceso principal las matrices de menos de 2^18 (`PROCESS_MIN_MACS`),
 donde la comunicacion costaria mas que el calculo, y escala poco (4-6x con 12
 procesos) porque sigue calculando con Python.
