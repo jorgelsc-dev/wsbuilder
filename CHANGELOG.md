@@ -29,6 +29,21 @@ next pull request moves those entries under the new version heading.
 
 ### Added
 
+- Optional fast mode for block-quantized models, off by default:
+  `GraphModel.load(path, fast=True)` (also `LanguageModel.from_file`,
+  `LanguageModel.from_graph`, `ModelStore.load`, `NativeAccel(fast=True)`,
+  `create_backend(..., fast=True)` or `WSBUILDER_ACCEL_FAST=1`) multiplies
+  Q8_0/Q4_0/Q4_1/Q5_0/Q5_1 and Q2_K..Q6_K matrices like llama.cpp: each input
+  vector is quantized to int8 per block (32 or 256 values) once per product
+  and the products are integer sums (AVX2 `maddubs`/`madd`) scaled by the block
+  scales. The logits are no longer bit-identical to the exact backends (about
+  1e-3 relative error per product), but they do not depend on the threads or
+  the SIMD level, and batched prefill matches token by token. F32/F16/BF16/F64
+  matrices stay exact; `python` and `process` refuse `fast=True`.
+  `GraphModel.fast` and `describe()["fast"]` report it. Native kernel ABI 8.
+  Qwen3-4B Q4_K_M on a 12-thread i7-1355U: prompt 5.8-6.2 → 15-17 tokens/s,
+  generation 2.0-2.2 → 4.3-5.3 tokens/s, perplexity 17.10 → 17.19. Q8_0
+  generation is memory-bound and gains little.
 - Graph models fuse matrices when they load: consecutive `linear` ops that read
   the same value (Q/K/V, gate/up) run as one `matvec`/`matmul` over their
   matrices stacked by rows, with fewer backend calls and thread-pool

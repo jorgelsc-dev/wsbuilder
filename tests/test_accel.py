@@ -24,11 +24,24 @@ from test_graph import (
     QWEN3,
     TOKENS,
     graph_logits,
+    prefilled,
     random_weights,
+    stepped,
+    tokenizer_metadata,
     write_gguf,
 )
-from test_quants import RUNTIME_TYPES, random_blocks
-from wsbuilder import GraphModel, ModelReader, ModelWriter, accel, convert_to_graph
+from test_graph_gguf import base_cfg, make_weights, write_model_gguf
+from test_quants import HALF_OFFSETS, RUNTIME_TYPES, random_blocks
+from wsbuilder import (
+    ByteLanguageModel,
+    GraphModel,
+    LanguageModel,
+    ModelReader,
+    ModelStore,
+    ModelWriter,
+    accel,
+    convert_to_graph,
+)
 from wsbuilder.graph import _StackedTensor
 from wsbuilder.weights import DEQUANTIZED_TYPES
 
@@ -1864,6 +1877,256 @@ class TestFusedLinear(_Close):
                 self.assertEqual(fused.fused_linears, 4)
                 self.assertEqual(len(fused._head), len(plain._head))
                 self.assert_same(fused, plain)
+
+
+#: The largest |integer| of a weight of each block type (quant times sub-scale):
+#: scales of about 0.08 / this give weights of a few hundredths.
+_BLOCK_RANGE = {"Q8_0": 127, "Q4_0": 8, "Q4_1": 15, "Q5_0": 16, "Q5_1": 31, "Q2_K": 45,
+                "Q3_K": 128, "Q4_K": 945, "Q5_K": 1953, "Q6_K": 4096}
+
+
+def model_blocks(dtype, count, rng):
+    """Random blocks of ``dtype`` whose weights have the size of a model's."""
+    size = DEQUANTIZED_TYPES[dtype][1]
+    data = bytearray(rng.randbytes(size * count))
+    exponent = math.log2(0.08 / _BLOCK_RANGE[dtype])
+    for start in range(0, len(data), size):
+        for offset in HALF_OFFSETS[dtype]:
+            scale = rng.choice((1, -1)) * 2.0 ** rng.uniform(exponent - 1, exponent + 1)
+            data[start + offset:start + offset + 2] = struct.pack("<e", scale)
+    return bytes(data)
+
+
+def argmax(values):
+    return max(range(len(values)), key=values.__getitem__)
+
+
+@unittest.skipUnless(HAS_COMPILER, "no C compiler")
+class TestFastMode(unittest.TestCase):
+    """fast=True: int8 activations for the block types, close to the exact
+    products, the same doubles in any thread or SIMD level, and only on demand."""
+
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop(accel.ENV_FAST, None)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = directory.name
+
+    def native(self, **options):
+        backend = accel.NativeAccel(**options)
+        self.addCleanup(backend.close)
+        return backend
+
+    def load(self, path, **options):
+        model = GraphModel.load(path, **options)
+        self.addCleanup(model.close)
+        return model
+
+    def gguf(self, dtype, seed=5):
+        """A two-block Qwen3 GGUF (hidden 256) whose matrices are ``dtype`` blocks."""
+        cfg = base_cfg("qwen3", hidden=256, layers=2, heads=4, kv_heads=2, head_dim=64,
+                       inter=256)
+        weights = make_weights(cfg, 300)
+        rng = random.Random(seed)
+        block = DEQUANTIZED_TYPES[dtype][0]
+        quantized = {name: (dtype, model_blocks(dtype, len(value) * len(value[0]) // block, rng))
+                     for name, value in weights.items()
+                     if isinstance(value[0], list) and name != "token_embd.weight"}
+        return write_model_gguf(os.path.join(self.directory, f"{dtype}.gguf"), cfg, weights,
+                                list(tokenizer_metadata()), quantized)
+
+    def test_off_unless_asked_for(self):
+        self.assertFalse(self.native().fast)
+        self.assertFalse(self.native().describe()["fast"])
+        self.assertFalse(accel.PythonAccel().fast)
+        self.assertFalse(accel.PythonAccel().describe()["fast"])
+        backend = accel.create_backend("native")
+        self.addCleanup(backend.close)
+        self.assertFalse(backend.fast)
+        model = self.load(self.gguf("Q8_0"), accel="native")
+        self.assertFalse(model.fast)
+        self.assertFalse(model.accel.fast)
+        self.assertEqual(accel.describe()["fast"], "0")
+        self.assertTrue(self.native(fast=True).describe()["fast"])
+
+    def test_environment(self):
+        for value, expected in (("1", True), (" On ", True), ("yes", True), ("0", False),
+                                ("off", False), ("", False)):
+            with self.subTest(value=value):
+                os.environ[accel.ENV_FAST] = value
+                self.assertIs(self.native().fast, expected)
+        os.environ[accel.ENV_FAST] = "1"
+        self.assertFalse(self.native(fast=False).fast)  # an explicit value wins
+        # Only the native backend follows the variable.
+        self.assertFalse(accel.create_backend("python").fast)
+        model = self.load(self.gguf("Q8_0"), accel="python")
+        self.assertFalse(model.fast)
+        os.environ[accel.ENV_FAST] = "maybe"
+        with self.assertRaises(ValueError):
+            accel.NativeAccel()
+
+    def test_errors(self):
+        for name in ("python", "process"):
+            with self.subTest(accel=name), self.assertRaises(ValueError):
+                accel.create_backend(name, fast=True)
+        for bad in ("yes", 1):
+            with self.subTest(fast=bad), self.assertRaises(ValueError):
+                accel.NativeAccel(fast=bad)
+        path = self.gguf("Q8_0")
+        with self.assertRaises(ValueError):
+            GraphModel.load(path, accel="python", fast=True)
+        exact = self.native()
+        with self.assertRaises(ValueError):  # a backend object keeps its own mode
+            GraphModel.load(path, accel=exact, fast=True)
+        self.assertFalse(self.load(path, accel=exact).fast)
+        fast = self.native(fast=True)
+        self.assertTrue(self.load(path, accel=fast).fast)
+        self.assertTrue(self.load(path, accel=fast, fast=True).fast)
+        with self.assertRaises(ValueError):
+            GraphModel.load(path, accel=fast, fast=False)
+
+    def test_auto_without_compiler_runs_exact(self):
+        log = mock.Mock()
+        with mock.patch.dict(os.environ, {"CC": MISSING_CC}), \
+                mock.patch.object(accel, "get_log", return_value=log):
+            backend = accel.create_backend("auto", fast=True)
+        self.assertIsInstance(backend, accel.PythonAccel)
+        self.assertFalse(backend.fast)
+        log.warning.assert_called_once()
+
+    def test_language_models_pass_the_option(self):
+        path = self.gguf("Q4_K")
+        model = LanguageModel.from_file(path, accel="native", fast=True)
+        self.addCleanup(model.close)
+        self.assertTrue(model.backend.model.fast)
+        model = LanguageModel.from_graph(path, accel="native")
+        self.addCleanup(model.close)
+        self.assertFalse(model.backend.model.fast)
+        store = ModelStore(os.path.join(self.directory, "store"))
+        self.addCleanup(store.close)
+        record = store.import_file(path)
+        self.assertTrue(store.load(record.id, accel="native", fast=True).backend.model.fast)
+        # A byte model has no matrices of blocks: fast=True is refused, not ignored.
+        byte_model = store.add(ByteLanguageModel(context=2, embedding=2, hidden=(4,), seed=1))
+        with self.assertRaises(ValueError):
+            store.load(byte_model.id, fast=True)
+        with self.assertRaises(ValueError):
+            LanguageModel.from_file(byte_model.path, fast=True)
+
+    def test_products_stay_close_and_plain_dtypes_exact(self):
+        exact, fast = self.native(threads=1), self.native(threads=1, fast=True)
+        rng = random.Random(3)
+        for dtype in RUNTIME_TYPES:
+            with self.subTest(dtype=dtype):
+                block = DEQUANTIZED_TYPES[dtype][0]
+                rows, cols = 24, 4 * block
+                data = random_blocks(dtype, rows * cols // block, rng, exponents=(-8, -2))
+                weights = accel._convert(dtype, memoryview(data), rows * cols).tolist()
+                matrix = fast.prepare_matrix(rows, cols, _RawTensor(dtype, data))
+                reference = exact.prepare_matrix(rows, cols, _RawTensor(dtype, data))
+                for _ in range(3):
+                    x = [rng.gauss(0.0, 1.0) for _ in range(cols)]
+                    actual, expected = fast.matvec(matrix, x), exact.matvec(reference, x)
+                    self.assertNotEqual(list(actual), list(expected))  # really another mode
+                    for row in range(rows):
+                        magnitude = sum(abs(w * v) for w, v in
+                                        zip(weights[row * cols:(row + 1) * cols], x))
+                        self.assertLessEqual(abs(actual[row] - expected[row]),
+                                             0.01 * magnitude)
+        for dtype in ("F32", "F64", "F16", "BF16"):
+            with self.subTest(dtype=dtype):
+                data = raw_values(dtype, 6 * 40, rng)
+                x = [rng.uniform(-1.0, 1.0) for _ in range(40)]
+                self.assertEqual(
+                    list(fast.matvec(fast.prepare_matrix(6, 40, _RawTensor(dtype, data)), x)),
+                    list(exact.matvec(exact.prepare_matrix(6, 40, _RawTensor(dtype, data)), x)))
+
+    def test_same_doubles_in_any_thread_and_simd_level(self):
+        backends = [self.native(threads=1, fast=True, simd="none"),
+                    self.native(threads=4, fast=True, simd="none", chunk_macs=64)]
+        try:
+            backends.append(self.native(threads=1, fast=True, simd="avx2"))
+            backends.append(self.native(threads=4, fast=True, simd="avx2", chunk_macs=64))
+        except accel.AccelError:
+            pass  # no AVX2 here: the scalar kernels only
+        rng = random.Random(11)
+        for dtype in RUNTIME_TYPES:
+            with self.subTest(dtype=dtype):
+                block = DEQUANTIZED_TYPES[dtype][0]
+                rows, cols = 37, 3 * block
+                data = random_blocks(dtype, rows * cols // block, rng)
+                xs = [[rng.uniform(-3.0, 3.0) for _ in range(cols)] for _ in range(6)]
+                xs[1][5] = 0.0
+                xs[2] = [0.0] * cols  # a zero vector: zero scales
+                bias = [rng.uniform(-1.0, 1.0) for _ in range(rows)]
+                results = []
+                for backend in backends:
+                    matrix = backend.prepare_matrix(rows, cols, _RawTensor(dtype, data))
+                    single = [list(backend.matvec(matrix, x, bias)) for x in xs]
+                    batch = [list(row) for row in backend.matmul(matrix, xs, bias)]
+                    self.assertEqual(batch, single)  # matmul = matvec per vector
+                    results.append(single)
+                for other in results[1:]:
+                    self.assertEqual(other, results[0])
+                self.assertEqual(results[0][2], bias)
+
+    def test_non_finite_inputs_give_nan(self):
+        backend = self.native(threads=1, fast=True)
+        rng = random.Random(2)
+        data = model_blocks("Q8_0", 4, rng)
+        matrix = backend.prepare_matrix(2, 64, _RawTensor("Q8_0", data))
+        for bad in (math.inf, math.nan):
+            x = [0.5] * 64
+            x[40] = bad
+            self.assertTrue(all(math.isnan(value) for value in backend.matvec(matrix, x)))
+
+    def test_graph_models_stay_close(self):
+        tokens = [1, 5, 270, 265, 17, 279, 3, 99, 42, 7, 150, 201]
+        for dtype in RUNTIME_TYPES:
+            with self.subTest(dtype=dtype):
+                path = self.gguf(dtype)
+                exact = self.load(path, accel="native")
+                fast = self.load(path, accel="native", fast=True)
+                self.assertTrue(fast.fast)
+                expected, actual = graph_logits(exact, tokens), graph_logits(fast, tokens)
+                agree = 0
+                for row, ref in zip(actual, expected):
+                    worst = max(abs(a - b) for a, b in zip(row, ref))
+                    self.assertLessEqual(worst, 0.1 * max(abs(value) for value in ref))
+                    agree += argmax(row) == argmax(ref)
+                self.assertGreaterEqual(agree, 2 * len(tokens) // 3)
+                # The prompt batches give the doubles of token by token.
+                logits, cache = stepped(fast, tokens)
+                for batch in (3, 32):
+                    batched, batched_cache = prefilled(fast, tokens, batch)
+                    self.assertEqual(batched, logits)
+                    self.assertEqual(batched_cache.slots, cache.slots)
+                # The exact mode is untouched: the python backend's logits.
+                if dtype == "Q8_0":
+                    reference = self.load(path, accel="python")
+                    for row, ref in zip(graph_logits(exact, tokens[:3]),
+                                        graph_logits(reference, tokens[:3])):
+                        scale = max(1.0, max(abs(value) for value in ref))
+                        self.assertLessEqual(max(abs(a - b) for a, b in zip(row, ref)),
+                                             1e-9 * scale)
+
+    @unittest.skipUnless(os.environ.get("WSBUILDER_QWEN3_GGUF"), "set WSBUILDER_QWEN3_GGUF "
+                         "to a Qwen3 .gguf file")
+    def test_real_qwen3_greedy_text(self):
+        path = os.environ["WSBUILDER_QWEN3_GGUF"]
+        messages = [{"role": "user", "content": "Explain in one paragraph what a hash "
+                     "table is."}]
+        texts = []
+        for fast in (False, True):
+            model = self.load(path, accel="native", fast=fast, max_context=256)
+            texts.append(model.chat(messages, max_tokens=32, temperature=0,
+                                    enable_thinking=False))
+        exact, fast = texts
+        common = len(os.path.commonprefix([exact, fast]))
+        self.assertGreaterEqual(common, len(exact) // 2, (exact, fast))
 
 
 if __name__ == "__main__":

@@ -20,10 +20,15 @@
  * results are bit-identical to the scalar code. wsb_init picks them when the
  * CPU and the OS support AVX2 and F16C; the caller can ask for the scalar
  * code with simd = WSB_SIMD_NONE.
+ *
+ * wsb_pool_matmul_q8 is the optional fast mode (see "Fast mode" before the
+ * thread pool): int8 activations and integer products, like llama.cpp, so
+ * not bit-identical to the kernels above.
  */
 #if !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
+#include <float.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -69,7 +74,7 @@
 #define WSB_SIMD_NONE 0
 #define WSB_SIMD_AVX2 1
 
-#define WSB_ABI_VERSION 7
+#define WSB_ABI_VERSION 8
 
 static float f16_table[65536];
 static int f16_ready = 0;
@@ -1679,7 +1684,564 @@ int wsb_kv_scatter(const double *rows, double *const *dest, int64_t count, int64
 }
 
 /*
- * Thread pool (ABI 7). wsb_pool_create(threads, spin_ns) starts threads - 1
+ * Fast mode (wsb_pool_matmul_q8): int8 activations, integer products, like
+ * llama.cpp. Not bit-identical to the exact kernels above: the caller asks
+ * for it explicitly.
+ *
+ * Each input vector is quantized once per call, in the calling thread, in
+ * blocks of the weights' block size (32 for Q8_0, Q4_0, Q4_1, Q5_0 and Q5_1,
+ * 256 for the K-quants): scale d = amax / 127 (a double), q = x / amax * 127
+ * rounded half away from zero, plus the sum of each 16 quants. A block with
+ * a NaN or an infinite value gets d = NaN (its products are NaN).
+ *
+ * The weights of a row are unpacked to small integers (wsb_qblock: the
+ * scales of the block and int8/uint8 quants), then multiplied by the int8
+ * activations with integer sums, which are exact; only the combination with
+ * the scales is in floating point, always in the same order and in scalar
+ * double code. So the AVX2 kernels (maddubs/madd) give the same doubles as
+ * the scalar ones, and every row gives the same doubles in any thread.
+ *
+ * 32-value blocks: w = signed quants (value = d * w + m), eight int32 lanes
+ * of four products each (lane l: values 4l..4l+3), acc[l] += d*dx * lane l;
+ * the m term (Q4_1, Q5_1) goes to its own sum: m*dx * sum of the block's q.
+ * K blocks: w = unsigned quants <= 63 with a scale and a min per 16 values
+ * (value = d * sc * w - dmin * mn; Q6_K and Q3_K fold their offset into mn
+ * with dmin = d), isum = sum sc * (w . q), msum = sum mn * (sum of q);
+ * acc[block & 3] += d*dx * isum - dmin*dx * msum (folded: d*dx * (isum - msum)).
+ */
+
+typedef struct {
+    float d, m;     /* m: Q4_1/Q5_1 min, or K dmin */
+    int fold;       /* K: msum uses d (Q6_K, Q3_K) */
+    int16_t sc[16]; /* K: scale of each 16 values */
+    int16_t mn[16]; /* K: min of each 16 values */
+} wsb_qblock;
+
+/* The quantized activations of `count` vectors of `cols` values. */
+typedef struct {
+    int64_t block;
+    signed char *q;  /* count * cols */
+    double *d;       /* count * cols / block */
+    int16_t *bsum;   /* count * cols / 16 */
+} wsb_q8;
+
+static void quantize_q8(const double *x, int64_t cols, int64_t block, signed char *q,
+                        double *d, int16_t *bsum)
+{
+    int64_t b, j;
+    if (block <= 0)
+        return;
+    for (b = 0; b < cols / block; b++) {
+        const double *xs = x + b * block;
+        signed char *qs = q + b * block;
+        double amax = 0.0;
+        int bad = 0;
+        for (j = 0; j < block; j++) {
+            double a = fabs(xs[j]);
+            if (!(a <= DBL_MAX))
+                bad = 1;
+            else if (a > amax)
+                amax = a;
+        }
+        if (bad || amax == 0.0) {
+            memset(qs, 0, (size_t)block);
+            d[b] = bad ? NAN : 0.0;
+        } else {
+            for (j = 0; j < block; j++) {
+                double v = xs[j] / amax * 127.0;
+                int value = (int)(v < 0.0 ? v - 0.5 : v + 0.5);
+                qs[j] = (signed char)(value > 127 ? 127 : value < -127 ? -127 : value);
+            }
+            d[b] = amax / 127.0;
+        }
+    }
+    for (j = 0; j < cols / 16; j++) {
+        int sum = 0, k;
+        for (k = 0; k < 16; k++)
+            sum += q[16 * j + k];
+        bsum[j] = (int16_t)sum;
+    }
+}
+
+/* -- unpacking (scalar, shared by both paths unless noted) -- */
+
+static void unpack_32(int dtype, const unsigned char *data, signed char *w, wsb_qblock *p)
+{
+    int k;
+    uint32_t qh;
+    p->m = 0.0f;
+    p->d = f16_table[read_u16(data)];
+    switch (dtype) {
+    case WSB_Q8_0:
+        memcpy(w, data + 2, 32);
+        return;
+    case WSB_Q4_0:
+        for (k = 0; k < 16; k++) {
+            w[k] = (signed char)((data[2 + k] & 0x0f) - 8);
+            w[k + 16] = (signed char)((data[2 + k] >> 4) - 8);
+        }
+        return;
+    case WSB_Q4_1:
+        p->m = f16_table[read_u16(data + 2)];
+        for (k = 0; k < 16; k++) {
+            w[k] = (signed char)(data[4 + k] & 0x0f);
+            w[k + 16] = (signed char)(data[4 + k] >> 4);
+        }
+        return;
+    case WSB_Q5_0:
+        qh = read_u32(data + 2);
+        for (k = 0; k < 16; k++) {
+            w[k] = (signed char)(((data[6 + k] & 0x0f) | (((qh >> k) << 4) & 0x10)) - 16);
+            w[k + 16] = (signed char)(((data[6 + k] >> 4) | ((qh >> (k + 12)) & 0x10)) - 16);
+        }
+        return;
+    default: /* Q5_1 */
+        p->m = f16_table[read_u16(data + 2)];
+        qh = read_u32(data + 4);
+        for (k = 0; k < 16; k++) {
+            w[k] = (signed char)((data[8 + k] & 0x0f) | (((qh >> k) << 4) & 0x10));
+            w[k + 16] = (signed char)((data[8 + k] >> 4) | ((qh >> (k + 12)) & 0x10));
+        }
+        return;
+    }
+}
+
+/* The scales and mins of a K block (the quants are unpacked apart). */
+static void k_scales(int dtype, const unsigned char *data, wsb_qblock *p)
+{
+    int k, sc, mn;
+    p->fold = 0;
+    switch (dtype) {
+    case WSB_Q2_K:
+        p->d = f16_table[read_u16(data + 80)];
+        p->m = f16_table[read_u16(data + 82)];
+        for (k = 0; k < 16; k++) {
+            p->sc[k] = (int16_t)(data[k] & 0x0f);
+            p->mn[k] = (int16_t)(data[k] >> 4);
+        }
+        return;
+    case WSB_Q3_K: {
+        const unsigned char *packed = data + 96;
+        int scales[16];
+        for (k = 0; k < 4; k++) {
+            scales[k] = ((packed[k] & 0x0f) | (((packed[8 + k] >> 0) & 3) << 4)) - 32;
+            scales[4 + k] = ((packed[4 + k] & 0x0f) | (((packed[8 + k] >> 2) & 3) << 4)) - 32;
+            scales[8 + k] = ((packed[k] >> 4) | (((packed[8 + k] >> 4) & 3) << 4)) - 32;
+            scales[12 + k] = ((packed[4 + k] >> 4) | (((packed[8 + k] >> 6) & 3) << 4)) - 32;
+        }
+        p->d = p->m = f16_table[read_u16(data + 108)];
+        p->fold = 1;
+        for (k = 0; k < 16; k++) {
+            p->sc[k] = (int16_t)scales[k];
+            p->mn[k] = (int16_t)(4 * scales[k]);
+        }
+        return;
+    }
+    case WSB_Q4_K:
+    case WSB_Q5_K:
+        p->d = f16_table[read_u16(data)];
+        p->m = f16_table[read_u16(data + 2)];
+        for (k = 0; k < 8; k++) {
+            scale_min_k4(k, data + 4, &sc, &mn);
+            p->sc[2 * k] = p->sc[2 * k + 1] = (int16_t)sc;
+            p->mn[2 * k] = p->mn[2 * k + 1] = (int16_t)mn;
+        }
+        return;
+    default: /* Q6_K */
+        p->d = p->m = f16_table[read_u16(data + 208)];
+        p->fold = 1;
+        for (k = 0; k < 16; k++) {
+            p->sc[k] = (int16_t)(signed char)data[192 + k];
+            p->mn[k] = (int16_t)(32 * p->sc[k]);
+        }
+        return;
+    }
+}
+
+/* The 256 unsigned quants of a K block, in value order. */
+static void k_quants(int dtype, const unsigned char *data, unsigned char *w)
+{
+    int n, j, l, chunk;
+    switch (dtype) {
+    case WSB_Q2_K: {
+        const unsigned char *q = data + 16;
+        for (n = 0; n < 2; n++, q += 32)
+            for (j = 0; j < 4; j++)
+                for (l = 0; l < 32; l++)
+                    *w++ = (unsigned char)((q[l] >> (2 * j)) & 3);
+        return;
+    }
+    case WSB_Q3_K: {
+        const unsigned char *hm = data;
+        const unsigned char *q = data + 32;
+        unsigned int bit = 1;
+        for (n = 0; n < 2; n++, q += 32)
+            for (j = 0; j < 4; j++, bit <<= 1)
+                for (l = 0; l < 32; l++)
+                    *w++ = (unsigned char)(((q[l] >> (2 * j)) & 3) + ((hm[l] & bit) ? 4 : 0));
+        return;
+    }
+    case WSB_Q4_K: {
+        const unsigned char *q = data + 16;
+        for (chunk = 0; chunk < 4; chunk++, q += 32) {
+            for (l = 0; l < 32; l++)
+                *w++ = (unsigned char)(q[l] & 0x0f);
+            for (l = 0; l < 32; l++)
+                *w++ = (unsigned char)(q[l] >> 4);
+        }
+        return;
+    }
+    case WSB_Q5_K: {
+        const unsigned char *qh = data + 16;
+        const unsigned char *q = data + 48;
+        for (chunk = 0; chunk < 4; chunk++, q += 32) {
+            for (l = 0; l < 32; l++)
+                *w++ = (unsigned char)((q[l] & 0x0f) + (((qh[l] >> (2 * chunk)) & 1) << 4));
+            for (l = 0; l < 32; l++)
+                *w++ = (unsigned char)((q[l] >> 4) + (((qh[l] >> (2 * chunk + 1)) & 1) << 4));
+        }
+        return;
+    }
+    default: { /* Q6_K */
+        const unsigned char *ql = data;
+        const unsigned char *qh = data + 128;
+        for (n = 0; n < 2; n++, ql += 64, qh += 32, w += 128)
+            for (l = 0; l < 32; l++) {
+                w[l] = (unsigned char)((ql[l] & 0x0f) | (((qh[l] >> 0) & 3) << 4));
+                w[l + 32] = (unsigned char)((ql[l + 32] & 0x0f) | (((qh[l] >> 2) & 3) << 4));
+                w[l + 64] = (unsigned char)((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4));
+                w[l + 96] = (unsigned char)((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4));
+            }
+        return;
+    }
+    }
+}
+
+/* -- integer products (scalar) -- */
+
+static void lanes_32(const signed char *w, const signed char *x, int32_t *lanes)
+{
+    int l, t;
+    for (l = 0; l < 8; l++) {
+        int32_t sum = 0;
+        for (t = 0; t < 4; t++)
+            sum += (int32_t)w[4 * l + t] * x[4 * l + t];
+        lanes[l] = sum;
+    }
+}
+
+static void ints_k(const unsigned char *w, const wsb_qblock *p, const signed char *x,
+                   const int16_t *bsum, int32_t *isum, int32_t *msum)
+{
+    int32_t is = 0, ms = 0;
+    int s, e;
+    for (s = 0; s < 16; s++) {
+        int32_t sum = 0;
+        for (e = 0; e < 16; e++)
+            sum += (int32_t)w[16 * s + e] * x[16 * s + e];
+        is += p->sc[s] * sum;
+        ms += p->mn[s] * bsum[s];
+    }
+    *isum = is;
+    *msum = ms;
+}
+
+#ifdef WSB_X86_SIMD
+/* -- AVX2: the same integers -- */
+
+/* 16 bytes of nibbles as 32 bytes: low nibbles, then high nibbles. */
+WSB_AVX2 static inline __m256i nibbles_32_avx2(const unsigned char *bytes)
+{
+    __m128i raw = _mm_loadu_si128((const __m128i *)bytes);
+    __m128i mask = _mm_set1_epi8(0x0f);
+    __m128i lo = _mm_and_si128(raw, mask);
+    __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
+    return _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+}
+
+/* 0xff in byte e where bit e of the 32 bits at `bytes` is set (ggml). */
+WSB_AVX2 static inline __m256i bits_32_avx2(const unsigned char *bytes)
+{
+    __m256i shuffle = _mm256_set_epi64x(0x0303030303030303LL, 0x0202020202020202LL,
+                                        0x0101010101010101LL, 0x0000000000000000LL);
+    __m256i spread = _mm256_shuffle_epi8(_mm256_set1_epi32((int)read_u32(bytes)), shuffle);
+    spread = _mm256_or_si256(spread, _mm256_set1_epi64x(0x7fbfdfeff7fbfdfeLL));
+    return _mm256_cmpeq_epi8(spread, _mm256_set1_epi64x(-1));
+}
+
+WSB_AVX2 static void unpack_32_avx2(int dtype, const unsigned char *data, signed char *w,
+                                    wsb_qblock *p)
+{
+    __m256i v;
+    p->m = 0.0f;
+    p->d = f16_table[read_u16(data)];
+    switch (dtype) {
+    case WSB_Q8_0:
+        v = _mm256_loadu_si256((const __m256i *)(data + 2));
+        break;
+    case WSB_Q4_0:
+        v = _mm256_sub_epi8(nibbles_32_avx2(data + 2), _mm256_set1_epi8(8));
+        break;
+    case WSB_Q4_1:
+        p->m = f16_table[read_u16(data + 2)];
+        v = nibbles_32_avx2(data + 4);
+        break;
+    case WSB_Q5_0:
+        /* nibble | 0xf0 where the high bit is clear: nibble + 16 * bit - 16 */
+        v = _mm256_or_si256(nibbles_32_avx2(data + 6),
+                            _mm256_andnot_si256(bits_32_avx2(data + 2), _mm256_set1_epi8(-16)));
+        break;
+    default: /* Q5_1 */
+        p->m = f16_table[read_u16(data + 2)];
+        v = _mm256_or_si256(nibbles_32_avx2(data + 8),
+                            _mm256_and_si256(bits_32_avx2(data + 4), _mm256_set1_epi8(16)));
+        break;
+    }
+    _mm256_storeu_si256((__m256i *)w, v);
+}
+
+WSB_AVX2 static void k_quants_avx2(int dtype, const unsigned char *data, unsigned char *w)
+{
+    __m256i mask = _mm256_set1_epi8(0x0f), three = _mm256_set1_epi8(3);
+    int n, chunk;
+    switch (dtype) {
+    case WSB_Q4_K:
+    case WSB_Q5_K: {
+        int five = dtype == WSB_Q5_K;
+        const unsigned char *q = data + (five ? 48 : 16);
+        __m256i high = five ? _mm256_loadu_si256((const __m256i *)(data + 16))
+                            : _mm256_setzero_si256();
+        __m256i one = _mm256_set1_epi8(1);
+        for (chunk = 0; chunk < 4; chunk++, q += 32, w += 64) {
+            __m256i raw = _mm256_loadu_si256((const __m256i *)q);
+            __m256i lo = _mm256_and_si256(raw, mask);
+            __m256i hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask);
+            if (five) {
+                __m128i shift = _mm_cvtsi32_si128(2 * chunk);
+                __m128i next = _mm_cvtsi32_si128(2 * chunk + 1);
+                lo = _mm256_or_si256(lo, _mm256_slli_epi16(
+                    _mm256_and_si256(_mm256_srl_epi16(high, shift), one), 4));
+                hi = _mm256_or_si256(hi, _mm256_slli_epi16(
+                    _mm256_and_si256(_mm256_srl_epi16(high, next), one), 4));
+            }
+            _mm256_storeu_si256((__m256i *)w, lo);
+            _mm256_storeu_si256((__m256i *)(w + 32), hi);
+        }
+        return;
+    }
+    case WSB_Q6_K: {
+        const unsigned char *ql = data;
+        const unsigned char *qh = data + 128;
+        for (n = 0; n < 2; n++, ql += 64, qh += 32, w += 128) {
+            __m256i l0 = _mm256_loadu_si256((const __m256i *)ql);
+            __m256i l1 = _mm256_loadu_si256((const __m256i *)(ql + 32));
+            __m256i h = _mm256_loadu_si256((const __m256i *)qh);
+            __m256i h0 = _mm256_slli_epi16(_mm256_and_si256(h, three), 4);
+            __m256i h1 = _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(h, 2), three), 4);
+            __m256i h2 = _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(h, 4), three), 4);
+            __m256i h3 = _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(h, 6), three), 4);
+            _mm256_storeu_si256((__m256i *)w, _mm256_or_si256(_mm256_and_si256(l0, mask), h0));
+            _mm256_storeu_si256((__m256i *)(w + 32),
+                                _mm256_or_si256(_mm256_and_si256(l1, mask), h1));
+            _mm256_storeu_si256((__m256i *)(w + 64), _mm256_or_si256(
+                _mm256_and_si256(_mm256_srli_epi16(l0, 4), mask), h2));
+            _mm256_storeu_si256((__m256i *)(w + 96), _mm256_or_si256(
+                _mm256_and_si256(_mm256_srli_epi16(l1, 4), mask), h3));
+        }
+        return;
+    }
+    default:
+        k_quants(dtype, data, w);
+        return;
+    }
+}
+
+WSB_AVX2 static inline int32_t hsum_i32_avx2(__m256i v)
+{
+    __m128i sum = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+    sum = _mm_add_epi32(sum, _mm_shuffle_epi32(sum, _MM_SHUFFLE(1, 0, 3, 2)));
+    sum = _mm_add_epi32(sum, _mm_shuffle_epi32(sum, _MM_SHUFFLE(2, 3, 0, 1)));
+    return _mm_cvtsi128_si32(sum);
+}
+
+/* acc[l] += dwx * lane l (see lanes_32), as two 4-wide double sums. */
+WSB_AVX2 static inline void lanes_32_avx2(const signed char *w, const signed char *x,
+                                          double dwx, __m256d *lo, __m256d *hi)
+{
+    __m256i wv = _mm256_loadu_si256((const __m256i *)w);
+    __m256i xv = _mm256_loadu_si256((const __m256i *)x);
+    __m256i pairs = _mm256_maddubs_epi16(_mm256_sign_epi8(wv, wv), _mm256_sign_epi8(xv, wv));
+    __m256i lanes = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
+    __m256d scale = _mm256_set1_pd(dwx);
+    *lo = _mm256_add_pd(*lo, _mm256_mul_pd(scale,
+                        _mm256_cvtepi32_pd(_mm256_castsi256_si128(lanes))));
+    *hi = _mm256_add_pd(*hi, _mm256_mul_pd(scale,
+                        _mm256_cvtepi32_pd(_mm256_extracti128_si256(lanes, 1))));
+}
+
+WSB_AVX2 static void ints_k_avx2(const unsigned char *w, const wsb_qblock *p,
+                                 const signed char *x, const int16_t *bsum, int32_t *isum,
+                                 int32_t *msum)
+{
+    __m256i sums = _mm256_setzero_si256();
+    int k;
+    for (k = 0; k < 8; k++) {
+        __m256i wv = _mm256_loadu_si256((const __m256i *)(w + 32 * k));
+        __m256i xv = _mm256_loadu_si256((const __m256i *)(x + 32 * k));
+        __m256i scales = _mm256_inserti128_si256(
+            _mm256_castsi128_si256(_mm_set1_epi16(p->sc[2 * k])),
+            _mm_set1_epi16(p->sc[2 * k + 1]), 1);
+        sums = _mm256_add_epi32(sums, _mm256_madd_epi16(_mm256_maddubs_epi16(wv, xv), scales));
+    }
+    *isum = hsum_i32_avx2(sums);
+    *msum = hsum_i32_avx2(_mm256_madd_epi16(_mm256_loadu_si256((const __m256i *)p->mn),
+                                            _mm256_loadu_si256((const __m256i *)bsum)));
+}
+#endif
+
+/* -- rows -- */
+
+/* Bytes of the unpacked row of q8_row (blocks, then quants). */
+static size_t q8_scratch_bytes(int dtype, int64_t cols)
+{
+    return (size_t)(cols / block_size(dtype)) * sizeof(wsb_qblock) + (size_t)cols;
+}
+
+static void unpack_row_q8(int simd, int dtype, const unsigned char *row, int64_t cols,
+                          wsb_qblock *blocks, unsigned char *w)
+{
+    int64_t b, size = block_size(dtype), bytes = block_bytes(dtype);
+#ifndef WSB_X86_SIMD
+    (void)simd;
+#endif
+    for (b = 0; b < cols / size; b++) {
+        const unsigned char *data = row + bytes * b;
+        if (size == 32) {
+#ifdef WSB_X86_SIMD
+            if (simd == WSB_SIMD_AVX2)
+                unpack_32_avx2(dtype, data, (signed char *)w + 32 * b, blocks + b);
+            else
+#endif
+                unpack_32(dtype, data, (signed char *)w + 32 * b, blocks + b);
+        } else {
+            k_scales(dtype, data, blocks + b);
+#ifdef WSB_X86_SIMD
+            if (simd == WSB_SIMD_AVX2)
+                k_quants_avx2(dtype, data, w + 256 * b);
+            else
+#endif
+                k_quants(dtype, data, w + 256 * b);
+        }
+    }
+}
+
+/* The Q4_1/Q5_1 min term of 32-value block b: m * dx * (sum of its quants). */
+static double min_32(const wsb_qblock *p, double dx, const int16_t *bsum, int64_t b)
+{
+    return ((double)p->m * dx) * (double)(bsum[2 * b] + bsum[2 * b + 1]);
+}
+
+/* The product of an unpacked row of 32-value blocks with one quantized vector. */
+static double dot_row_32(const wsb_qblock *blocks, const signed char *w, const signed char *x,
+                         const double *dx, const int16_t *bsum, int64_t cols)
+{
+    double acc[8] = {0, 0, 0, 0, 0, 0, 0, 0}, mins = 0.0;
+    int32_t lanes[8];
+    int64_t b;
+    int l;
+    for (b = 0; b < cols / 32; b++) {
+        double dwx = (double)blocks[b].d * dx[b];
+        lanes_32(w + 32 * b, x + 32 * b, lanes);
+        for (l = 0; l < 8; l++)
+            acc[l] += dwx * (double)lanes[l];
+        if (blocks[b].m != 0.0f)
+            mins += min_32(blocks + b, dx[b], bsum, b);
+    }
+    return sum8(acc) + mins;
+}
+
+#ifdef WSB_X86_SIMD
+WSB_AVX2 static double dot_row_32_avx2(const wsb_qblock *blocks, const signed char *w,
+                                       const signed char *x, const double *dx,
+                                       const int16_t *bsum, int64_t cols)
+{
+    __m256d lo = _mm256_setzero_pd(), hi = _mm256_setzero_pd();
+    double acc[8], mins = 0.0;
+    int64_t b;
+    for (b = 0; b < cols / 32; b++) {
+        lanes_32_avx2(w + 32 * b, x + 32 * b, (double)blocks[b].d * dx[b], &lo, &hi);
+        if (blocks[b].m != 0.0f)
+            mins += min_32(blocks + b, dx[b], bsum, b);
+    }
+    store8(acc, lo, hi);
+    return sum8(acc) + mins;
+}
+#endif
+
+/* The product of an unpacked row of K blocks with one quantized vector. */
+static double dot_row_k(int simd, const wsb_qblock *blocks, const unsigned char *w,
+                        const signed char *x, const double *dx, const int16_t *bsum,
+                        int64_t cols)
+{
+    double acc[4] = {0, 0, 0, 0};
+    int64_t b;
+#ifndef WSB_X86_SIMD
+    (void)simd;
+#endif
+    for (b = 0; b < cols / 256; b++) {
+        const wsb_qblock *p = blocks + b;
+        int32_t isum, msum;
+#ifdef WSB_X86_SIMD
+        if (simd == WSB_SIMD_AVX2)
+            ints_k_avx2(w + 256 * b, p, x + 256 * b, bsum + 16 * b, &isum, &msum);
+        else
+#endif
+            ints_k(w + 256 * b, p, x + 256 * b, bsum + 16 * b, &isum, &msum);
+        if (p->fold)
+            acc[b & 3] += ((double)p->d * dx[b]) * (double)(isum - msum);
+        else
+            acc[b & 3] += ((double)p->d * dx[b]) * (double)isum
+                - ((double)p->m * dx[b]) * (double)msum;
+    }
+    return (acc[0] + acc[1]) + (acc[2] + acc[3]);
+}
+
+/* The product of an unpacked row with the quantized vector v. */
+static double dot_row_q8(int simd, int64_t size, const wsb_qblock *blocks,
+                         const unsigned char *w, const wsb_q8 *act, int64_t v, int64_t cols)
+{
+    const signed char *x = act->q + v * cols;
+    const double *dx = act->d + v * (cols / size);
+    const int16_t *bsum = act->bsum + v * (cols / 16);
+    if (size == 256)
+        return dot_row_k(simd, blocks, w, x, dx, bsum, cols);
+#ifdef WSB_X86_SIMD
+    if (simd == WSB_SIMD_AVX2)
+        return dot_row_32_avx2(blocks, (const signed char *)w, x, dx, bsum, cols);
+#endif
+    return dot_row_32(blocks, (const signed char *)w, x, dx, bsum, cols);
+}
+
+/* Rows [row_start, row_end) of the fast product; scratch holds
+ * q8_scratch_bytes(dtype, cols) bytes. */
+static void q8_rows(int simd, int dtype, const unsigned char *base, const wsb_q8 *act,
+                    int64_t count, const double *bias, double *out, int64_t rows, int64_t cols,
+                    int64_t row_start, int64_t row_end, void *scratch)
+{
+    int64_t size = block_size(dtype), stride = row_bytes(dtype, cols), r, v;
+    wsb_qblock *blocks = (wsb_qblock *)scratch;
+    unsigned char *w = (unsigned char *)(blocks + cols / size);
+    for (r = row_start; r < row_end; r++) {
+        unpack_row_q8(simd, dtype, base + stride * r, cols, blocks, w);
+        for (v = 0; v < count; v++) {
+            double value = dot_row_q8(simd, size, blocks, w, act, v, cols);
+            out[v * rows + r] = bias ? value + bias[r] : value;
+        }
+    }
+}
+
+/*
+ * Thread pool (ABI 8). wsb_pool_create(threads, spin_ns) starts threads - 1
  * POSIX threads; wsb_pool_matvec, wsb_pool_matmul and wsb_pool_attend_heads
  * split one product (the rows of a matrix, or the (query, KV head) items of
  * an attention) in blocks of about block_macs multiply-adds that the calling
@@ -1716,6 +2278,7 @@ static int64_t wsb_fetch_add(int64_t *p, int64_t v)
 #define WSB_JOB_MATVEC 0
 #define WSB_JOB_MATMUL 1
 #define WSB_JOB_ATTEND 2
+#define WSB_JOB_Q8 3
 
 typedef struct {
     int kind, simd, dtype;
@@ -1730,6 +2293,7 @@ typedef struct {
     int64_t heads, kv_heads, head_dim, longest;
     const int64_t *starts, *lengths;
     double scale, softcap;
+    const wsb_q8 *act; /* fast product: the quantized vectors */
     int64_t block;
     int64_t next; /* atomic: the first row (item) of the next block */
     int failed;   /* atomic: a thread could not allocate its scratch */
@@ -1743,6 +2307,12 @@ static double *job_scratch(const wsb_job *job, int *failed)
     *failed = 0;
     if (job->kind == WSB_JOB_MATMUL)
         return matmul_scratch(job->dtype, job->cols, failed);
+    if (job->kind == WSB_JOB_Q8) {
+        scratch = (double *)malloc(q8_scratch_bytes(job->dtype, job->cols) + 1);
+        if (!scratch)
+            *failed = 1;
+        return scratch;
+    }
     if (job->kind != WSB_JOB_ATTEND)
         return NULL;
     scratch = (double *)malloc((size_t)job->longest * sizeof *scratch);
@@ -1775,6 +2345,10 @@ static void run_job(wsb_job *job)
         case WSB_JOB_MATMUL:
             matmul_rows(job->simd, job->dtype, job->weights, job->x, job->count, job->bias,
                         job->out, job->rows, job->cols, start, end, scratch);
+            break;
+        case WSB_JOB_Q8:
+            q8_rows(job->simd, job->dtype, job->weights, job->act, job->count, job->bias,
+                    job->out, job->rows, job->cols, start, end, scratch);
             break;
         default:
             /* checked by wsb_pool_attend_heads: wsb_attend cannot refuse */
@@ -2139,6 +2713,57 @@ int wsb_pool_matmul(void *handle, int simd, int dtype, const void *weights, cons
     job.block = rows_per_block(rows, cols * count, block_macs, &blocks);
     run_product(handle, &job, blocks);
     return WSB_LOAD(&job.failed) ? -1 : 0;
+}
+
+/*
+ * The fast product (see "Fast mode"): out[v * rows + r] = row r of w times
+ * xs[v] with int8 activations, for the block dtypes only, split like
+ * wsb_pool_matmul. Returns 0, -1 for bad arguments (or a plain dtype) or -2
+ * for no memory.
+ */
+int wsb_pool_matmul_q8(void *handle, int simd, int dtype, const void *weights, const double *xs,
+                       int64_t count, const double *bias, double *out, int64_t rows,
+                       int64_t cols, int64_t block_macs)
+{
+    wsb_job job;
+    wsb_q8 act;
+    int64_t blocks, v, size = block_size(dtype);
+    int failed;
+    if (!size || check_matmul(simd, dtype, weights, xs, count, out, rows, cols, 0, rows))
+        return -1;
+    if (count == 0 || rows == 0)
+        return 0;
+    act.block = size;
+    act.q = (signed char *)malloc((size_t)(count * cols) + 1);
+    act.d = (double *)malloc(sizeof(double) * (size_t)(count * (cols / size)) + 1);
+    act.bsum = (int16_t *)malloc(sizeof(int16_t) * (size_t)(count * (cols / 16)) + 1);
+    if (!act.q || !act.d || !act.bsum) {
+        free(act.q);
+        free(act.d);
+        free(act.bsum);
+        return -2;
+    }
+    for (v = 0; v < count; v++)
+        quantize_q8(xs + v * cols, cols, size, act.q + v * cols, act.d + v * (cols / size),
+                    act.bsum + v * (cols / 16));
+    memset(&job, 0, sizeof job);
+    job.kind = WSB_JOB_Q8;
+    job.simd = simd;
+    job.dtype = dtype;
+    job.weights = (const unsigned char *)weights;
+    job.act = &act;
+    job.count = count;
+    job.bias = bias;
+    job.out = out;
+    job.rows = rows;
+    job.cols = cols;
+    job.block = rows_per_block(rows, cols * count, block_macs, &blocks);
+    run_product(handle, &job, blocks);
+    failed = WSB_LOAD(&job.failed);
+    free(act.q);
+    free(act.d);
+    free(act.bsum);
+    return failed ? -2 : 0;
 }
 
 /*

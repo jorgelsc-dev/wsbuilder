@@ -894,8 +894,8 @@ class ModelStore:
 
         ``wsbuilder.bytelm`` models run natively, graph models and GGUF files
         (as they are, no conversion) with
-        :meth:`LanguageModel.from_graph` (``accel`` and ``max_context`` are
-        passed to :class:`~wsbuilder.graph.GraphModel`); the other
+        :meth:`LanguageModel.from_graph` (``accel``, ``max_context`` and
+        ``fast`` are passed to :class:`~wsbuilder.graph.GraphModel`); the other
         ``backend_options`` are default generation options (``temperature``,
         ``max_tokens``...).
         Loaded models are cached per id; :meth:`unload` releases one.
@@ -943,15 +943,11 @@ def _native_loader(record, **options):
     from .ia_lm import BYTELM_ARCHITECTURE, ByteLanguageModel, NativeBackend
 
     architecture = record.summary.get("architecture")
-    if record.format == "graph":
-        accel = options.pop("accel", None)
-        max_context = options.pop("max_context", None)
-        return LanguageModel.from_graph(record.path, name=record.id, accel=accel,
-                                        max_context=max_context, **options)
-    if record.format == "gguf":
+    if record.format in ("graph", "gguf"):
         return LanguageModel.from_graph(record.path, name=record.id,
                                         accel=options.pop("accel", None),
-                                        max_context=options.pop("max_context", None), **options)
+                                        max_context=options.pop("max_context", None),
+                                        fast=options.pop("fast", None), **options)
     if record.format in _WEIGHT_FORMATS:
         hint = ("a lone safetensors file has no config or tokenizer to run; store a .gguf "
                 "file or a graph model instead")
@@ -964,6 +960,8 @@ def _native_loader(record, **options):
             f"{record.id!r} ({record.format}, architecture {architecture!r}) is not a language "
             f"model wsbuilder can run; train one with wsbuilder.ByteLanguageModel"
         )
+    if options.pop("fast", None):
+        raise ValueError("fast=True applies to gguf and graph models only")
     return LanguageModel(NativeBackend(ByteLanguageModel.load(record.path), **options), name=record.id)
 
 
@@ -1078,13 +1076,15 @@ class LanguageModel:
         self.name = name or getattr(backend, "model", None) or getattr(backend, "name", "model")
 
     @classmethod
-    def from_file(cls, path, *, format=None, accel=None, max_context=None, **defaults):
+    def from_file(cls, path, *, format=None, accel=None, max_context=None, fast=None,
+                  **defaults):
         """Load a model file: pick the ``format``, give the file, get a model.
 
         ``format`` is ``"gguf"`` (a ``.gguf`` file, run as it is),
         ``"graph"`` (``model.json`` or its directory) or ``"ndjson"`` (a
         ``wsbuilder.bytelm`` model); ``None`` detects it. A file of another
-        format raises ``ValueError``. ``accel`` and ``max_context`` go to
+        format raises ``ValueError``. ``accel``, ``max_context`` and ``fast``
+        (the inexact int8 mode, off by default) go to
         :class:`~wsbuilder.graph.GraphModel`; ``defaults`` are generation
         options (``temperature``, ``max_tokens``...).
         """
@@ -1095,9 +1095,11 @@ class LanguageModel:
         name = os.path.basename(os.path.normpath(path))
         if kind in ("gguf", "graph"):
             return cls.from_graph(path, name=name, accel=accel, max_context=max_context,
-                                  **defaults)
+                                  fast=fast, **defaults)
         if kind != "ndjson":
             raise ValueError(f"{path!r} is a {kind} file; use one of {LOADABLE_FORMATS}")
+        if fast:
+            raise ValueError("fast=True applies to gguf and graph models only")
         return cls(NativeBackend(path, **defaults), name=name)
 
     @classmethod
@@ -1108,14 +1110,16 @@ class LanguageModel:
         return cls(NativeBackend(model, **defaults), name=name or "native")
 
     @classmethod
-    def from_graph(cls, path, *, max_context=None, name=None, accel=None, **defaults):
+    def from_graph(cls, path, *, max_context=None, name=None, accel=None, fast=None,
+                   **defaults):
         """A graph model (``model.json`` or its directory) run by :class:`~wsbuilder.graph.GraphModel`.
 
-        ``accel`` selects the algebra backend (see :mod:`wsbuilder.accel`).
+        ``accel`` selects the algebra backend (see :mod:`wsbuilder.accel`);
+        ``fast=True`` its inexact int8 mode (off by default).
         """
         from .graph import GraphBackend, GraphModel
 
-        model = GraphModel.load(path, max_context=max_context, accel=accel)
+        model = GraphModel.load(path, max_context=max_context, accel=accel, fast=fast)
         return cls(GraphBackend(model, **defaults), name=name or model.name)
 
     @classmethod
