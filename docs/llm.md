@@ -569,6 +569,20 @@ model = GraphModel.load("qwen3-graph", accel=backend)  # el llamador cierra back
   bit**; las partes no se guardan por separado (sin memoria extra).
   `model.fused_linears` cuenta los grupos y `GraphModel.load(..., fuse=False)`
   la desactiva.
+- **GGUF sin copias**: al ejecutar un `.gguf` con `native`, las matrices se
+  multiplican directamente desde el archivo mapeado con `mmap` (zero-copy):
+  la carga no copia nada (Qwen3-4B Q4_K_M: ~0,4 s con el archivo en la cache
+  del sistema, frente a ~1 s copiando) y la RAM no se duplica (el modelo ocupa
+  solo la cache de paginas del archivo, compartida entre procesos que abren el
+  mismo `.gguf`). Una matriz fusionada usa cada tensor donde esta (una parte
+  por tensor). Tras cargar, un hilo lee el archivo en orden para llenar la
+  cache, asi el primer token no paga los fallos de pagina uno a uno; se omite
+  si el modelo ocupa mas de la mitad de la RAM. Los resultados son los mismos
+  bytes y los mismos logits. `model.mapped_bytes` indica cuantos bytes se usan
+  en sitio. Mientras el modelo este cargado, no modifiques el `.gguf` en sitio
+  (truncarlo haria fallar el proceso); reemplazarlo con un archivo nuevo
+  (`mv`) es seguro. `model.json` + `weights.ndjson` y los backends `python` y
+  `process` siguen copiando.
 - **Memoria**: `native` guarda cada matriz en un unico buffer con el dtype del
   archivo (F32, F64, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1 o Q2_K a Q6_K)
   y la multiplica directamente: Q4_K ocupa ~0,56 bytes por parametro, Q6_K
@@ -594,7 +608,10 @@ registros de 4 doubles), asi que los resultados son identicos bit a bit a los
 escalares. Un producto matriz-vector Q8_0, Q4_K o Q6_K va 3-4 veces mas rapido
 en un nucleo, y Qwen3-0.6B Q8_0 decodifica unas 3 veces mas rapido con un hilo
 (de 2,3 a 7,3 tokens/s en un i7-1355U); con todos los hilos la mejora es menor
-(limitada por la memoria).
+(limitada por la memoria). Los K-quants (Q2_K a Q6_K) tienen ademas una
+variante de 128 bits para los nucleos pequenos (los E-cores de Intel parten en
+dos cada operacion de 256 bits): cada hilo usa la del nucleo en el que corre
+(CPUID 0x1A) y las dos dan los mismos bits.
 Para forzar el codigo escalar: `NativeAccel(simd="none")` o
 `WSBUILDER_ACCEL_SIMD=none` (`auto` por defecto). Pedir `avx2` donde no esta
 disponible lanza `AccelError`; con `accel="auto"` eso hace caer al backend

@@ -263,6 +263,14 @@ class _Weights:
         self.backend = backend
         self.matrices = {}
         self._vectors = {}
+        #: Bytes of the matrices used in place from a mapped file (no copy).
+        self.mapped_bytes = 0
+
+    def prepare(self, rows, cols, source):
+        """A matrix of the backend from ``source``, counted in ``mapped_bytes``."""
+        matrix = self.backend.prepare_matrix(rows, cols, source)
+        self.mapped_bytes += getattr(matrix, "mapped_bytes", 0)
+        return matrix
 
     def tensor(self, name, where):
         if not isinstance(name, str) or not name:
@@ -279,7 +287,7 @@ class _Weights:
                 raise GraphFormatError(
                     f"{where}: tensor {name!r} has shape {list(tensor.shape)}, expected 2-D"
                 )
-            rows = self.backend.prepare_matrix(tensor.shape[0], tensor.shape[1], tensor)
+            rows = self.prepare(tensor.shape[0], tensor.shape[1], tensor)
             self.matrices[name] = rows
         return rows
 
@@ -483,10 +491,19 @@ def _integer(value, where, key):
     return value
 
 
+def _released(views):
+    """Release the memoryviews of ``views``; returns ``None``."""
+    for view in views:
+        if isinstance(view, memoryview):
+            view.release()
+    return None
+
+
 class _StackedTensor:
     """2-D tensors of one dtype and width stacked by rows, read like one tensor
     (``raw_chunks``/``row_arrays``): the backend builds the stacked matrix in a
-    single buffer straight from the parts, which are never stored alone."""
+    single buffer straight from the parts, which are never stored alone, or,
+    with ``raw_views`` (a mapped GGUF file), keeps each part where it is."""
 
     def __init__(self, tensors):
         self.tensors = tensors
@@ -508,6 +525,29 @@ class _StackedTensor:
             if size != (row_bytes or 0) * tensor.shape[0] or not size:
                 raise ValueError(f"tensor {_tensor_label(tensor)} has {size} bytes, which do "
                                  f"not fit its {tensor.shape[0]} rows")
+
+    def raw_views(self):
+        """The parts' bytes in place (``raw_views()`` of every part, read-only
+        views of a mapped file), or ``None`` when a part has none."""
+        views = []
+        try:
+            row_bytes = None
+            for tensor in self.tensors:
+                get = getattr(tensor, "raw_views", None)
+                part = get() if callable(get) else None
+                if part is None:
+                    return _released(views)
+                views.extend(part)
+                size = sum(view.nbytes for view in part)
+                if row_bytes is None and size % tensor.shape[0] == 0:
+                    row_bytes = size // tensor.shape[0]
+                if size != (row_bytes or 0) * tensor.shape[0] or not size:
+                    raise ValueError(f"tensor {_tensor_label(tensor)} has {size} bytes, which "
+                                     f"do not fit its {tensor.shape[0]} rows")
+        except BaseException:
+            _released(views)
+            raise
+        return views
 
     def row_arrays(self):
         for tensor in self.tensors:
@@ -739,7 +779,7 @@ class _Compiler:
                 biases += self.weights.vector(bias_name, "fused linear", tensor.shape[0])
             outs.append(op["out"])
         stacked = _StackedTensor(tensors)
-        matrix = self.weights.backend.prepare_matrix(stacked.shape[0], stacked.shape[1], stacked)
+        matrix = self.weights.prepare(stacked.shape[0], stacked.shape[1], stacked)
         bias = self.weights.backend.prepare_vector(biases) if biases else None
         bounds = []
         start = 0
@@ -1526,8 +1566,11 @@ class GraphModel:
         A GGUF file (recognised by its magic bytes) runs as it is: the graph
         comes from its metadata (:func:`~wsbuilder.graph_convert.open_gguf`) and
         the matrices are read from the file in their own dtype, without a
-        conversion step. See the class docstring for ``max_context``, ``accel``,
-        ``fuse`` and ``fast``.
+        conversion step; the ``native`` backend multiplies them straight from
+        the memory-mapped file (no copy: :attr:`mapped_bytes`) and a
+        background thread reads the file ahead into the page cache. Do not
+        change the file in place while the model is open. See the class
+        docstring for ``max_context``, ``accel``, ``fuse`` and ``fast``.
         """
         from .ndjson_model import ModelReader
 
@@ -1539,11 +1582,19 @@ class GraphModel:
 
             spec, tokenizer, weights = open_gguf(path)
             try:
-                return cls(spec, weights, tokenizer, max_context=max_context, path=path,
-                           accel=accel, fuse=fuse, fast=fast)
+                model = cls(spec, weights, tokenizer, max_context=max_context, path=path,
+                            accel=accel, fuse=fuse, fast=fast)
             except BaseException:
                 weights.close()
                 raise
+            if model.mapped_bytes:
+                # The products read the file in place: fill the page cache in
+                # order now rather than page by page in the first products.
+                try:
+                    weights.prefetch()
+                except (RuntimeError, OSError):
+                    pass  # only a hint (no thread available, say)
+            return model
         spec = read_graph_spec(path)
         base_dir = os.path.dirname(os.path.abspath(path))
         tokenizer = _spec_tokenizer(spec, base_dir)
@@ -1612,6 +1663,9 @@ class GraphModel:
         if self._embed_matrix is None and not self._embed_tensor.row_reads:
             self._embed_matrix = compiler.weights.matrix(embed_name, "graph.embed")
         self.parameter_count = self.reader.parameter_count
+        #: Bytes of the matrices the native backend uses in place from a
+        #: memory-mapped GGUF file (no copy in memory); 0 when all are copied.
+        self.mapped_bytes = compiler.weights.mapped_bytes
 
     def _stop_token_ids(self):
         ids = set(self.config.get("eos_token_ids") or [])
@@ -1676,9 +1730,12 @@ class GraphModel:
         if position >= self.max_context:
             raise ValueError(f"the sequence exceeds max_context ({self.max_context} tokens)")
         ctx = _Context(position, cache)
+        # The compiled ops as they are now: a close() from another thread
+        # then ends this step with a clear error instead of a missing value.
+        blocks, head = self._blocks, self._head
         x = self._embedding(token_id)  # checks the token before touching the cache
         try:
-            for ops in self._blocks:
+            for ops in blocks:
                 env = {"x": x}
                 for run in ops:
                     run(env, ctx)
@@ -1688,7 +1745,7 @@ class GraphModel:
             if not want_logits:
                 return None
             env = {"x": x}
-            for run in self._head:
+            for run in head:
                 run(env, ctx)
             return env["logits"]
         except BaseException:
@@ -1716,13 +1773,14 @@ class GraphModel:
         for token_id in token_ids:
             self._check_token(token_id)
         size = max(1, PREFILL_BATCH)
+        blocks = self._blocks  # as in _step: a concurrent close() fails clearly
         for offset in range(0, len(token_ids), size):
             chunk = token_ids[offset:offset + size]
             start = cache.length
             try:
                 contexts = [_Context(start + index, cache) for index in range(len(chunk))]
                 xs = [self._embedding(token_id) for token_id in chunk]
-                for ops in self._blocks:
+                for ops in blocks:
                     envs = [{"x": x} for x in xs]
                     for run in ops:
                         batch = getattr(run, "batch", None)
@@ -1925,7 +1983,10 @@ class GraphModel:
 
     def close(self):
         """Close the weights file and free the matrices and the backend's pools and
-        shared memory (idempotent; a backend passed in by the caller stays open)."""
+        shared memory (idempotent; a backend passed in by the caller stays open).
+
+        The matrices go first, so a memory map they read is unmapped here; one
+        still used by a product in another thread goes when that product ends."""
         self._closed = True
         self._blocks = []
         self._head = []

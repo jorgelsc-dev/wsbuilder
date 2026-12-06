@@ -54,6 +54,11 @@
 #include <immintrin.h>
 /* Never "fma": a fused multiply-add would round differently. */
 #define WSB_AVX2 __attribute__((target("avx2,f16c")))
+/* Inlined into each caller: its constant block unpacker becomes a direct call
+ * that the compiler can inline too. */
+#define WSB_FORCE_INLINE __attribute__((always_inline)) inline
+/* Everything the function calls is inlined into it (its block decoder too). */
+#define WSB_FLATTEN __attribute__((flatten))
 #endif
 
 #define WSB_F32 0
@@ -74,7 +79,7 @@
 #define WSB_SIMD_NONE 0
 #define WSB_SIMD_AVX2 1
 
-#define WSB_ABI_VERSION 8
+#define WSB_ABI_VERSION 9
 
 static float f16_table[65536];
 static int f16_ready = 0;
@@ -118,7 +123,94 @@ static int detect_simd(void)
         return WSB_SIMD_NONE;
     return WSB_SIMD_AVX2;
 }
+
+/*
+ * Core types, for the K-quant kernels only (they give the same bits either
+ * way; the type just picks the faster code). Big cores run 256-bit
+ * operations at full width; small cores (Intel E-cores) split each one in
+ * two, so there the 128-bit kernels win. A hybrid CPU (CPUID 7: EDX bit 15)
+ * mixes both: the type of each logical CPU (CPUID 0x1A: EAX bits 24-31,
+ * 0x20 for a small core) is read the first time a thread runs a K-quant
+ * product on it; RDPID (CPUID 7: ECX bit 22) gives the CPU number (Linux
+ * keeps it in TSC_AUX). Without RDPID every core gets the big-core kernels.
+ * RDPID, unlike RDTSC(P), does not fault when time stamps are disabled.
+ */
+#define WSB_CORE_BIG 1
+#define WSB_CORE_SMALL 2
+#define WSB_MAX_CPUS 1024
+
+static int core_default = WSB_CORE_BIG; /* the type of every core, or of the unknown ones */
+static int core_hybrid = 0;
+static unsigned char core_types[WSB_MAX_CPUS]; /* 0 until known */
+
+static int core_type_here(void)
+{
+    unsigned int eax, ebx, ecx, edx;
+    __cpuid_count(0x1a, 0, eax, ebx, ecx, edx);
+    (void)ebx, (void)ecx, (void)edx;
+    return (eax >> 24) == 0x20 ? WSB_CORE_SMALL : WSB_CORE_BIG;
+}
+
+static void detect_cores(void)
+{
+    unsigned int eax, ebx, ecx, edx;
+    if (__get_cpuid_max(0, NULL) < 0x1a)
+        return;
+    __cpuid_count(7, 0, eax, ebx, ecx, edx);
+    if ((edx >> 15) & 1) { /* hybrid */
+        core_hybrid = (ecx >> 22) & 1;
+        return; /* without RDPID: big-core kernels everywhere */
+    }
+    core_default = core_type_here();
+}
+
+static unsigned int current_cpu(void)
+{
+    uint64_t aux;
+    /* rdpid %rax, as bytes for assemblers that do not know it */
+    __asm__ __volatile__(".byte 0xf3, 0x0f, 0xc7, 0xf8" : "=a"(aux));
+    return (unsigned int)(aux & 0xfff);
+}
+
+/* The type of the core the calling thread runs on now (a hint: it may move). */
+static int core_type(void)
+{
+    unsigned int cpu;
+    int type;
+    if (!core_hybrid)
+        return core_default;
+    cpu = current_cpu();
+    if (cpu >= WSB_MAX_CPUS)
+        return core_default;
+    type = __atomic_load_n(&core_types[cpu], __ATOMIC_RELAXED);
+    if (!type) {
+        type = core_type_here();
+        if (current_cpu() == cpu)
+            __atomic_store_n(&core_types[cpu], (unsigned char)type, __ATOMIC_RELAXED);
+    }
+    return type;
+}
 #endif
+
+/* Which K-quant kernels the AVX2 products use: 0 by core type (the
+ * default), 1 the big-core ones, 2 the small-core ones. */
+static int block_kernels = 0;
+
+/* Sets the K-quant kernel choice (for tests and benchmarks: the results do
+ * not change); returns the previous one, or -1 for an unknown mode. */
+int wsb_set_block_kernels(int mode)
+{
+    int previous;
+    if (mode < 0 || mode > 2)
+        return -1;
+#if defined(__GNUC__) && !defined(__TINYC__)
+    previous = __atomic_exchange_n(&block_kernels, mode, __ATOMIC_RELAXED);
+#else
+    previous = block_kernels;
+    block_kernels = mode;
+#endif
+    return previous;
+}
 
 /* Fills the half-float table and detects the SIMD level; call once before
  * the kernels (not thread-safe). */
@@ -131,6 +223,8 @@ void wsb_init(void)
         f16_table[index] = half_to_float((uint16_t)index);
 #ifdef WSB_X86_SIMD
     simd_supported = detect_simd();
+    if (simd_supported)
+        detect_cores();
 #endif
     f16_ready = 1;
 }
@@ -911,6 +1005,16 @@ WSB_AVX2 static void block_q5_k_avx2(const unsigned char *data, float *w)
     }
 }
 
+/* acc8 of eight floats in memory: each half is converted straight from
+ * memory, with no lane extraction (cheaper than acc8 on big cores). */
+WSB_AVX2 static inline void acc8_floats(__m256d *lo, __m256d *hi, const float *w,
+                                        const double *x)
+{
+    *lo = _mm256_add_pd(*lo, _mm256_mul_pd(_mm256_cvtps_pd(_mm_loadu_ps(w)), _mm256_loadu_pd(x)));
+    *hi = _mm256_add_pd(*hi, _mm256_mul_pd(_mm256_cvtps_pd(_mm_loadu_ps(w + 4)),
+                                           _mm256_loadu_pd(x + 4)));
+}
+
 /* dot_blocks: the decoded block (any decoder) accumulated eight at a time. */
 WSB_AVX2 static double dot_blocks_avx2(const unsigned char *w, const double *x, int64_t cols,
                                        int64_t size, int64_t bytes, block_decoder decode)
@@ -923,10 +1027,267 @@ WSB_AVX2 static double dot_blocks_avx2(const unsigned char *w, const double *x, 
         const double *xs = x + size * block;
         decode(w + bytes * block, values);
         for (k = 0; k < size; k += 8)
-            acc8(&lo, &hi, _mm256_loadu_ps(values + k), xs + k);
+            acc8_floats(&lo, &hi, values + k, xs + k);
     }
     store8(acc, lo, hi);
     return sum8(acc);
+}
+
+/*
+ * K-quant kernels for big cores: dot_blocks with a direct call to the
+ * decoder, inlined into the kernel (WSB_FLATTEN) except for Q6_K, where
+ * inlining it measured slower.
+ */
+#define WSB_WIDE_KERNEL(name, attributes, decode, bytes)                                  \
+    WSB_AVX2 attributes static double name(const unsigned char *w, const double *x,       \
+                                           int64_t cols)                                  \
+    {                                                                                     \
+        __m256d lo = _mm256_setzero_pd(), hi = _mm256_setzero_pd();                       \
+        double acc[8];                                                                    \
+        float values[256];                                                                \
+        int64_t block, k;                                                                 \
+        for (block = 0; block < cols / 256; block++) {                                    \
+            decode(w + (bytes) * block, values);                                          \
+            for (k = 0; k < 256; k += 8)                                                  \
+                acc8_floats(&lo, &hi, values + k, x + 256 * block + k);                   \
+        }                                                                                 \
+        store8(acc, lo, hi);                                                              \
+        return sum8(acc);                                                                 \
+    }
+
+WSB_WIDE_KERNEL(dot_q2_k_wide, WSB_FLATTEN, block_q2_k_avx2, 84)
+WSB_WIDE_KERNEL(dot_q3_k_wide, WSB_FLATTEN, block_q3_k_avx2, 110)
+WSB_WIDE_KERNEL(dot_q4_k_wide, WSB_FLATTEN, block_q4_k_avx2, 144)
+WSB_WIDE_KERNEL(dot_q5_k_wide, WSB_FLATTEN, block_q5_k_avx2, 176)
+WSB_WIDE_KERNEL(dot_q6_k_wide, , block_q6_k_avx2, 210)
+
+/*
+ * K-quant kernels for small cores, 128 bits at a time: each block is
+ * unpacked into its integer quants (int8, in value order) and the float
+ * scale d and min m of each group of 16 or 32 values (computed like the
+ * decoders), then every four values are converted, scaled (d * (float)q,
+ * then - m when the type has mins) and widened in registers: the decoders'
+ * float operations, with no float buffer and no lane extraction.
+ */
+typedef struct {
+    signed char q[256];
+    float d[16], m[16];
+} kq_block;
+
+typedef void (*kq_unpacker)(const unsigned char *, kq_block *);
+
+/* (double)(d * (float)q[0..3] (- m)) */
+WSB_AVX2 static inline __m256d kq_values4(const signed char *q, __m128 d, __m128 m,
+                                          int with_min)
+{
+    int32_t bits;
+    __m128 v;
+    memcpy(&bits, q, sizeof bits);
+    v = _mm_mul_ps(d, _mm_cvtepi32_ps(_mm_cvtepi8_epi32(_mm_cvtsi32_si128(bits))));
+    if (with_min)
+        v = _mm_sub_ps(v, m);
+    return _mm256_cvtps_pd(v);
+}
+
+WSB_AVX2 static WSB_FORCE_INLINE double dot_kq_narrow(const unsigned char *w, const double *x,
+                                                     int64_t cols, int64_t bytes,
+                                                     kq_unpacker unpack, int group, int with_min)
+{
+    __m256d lo = _mm256_setzero_pd(), hi = _mm256_setzero_pd();
+    double acc[8];
+    kq_block b;
+    int64_t block;
+    int g, l;
+    for (block = 0; block < cols / 256; block++) {
+        const double *xs = x + 256 * block;
+        unpack(w + bytes * block, &b);
+        for (g = 0; g < 256 / group; g++) {
+            __m128 d = _mm_set1_ps(b.d[g]);
+            __m128 m = with_min ? _mm_set1_ps(b.m[g]) : _mm_setzero_ps();
+            const signed char *q = b.q + group * g;
+            for (l = 0; l < group; l += 8, xs += 8) {
+                lo = _mm256_add_pd(lo, _mm256_mul_pd(kq_values4(q + l, d, m, with_min),
+                                                     _mm256_loadu_pd(xs)));
+                hi = _mm256_add_pd(hi, _mm256_mul_pd(kq_values4(q + l + 4, d, m, with_min),
+                                                     _mm256_loadu_pd(xs + 4)));
+            }
+        }
+    }
+    store8(acc, lo, hi);
+    return sum8(acc);
+}
+
+/* (bytes >> shift) & mask, byte by byte */
+WSB_AVX2 static inline __m256i bits_epi8(__m256i bytes, int shift, int mask)
+{
+    return _mm256_and_si256(_mm256_srl_epi16(bytes, _mm_cvtsi32_si128(shift)),
+                            _mm256_set1_epi8((char)mask));
+}
+
+WSB_AVX2 static inline __m256i load32(const unsigned char *bytes)
+{
+    return _mm256_loadu_si256((const __m256i *)bytes);
+}
+
+WSB_AVX2 static inline void store32(signed char *q, __m256i values)
+{
+    _mm256_storeu_si256((__m256i *)q, values);
+}
+
+/* block_q2_k: value 128n + 32j + l is (q[32n + l] >> 2j) & 3, group 8n + 2j (+1). */
+WSB_AVX2 static void kq_q2_k(const unsigned char *data, kq_block *b)
+{
+    float d = f16_table[read_u16(data + 80)];
+    float dmin = f16_table[read_u16(data + 82)];
+    int n, j, k;
+    for (k = 0; k < 16; k++) {
+        b->d[k] = d * (float)(data[k] & 0x0f);
+        b->m[k] = dmin * (float)(data[k] >> 4);
+    }
+    for (n = 0; n < 2; n++) {
+        __m256i q = load32(data + 16 + 32 * n);
+        for (j = 0; j < 4; j++)
+            store32(b->q + 128 * n + 32 * j, bits_epi8(q, 2 * j, 3));
+    }
+}
+
+/* block_q3_k: ((q >> 2j) & 3) - (hm bit 4n + j clear ? 4 : 0), no mins. */
+WSB_AVX2 static void kq_q3_k(const unsigned char *data, kq_block *b)
+{
+    const unsigned char *packed = data + 96;
+    float d = f16_table[read_u16(data + 108)];
+    __m256i hm = load32(data), four = _mm256_set1_epi8(4);
+    int scales[16];
+    int n, j, k;
+    for (k = 0; k < 4; k++) {
+        scales[k] = ((packed[k] & 0x0f) | (((packed[8 + k] >> 0) & 3) << 4)) - 32;
+        scales[4 + k] = ((packed[4 + k] & 0x0f) | (((packed[8 + k] >> 2) & 3) << 4)) - 32;
+        scales[8 + k] = ((packed[k] >> 4) | (((packed[8 + k] >> 4) & 3) << 4)) - 32;
+        scales[12 + k] = ((packed[4 + k] >> 4) | (((packed[8 + k] >> 6) & 3) << 4)) - 32;
+    }
+    for (k = 0; k < 16; k++)
+        b->d[k] = d * (float)scales[k];
+    for (n = 0; n < 2; n++) {
+        __m256i q = load32(data + 32 + 32 * n);
+        for (j = 0; j < 4; j++) {
+            __m256i bit = _mm256_set1_epi8((char)(1 << (4 * n + j)));
+            __m256i clear = _mm256_cmpeq_epi8(_mm256_and_si256(hm, bit), _mm256_setzero_si256());
+            store32(b->q + 128 * n + 32 * j,
+                    _mm256_sub_epi8(bits_epi8(q, 2 * j, 3), _mm256_and_si256(clear, four)));
+        }
+    }
+}
+
+/* The d * sc and dmin * m of the eight groups of a Q4_K/Q5_K block. */
+WSB_AVX2 static inline void kq_scales_k4(const unsigned char *data, kq_block *b)
+{
+    float d = f16_table[read_u16(data)];
+    float dmin = f16_table[read_u16(data + 2)];
+    int j, sc, m;
+    for (j = 0; j < 8; j++) {
+        scale_min_k4(j, data + 4, &sc, &m);
+        b->d[j] = d * (float)sc;
+        b->m[j] = dmin * (float)m;
+    }
+}
+
+/* block_q4_k: chunk j holds the low nibbles (values 64j..64j+31), then the high ones. */
+WSB_AVX2 static void kq_q4_k(const unsigned char *data, kq_block *b)
+{
+    int j;
+    kq_scales_k4(data, b);
+    for (j = 0; j < 4; j++) {
+        __m256i q = load32(data + 16 + 32 * j);
+        store32(b->q + 64 * j, bits_epi8(q, 0, 0x0f));
+        store32(b->q + 64 * j + 32, bits_epi8(q, 4, 0x0f));
+    }
+}
+
+/* block_q5_k: the nibbles of block_q4_k plus 16 for bits 2j and 2j + 1 of qh. */
+WSB_AVX2 static void kq_q5_k(const unsigned char *data, kq_block *b)
+{
+    __m256i qh = load32(data + 16);
+    int j;
+    kq_scales_k4(data, b);
+    for (j = 0; j < 4; j++) {
+        __m256i q = load32(data + 48 + 32 * j);
+        store32(b->q + 64 * j, _mm256_or_si256(bits_epi8(q, 0, 0x0f),
+                                               _mm256_slli_epi16(bits_epi8(qh, 2 * j, 1), 4)));
+        store32(b->q + 64 * j + 32,
+                _mm256_or_si256(bits_epi8(q, 4, 0x0f),
+                                _mm256_slli_epi16(bits_epi8(qh, 2 * j + 1, 1), 4)));
+    }
+}
+
+/* block_q6_k: four 6-bit quants from ql and qh, minus 32; group k is d * sc[k]. */
+WSB_AVX2 static void kq_q6_k(const unsigned char *data, kq_block *b)
+{
+    const signed char *sc = (const signed char *)(data + 192);
+    float d = f16_table[read_u16(data + 208)];
+    __m256i bias = _mm256_set1_epi8(32);
+    int n, k;
+    for (k = 0; k < 16; k++)
+        b->d[k] = d * (float)sc[k];
+    for (n = 0; n < 2; n++) {
+        __m256i a = load32(data + 64 * n), c = load32(data + 64 * n + 32);
+        __m256i h = load32(data + 128 + 32 * n);
+        signed char *q = b->q + 128 * n;
+        store32(q, _mm256_sub_epi8(_mm256_or_si256(bits_epi8(a, 0, 0x0f),
+                                                   _mm256_slli_epi16(bits_epi8(h, 0, 3), 4)),
+                                   bias));
+        store32(q + 32, _mm256_sub_epi8(_mm256_or_si256(bits_epi8(c, 0, 0x0f),
+                                                        _mm256_slli_epi16(bits_epi8(h, 2, 3), 4)),
+                                        bias));
+        store32(q + 64, _mm256_sub_epi8(_mm256_or_si256(bits_epi8(a, 4, 0x0f),
+                                                        _mm256_slli_epi16(bits_epi8(h, 4, 3), 4)),
+                                        bias));
+        store32(q + 96, _mm256_sub_epi8(_mm256_or_si256(bits_epi8(c, 4, 0x0f),
+                                                        _mm256_slli_epi16(bits_epi8(h, 6, 3), 4)),
+                                        bias));
+    }
+}
+
+WSB_AVX2 static double dot_q2_k_narrow(const unsigned char *w, const double *x, int64_t cols)
+{
+    return dot_kq_narrow(w, x, cols, 84, kq_q2_k, 16, 1);
+}
+
+WSB_AVX2 static double dot_q3_k_narrow(const unsigned char *w, const double *x, int64_t cols)
+{
+    return dot_kq_narrow(w, x, cols, 110, kq_q3_k, 16, 0);
+}
+
+WSB_AVX2 static double dot_q4_k_narrow(const unsigned char *w, const double *x, int64_t cols)
+{
+    return dot_kq_narrow(w, x, cols, 144, kq_q4_k, 32, 1);
+}
+
+WSB_AVX2 static double dot_q5_k_narrow(const unsigned char *w, const double *x, int64_t cols)
+{
+    return dot_kq_narrow(w, x, cols, 176, kq_q5_k, 32, 1);
+}
+
+WSB_AVX2 static double dot_q6_k_narrow(const unsigned char *w, const double *x, int64_t cols)
+{
+    return dot_kq_narrow(w, x, cols, 210, kq_q6_k, 16, 0);
+}
+
+typedef double (*row_kernel)(const unsigned char *, const double *, int64_t);
+
+/* The K-quant row kernel for the core the calling thread runs on (or the
+ * one wsb_set_block_kernels forces); NULL for the other types. */
+static row_kernel kquant_kernel(int dtype)
+{
+    int mode = __atomic_load_n(&block_kernels, __ATOMIC_RELAXED);
+    int small = mode ? mode == 2 : core_type() == WSB_CORE_SMALL;
+    switch (dtype) {
+    case WSB_Q2_K: return small ? dot_q2_k_narrow : dot_q2_k_wide;
+    case WSB_Q3_K: return small ? dot_q3_k_narrow : dot_q3_k_wide;
+    case WSB_Q4_K: return small ? dot_q4_k_narrow : dot_q4_k_wide;
+    case WSB_Q5_K: return small ? dot_q5_k_narrow : dot_q5_k_wide;
+    case WSB_Q6_K: return small ? dot_q6_k_narrow : dot_q6_k_wide;
+    default: return NULL;
+    }
 }
 
 /* The AVX2 block decoder of the types without their own dot kernel. */
@@ -950,8 +1311,9 @@ WSB_AVX2 static void matvec_avx2(int dtype, const unsigned char *base, int64_t s
 {
     int64_t r, size = block_size(dtype), bytes = block_bytes(dtype);
     block_decoder decode = size ? avx2_decoder(dtype) : NULL;
+    row_kernel kquant = size == 256 ? kquant_kernel(dtype) : NULL;
     for (r = row_start; r < row_end; r++) {
-        const unsigned char *row = base + stride * r;
+        const unsigned char *row = base + stride * (r - row_start);
         double value;
         switch (dtype) {
         case WSB_F32: value = dot_f32_avx2((const float *)row, x, cols); break;
@@ -960,7 +1322,10 @@ WSB_AVX2 static void matvec_avx2(int dtype, const unsigned char *base, int64_t s
         case WSB_BF16: value = dot_bf16_avx2(row, x, cols); break;
         case WSB_Q8_0: value = dot_q8_0_avx2(row, x, cols); break;
         case WSB_Q4_0: value = dot_q4_0_avx2(row, x, cols); break;
-        default: value = dot_blocks_avx2(row, x, cols, size, bytes, decode); break;
+        default:
+            value = kquant ? kquant(row, x, cols)
+                           : dot_blocks_avx2(row, x, cols, size, bytes, decode);
+            break;
         }
         out[r] = bias ? value + bias[r] : value;
     }
@@ -984,7 +1349,7 @@ static int check_matvec(int simd, int dtype, const void *weights, const double *
     return 0;
 }
 
-/* wsb_matvec without the checks. */
+/* wsb_matvec without the checks; base points to row row_start. */
 static void matvec_rows(int simd, int dtype, const unsigned char *base, const double *x,
                         const double *bias, double *out, int64_t cols, int64_t row_start,
                         int64_t row_end)
@@ -1000,7 +1365,7 @@ static void matvec_rows(int simd, int dtype, const unsigned char *base, const do
     (void)simd;
 #endif
     for (r = row_start; r < row_end; r++) {
-        const unsigned char *row = base + stride * r;
+        const unsigned char *row = base + stride * (r - row_start);
         double value;
         switch (dtype) {
         case WSB_F32: value = dot_f32((const float *)row, x, cols); break;
@@ -1027,8 +1392,8 @@ int wsb_matvec(int simd, int dtype, const void *weights, const double *x, const 
 {
     if (check_matvec(simd, dtype, weights, x, out, rows, cols, row_start, row_end))
         return -1;
-    matvec_rows(simd, dtype, (const unsigned char *)weights, x, bias, out, cols, row_start,
-                row_end);
+    matvec_rows(simd, dtype, (const unsigned char *)weights + row_bytes(dtype, cols) * row_start,
+                x, bias, out, cols, row_start, row_end);
     return 0;
 }
 
@@ -1301,7 +1666,8 @@ static double *matmul_scratch(int dtype, int64_t cols, int *failed)
     return decoded;
 }
 
-/* wsb_matmul without the checks; decoded comes from matmul_scratch. */
+/* wsb_matmul without the checks; base points to row row_start and decoded
+ * comes from matmul_scratch. */
 static void matmul_rows(int simd, int dtype, const unsigned char *base, const double *xs,
                         int64_t count, const double *bias, double *out, int64_t rows,
                         int64_t cols, int64_t row_start, int64_t row_end, double *decoded)
@@ -1314,14 +1680,15 @@ static void matmul_rows(int simd, int dtype, const unsigned char *base, const do
     (void)simd;
 #endif
     for (r = row_start; r < row_end; r++) {
-        const double *w = (const double *)(base + stride * r);
+        const unsigned char *row = base + stride * (r - row_start);
+        const double *w = (const double *)row;
         if (decoded) {
 #ifdef WSB_X86_SIMD
             if (simd == WSB_SIMD_AVX2)
-                decode_row_avx2(dtype, base + stride * r, decoded, cols);
+                decode_row_avx2(dtype, row, decoded, cols);
             else
 #endif
-                decode_row(dtype, base + stride * r, decoded, cols);
+                decode_row(dtype, row, decoded, cols);
             w = decoded;
         }
         for (v = 0; v < count; v += WSB_GROUP) {
@@ -1364,8 +1731,8 @@ int wsb_matmul(int simd, int dtype, const void *weights, const double *xs, int64
     decoded = matmul_scratch(dtype, cols, &failed);
     if (failed)
         return -1;
-    matmul_rows(simd, dtype, (const unsigned char *)weights, xs, count, bias, out, rows, cols,
-                row_start, row_end, decoded);
+    matmul_rows(simd, dtype, (const unsigned char *)weights + row_bytes(dtype, cols) * row_start,
+                xs, count, bias, out, rows, cols, row_start, row_end, decoded);
     free(decoded);
     return 0;
 }
@@ -2222,8 +2589,8 @@ static double dot_row_q8(int simd, int64_t size, const wsb_qblock *blocks,
     return dot_row_32(blocks, (const signed char *)w, x, dx, bsum, cols);
 }
 
-/* Rows [row_start, row_end) of the fast product; scratch holds
- * q8_scratch_bytes(dtype, cols) bytes. */
+/* Rows [row_start, row_end) of the fast product (base points to row
+ * row_start); scratch holds q8_scratch_bytes(dtype, cols) bytes. */
 static void q8_rows(int simd, int dtype, const unsigned char *base, const wsb_q8 *act,
                     int64_t count, const double *bias, double *out, int64_t rows, int64_t cols,
                     int64_t row_start, int64_t row_end, void *scratch)
@@ -2232,7 +2599,7 @@ static void q8_rows(int simd, int dtype, const unsigned char *base, const wsb_q8
     wsb_qblock *blocks = (wsb_qblock *)scratch;
     unsigned char *w = (unsigned char *)(blocks + cols / size);
     for (r = row_start; r < row_end; r++) {
-        unpack_row_q8(simd, dtype, base + stride * r, cols, blocks, w);
+        unpack_row_q8(simd, dtype, base + stride * (r - row_start), cols, blocks, w);
         for (v = 0; v < count; v++) {
             double value = dot_row_q8(simd, size, blocks, w, act, v, cols);
             out[v * rows + r] = bias ? value + bias[r] : value;
@@ -2241,7 +2608,7 @@ static void q8_rows(int simd, int dtype, const unsigned char *base, const wsb_q8
 }
 
 /*
- * Thread pool (ABI 8). wsb_pool_create(threads, spin_ns) starts threads - 1
+ * Thread pool (ABI 9). wsb_pool_create(threads, spin_ns) starts threads - 1
  * POSIX threads; wsb_pool_matvec, wsb_pool_matmul and wsb_pool_attend_heads
  * split one product (the rows of a matrix, or the (query, KV head) items of
  * an attention) in blocks of about block_macs multiply-adds that the calling
@@ -2282,7 +2649,10 @@ static int64_t wsb_fetch_add(int64_t *p, int64_t v)
 
 typedef struct {
     int kind, simd, dtype;
-    const unsigned char *weights;
+    /* products: the matrix in parts of whole rows, part p holding the rows
+     * [part_ends[p - 1], part_ends[p]) (from 0 for the first part) */
+    const unsigned char *const *parts;
+    const int64_t *part_ends;
     const double *x; /* matvec: the vector; matmul: count vectors; attention: q */
     int64_t count;
     const double *bias;
@@ -2321,6 +2691,37 @@ static double *job_scratch(const wsb_job *job, int *failed)
     return scratch;
 }
 
+/* Rows [start, end) of a product, cut where one part of the matrix ends and
+ * the next begins: every row is computed by the same code as in one part. */
+static void job_rows(const wsb_job *job, int64_t start, int64_t end, void *scratch)
+{
+    int64_t stride = row_bytes(job->dtype, job->cols), part = 0;
+    while (start < end) {
+        int64_t first, stop;
+        const unsigned char *base;
+        while (job->part_ends[part] <= start)
+            part++;
+        first = part ? job->part_ends[part - 1] : 0;
+        stop = job->part_ends[part] < end ? job->part_ends[part] : end;
+        base = job->parts[part] + stride * (start - first);
+        switch (job->kind) {
+        case WSB_JOB_MATVEC:
+            matvec_rows(job->simd, job->dtype, base, job->x, job->bias, job->out, job->cols,
+                        start, stop);
+            break;
+        case WSB_JOB_MATMUL:
+            matmul_rows(job->simd, job->dtype, base, job->x, job->count, job->bias, job->out,
+                        job->rows, job->cols, start, stop, (double *)scratch);
+            break;
+        default:
+            q8_rows(job->simd, job->dtype, base, job->act, job->count, job->bias, job->out,
+                    job->rows, job->cols, start, stop, scratch);
+            break;
+        }
+        start = stop;
+    }
+}
+
 /* Takes blocks until none is left; called by every thread of the product. */
 static void run_job(wsb_job *job)
 {
@@ -2337,26 +2738,13 @@ static void run_job(wsb_job *job)
             WSB_STORE(&job->failed, 1);
             break;
         }
-        switch (job->kind) {
-        case WSB_JOB_MATVEC:
-            matvec_rows(job->simd, job->dtype, job->weights, job->x, job->bias, job->out,
-                        job->cols, start, end);
-            break;
-        case WSB_JOB_MATMUL:
-            matmul_rows(job->simd, job->dtype, job->weights, job->x, job->count, job->bias,
-                        job->out, job->rows, job->cols, start, end, scratch);
-            break;
-        case WSB_JOB_Q8:
-            q8_rows(job->simd, job->dtype, job->weights, job->act, job->count, job->bias,
-                    job->out, job->rows, job->cols, start, end, scratch);
-            break;
-        default:
+        if (job->kind == WSB_JOB_ATTEND)
             /* checked by wsb_pool_attend_heads: wsb_attend cannot refuse */
             attend_items(job->x, job->keys, job->values, job->out, job->heads, job->kv_heads,
                          job->head_dim, job->starts, job->lengths, job->scale, job->softcap,
                          start, end, scratch);
-            break;
-        }
+        else
+            job_rows(job, start, end, scratch);
     }
     free(scratch);
 }
@@ -2659,23 +3047,54 @@ static int64_t rows_per_block(int64_t rows, int64_t macs_per_row, int64_t block_
 }
 
 /*
- * wsb_matvec of every row, on the pool (NULL: the calling thread) in
- * blocks of about block_macs multiply-adds; a product of fewer than two
- * blocks runs in the calling thread. Returns 0, or -1 like wsb_matvec.
+ * The parts of a matrix of `rows` rows: part p starts at parts[p] (any
+ * address: the kernels read the weights byte by byte or with unaligned
+ * loads, except F32 and F64, which need their natural alignment) and holds
+ * the rows [part_ends[p - 1], part_ends[p]), from 0 for the first part. The
+ * ends must rise strictly to `rows` (a matrix of no rows reads nothing).
+ * One part is a contiguous matrix; more let a matrix stacked from separate
+ * tensors (fused products) use each tensor where it already is, in a
+ * memory-mapped file for one. Returns 0 or -1.
  */
-int wsb_pool_matvec(void *handle, int simd, int dtype, const void *weights, const double *x,
+static int check_parts(int dtype, const void *const *parts, const int64_t *part_ends,
+                       int64_t part_count, int64_t rows)
+{
+    int64_t p, previous = 0;
+    uintptr_t align = dtype == WSB_F64 ? sizeof(double) : dtype == WSB_F32 ? sizeof(float) : 1;
+    if (part_count < 1 || !parts || !part_ends)
+        return -1;
+    if (!rows) /* nothing to read */
+        return 0;
+    for (p = 0; p < part_count; p++) {
+        if (!parts[p] || part_ends[p] <= previous || ((uintptr_t)parts[p] & (align - 1)))
+            return -1;
+        previous = part_ends[p];
+    }
+    return previous == rows ? 0 : -1;
+}
+
+/*
+ * wsb_matvec of every row of the matrix in parts (see check_parts), on the
+ * pool (NULL: the calling thread) in blocks of about block_macs
+ * multiply-adds; a product of fewer than two blocks runs in the calling
+ * thread. Returns 0, or -1 like wsb_matvec or for bad parts.
+ */
+int wsb_pool_matvec(void *handle, int simd, int dtype, const void *const *parts,
+                    const int64_t *part_ends, int64_t part_count, const double *x,
                     const double *bias, double *out, int64_t rows, int64_t cols,
                     int64_t block_macs)
 {
     wsb_job job;
     int64_t blocks;
-    if (check_matvec(simd, dtype, weights, x, out, rows, cols, 0, rows))
+    if (check_matvec(simd, dtype, parts, x, out, rows, cols, 0, rows)
+        || check_parts(dtype, parts, part_ends, part_count, rows))
         return -1;
     memset(&job, 0, sizeof job);
     job.kind = WSB_JOB_MATVEC;
     job.simd = simd;
     job.dtype = dtype;
-    job.weights = (const unsigned char *)weights;
+    job.parts = (const unsigned char *const *)parts;
+    job.part_ends = part_ends;
     job.x = x;
     job.count = 1;
     job.bias = bias;
@@ -2687,15 +3106,17 @@ int wsb_pool_matvec(void *handle, int simd, int dtype, const void *weights, cons
     return 0;
 }
 
-/* wsb_matmul of every row, split like wsb_pool_matvec. Returns 0, or -1
- * like wsb_matmul. */
-int wsb_pool_matmul(void *handle, int simd, int dtype, const void *weights, const double *xs,
+/* wsb_matmul of every row of the matrix in parts, split like
+ * wsb_pool_matvec. Returns 0, or -1 like wsb_matmul or for bad parts. */
+int wsb_pool_matmul(void *handle, int simd, int dtype, const void *const *parts,
+                    const int64_t *part_ends, int64_t part_count, const double *xs,
                     int64_t count, const double *bias, double *out, int64_t rows, int64_t cols,
                     int64_t block_macs)
 {
     wsb_job job;
     int64_t blocks;
-    if (check_matmul(simd, dtype, weights, xs, count, out, rows, cols, 0, rows))
+    if (check_matmul(simd, dtype, parts, xs, count, out, rows, cols, 0, rows)
+        || check_parts(dtype, parts, part_ends, part_count, rows))
         return -1;
     if (count == 0 || rows == 0)
         return 0;
@@ -2703,7 +3124,8 @@ int wsb_pool_matmul(void *handle, int simd, int dtype, const void *weights, cons
     job.kind = WSB_JOB_MATMUL;
     job.simd = simd;
     job.dtype = dtype;
-    job.weights = (const unsigned char *)weights;
+    job.parts = (const unsigned char *const *)parts;
+    job.part_ends = part_ends;
     job.x = xs;
     job.count = count;
     job.bias = bias;
@@ -2718,10 +3140,11 @@ int wsb_pool_matmul(void *handle, int simd, int dtype, const void *weights, cons
 /*
  * The fast product (see "Fast mode"): out[v * rows + r] = row r of w times
  * xs[v] with int8 activations, for the block dtypes only, split like
- * wsb_pool_matmul. Returns 0, -1 for bad arguments (or a plain dtype) or -2
- * for no memory.
+ * wsb_pool_matmul (the matrix in parts). Returns 0, -1 for bad arguments (or
+ * a plain dtype) or -2 for no memory.
  */
-int wsb_pool_matmul_q8(void *handle, int simd, int dtype, const void *weights, const double *xs,
+int wsb_pool_matmul_q8(void *handle, int simd, int dtype, const void *const *parts,
+                       const int64_t *part_ends, int64_t part_count, const double *xs,
                        int64_t count, const double *bias, double *out, int64_t rows,
                        int64_t cols, int64_t block_macs)
 {
@@ -2729,7 +3152,8 @@ int wsb_pool_matmul_q8(void *handle, int simd, int dtype, const void *weights, c
     wsb_q8 act;
     int64_t blocks, v, size = block_size(dtype);
     int failed;
-    if (!size || check_matmul(simd, dtype, weights, xs, count, out, rows, cols, 0, rows))
+    if (!size || check_matmul(simd, dtype, parts, xs, count, out, rows, cols, 0, rows)
+        || check_parts(dtype, parts, part_ends, part_count, rows))
         return -1;
     if (count == 0 || rows == 0)
         return 0;
@@ -2750,7 +3174,8 @@ int wsb_pool_matmul_q8(void *handle, int simd, int dtype, const void *weights, c
     job.kind = WSB_JOB_Q8;
     job.simd = simd;
     job.dtype = dtype;
-    job.weights = (const unsigned char *)weights;
+    job.parts = (const unsigned char *const *)parts;
+    job.part_ends = part_ends;
     job.act = &act;
     job.count = count;
     job.bias = bias;

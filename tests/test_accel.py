@@ -30,7 +30,7 @@ from test_graph import (
     tokenizer_metadata,
     write_gguf,
 )
-from test_graph_gguf import base_cfg, make_weights, write_model_gguf
+from test_graph_gguf import base_cfg, make_weights, write_mixed_gguf, write_model_gguf
 from test_quants import HALF_OFFSETS, RUNTIME_TYPES, random_blocks
 from wsbuilder import (
     ByteLanguageModel,
@@ -548,7 +548,8 @@ class TestNativeBackend(_BackendCases, _Close):
                     rows = list(tensor.row_arrays())
                     matrix = self.backend.prepare_matrix(rows_count, cols, tensor)
                     if name in ("q8", "q4", "f16", "bf16"):
-                        self.assertEqual(len(matrix.buffer), len(tensor.raw()))
+                        self.assertEqual(matrix.nbytes, len(tensor.raw()))
+                        self.assertEqual(matrix.part_count, 1)
                     expected = self.reference.matvec(
                         self.reference.prepare_matrix(rows_count, cols, rows), x)
                     self.assertVectorClose(self.backend.matvec(matrix, x), expected, rows, x)
@@ -1402,8 +1403,98 @@ class TestNativeSimd(unittest.TestCase):
                                 out.buffer_info()[0], 1, 8, 0, 1), 0)
         self.assertEqual(out[0], 8.0)
         pooled = backend._library.wsb_pool_matvec
-        self.assertEqual(pooled(None, 99, matrix.code, matrix.address, x.buffer_info()[0], None,
+        self.assertEqual(pooled(None, 99, matrix.code, matrix.parts_address, matrix.ends_address,
+                                matrix.part_count, x.buffer_info()[0], None,
                                 out.buffer_info()[0], 1, 8, 1), -1)
+
+
+K_QUANTS = ("Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K")
+
+
+@unittest.skipUnless(HAS_COMPILER, "no C compiler")
+class TestNativeKQuantKernels(unittest.TestCase):
+    """The AVX2 K-quant kernels of big cores (256-bit, mode 1) and of small
+    cores (128-bit, mode 2) both give the scalar results, bit for bit."""
+
+    @classmethod
+    def setUpClass(cls):
+        rng = random.Random(29)
+        cls.cases = []
+        # Several blocks per row, odd row counts; scales across the whole
+        # f16 range (d and dmin apart, so d * q - m rounds).
+        for dtype in K_QUANTS:
+            for rows, blocks, exponents in ((1, 1, (-20, 4)), (5, 3, (-20, 4)),
+                                            (7, 2, (-24, 15))):
+                data = random_blocks(dtype, rows * blocks, rng, exponents)
+                cols = 256 * blocks
+                weights = accel._convert(dtype, memoryview(data), rows * cols).tolist()
+                xs = [[rng.uniform(-1.0, 1.0) for _ in range(cols)] for _ in range(5)]
+                bias = [rng.uniform(-1.0, 1.0) for _ in range(rows)]
+                expected = [[ordered_dot(weights[r * cols:(r + 1) * cols], x, dtype)
+                             for r in range(rows)] for x in xs]
+                cls.cases.append((dtype, rows, cols, data, xs, bias, expected))
+
+    def backend(self, simd, **options):
+        try:
+            backend = accel.NativeAccel(simd=simd, **options)
+        except accel.AccelError as exc:
+            self.skipTest(f"no {simd} kernels: {exc}")
+        self.addCleanup(backend.close)
+        return backend
+
+    def set_mode(self, library, mode):
+        previous = library.wsb_set_block_kernels(mode)
+        self.addCleanup(library.wsb_set_block_kernels, previous)
+
+    def check(self, backend):
+        for dtype, rows, cols, data, xs, bias, expected in self.cases:
+            with self.subTest(dtype=dtype, rows=rows, cols=cols):
+                matrix = backend.prepare_matrix(rows, cols, _RawTensor(dtype, data))
+                with_bias = [[value + b for value, b in zip(row, bias)] for row in expected]
+                for x, plain, biased in zip(xs, expected, with_bias):
+                    self.assertEqual(list(backend.matvec(matrix, x)), plain)
+                    self.assertEqual(list(backend.matvec(matrix, x, bias)), biased)
+                self.assertEqual([list(row) for row in backend.matmul(matrix, xs, bias)],
+                                 with_bias)
+
+    def test_every_mode_is_exact(self):
+        for mode in (0, 1, 2):
+            for threads, chunk_macs in ((1, accel.NATIVE_CHUNK_MACS), (3, 1)):
+                backend = self.backend("avx2", threads=threads, chunk_macs=chunk_macs)
+                with self.subTest(mode=mode, threads=threads):
+                    self.set_mode(backend._library, mode)
+                    self.check(backend)
+
+    def test_scalar_kernels_are_exact(self):
+        self.check(self.backend("none", threads=1))
+
+    def test_modes_agree_on_larger_rows(self):
+        # Rows of 4096 values: the long sums of a real model's rows.
+        backend = self.backend("avx2", threads=1)
+        rng = random.Random(31)
+        rows, cols = 6, 4096
+        for dtype in K_QUANTS:
+            with self.subTest(dtype=dtype):
+                data = random_blocks(dtype, rows * cols // 256, rng)
+                matrix = backend.prepare_matrix(rows, cols, _RawTensor(dtype, data))
+                x = [rng.uniform(-1.0, 1.0) for _ in range(cols)]
+                results = []
+                for mode in (1, 2):
+                    self.set_mode(backend._library, mode)
+                    results.append(struct.pack(f"<{rows}d", *backend.matvec(matrix, x)))
+                weights = accel._convert(dtype, memoryview(data), rows * cols).tolist()
+                expected = [ordered_dot(weights[r * cols:(r + 1) * cols], x, dtype)
+                            for r in range(rows)]
+                self.assertEqual(results, [struct.pack(f"<{rows}d", *expected)] * 2)
+
+    def test_mode_selection(self):
+        library = accel.load_native_library()[0]
+        self.set_mode(library, 0)
+        self.assertEqual(library.wsb_set_block_kernels(2), 0)
+        self.assertEqual(library.wsb_set_block_kernels(1), 2)
+        for bad in (-1, 3):
+            self.assertEqual(library.wsb_set_block_kernels(bad), -1)
+        self.assertEqual(library.wsb_set_block_kernels(0), 1)
 
 
 
@@ -1557,11 +1648,27 @@ class TestNativePool(unittest.TestCase):
         out = array.array("d", [7.0]) * rows
         library = backend._library
         pool = backend._pool
-        self.assertEqual(library.wsb_pool_matvec(pool, 0, 99, matrix.address, x.buffer_info()[0],
+        parts = (matrix.parts_address, matrix.ends_address, matrix.part_count)
+        self.assertEqual(library.wsb_pool_matvec(pool, 0, 99, *parts, x.buffer_info()[0],
                                                  None, out.buffer_info()[0], rows, cols, 1), -1)
-        self.assertEqual(library.wsb_pool_matmul(pool, 0, matrix.code, matrix.address,
+        self.assertEqual(library.wsb_pool_matmul(pool, 0, matrix.code, *parts,
                                                  x.buffer_info()[0], -1, None,
                                                  out.buffer_info()[0], rows, cols, 1), -1)
+        # Parts that do not cover the rows, a null or empty part are refused too.
+        x_ = x.buffer_info()[0]
+        out_ = out.buffer_info()[0]
+        short = array.array("q", [rows - 1])
+        null = array.array(accel._POINTER_TYPECODE, [0])
+        ends = array.array("q", [0, rows])
+        two = array.array(accel._POINTER_TYPECODE, [matrix.address, matrix.address])
+        for bad in ((matrix.parts_address, short.buffer_info()[0], 1),
+                    (null.buffer_info()[0], matrix.ends_address, 1),
+                    (two.buffer_info()[0], ends.buffer_info()[0], 2),
+                    (matrix.parts_address, matrix.ends_address, 0)):
+            self.assertEqual(library.wsb_pool_matvec(pool, 0, matrix.code, *bad, x_, None, out_,
+                                                     rows, cols, 1), -1)
+            self.assertEqual(library.wsb_pool_matmul_q8(pool, 0, 4, *bad, x_, 1, None, out_,
+                                                        rows, cols, 1), -1)
         self.assertEqual(set(out), {7.0})
         # Attention: a query that attends nothing refuses the whole call.
         width = self.heads * self.head_dim
@@ -2127,6 +2234,126 @@ class TestFastMode(unittest.TestCase):
         exact, fast = texts
         common = len(os.path.commonprefix([exact, fast]))
         self.assertGreaterEqual(common, len(exact) // 2, (exact, fast))
+
+
+class _ViewTensor:
+    """A raw tensor whose bytes are given in place (``raw_views``), like a mapped GGUF."""
+
+    encoding = "raw"
+
+    def __init__(self, dtype, data, rows, offset=0):
+        self.dtype = dtype
+        self.shape = (rows, 0)
+        self.storage = bytearray(offset) + bytearray(data)
+        self.offset = offset
+
+    def raw_views(self):
+        with memoryview(self.storage) as view:
+            return [view[self.offset:].toreadonly()]
+
+    def raw_chunks(self):
+        yield bytes(self.storage[self.offset:])
+
+
+@unittest.skipUnless(HAS_COMPILER, "no C compiler")
+class TestZeroCopy(unittest.TestCase):
+    """Matrices used in place (read-only views, several parts) give the doubles
+    of copied ones, in every product, SIMD level and mode."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = temporary.name
+
+    def backend(self, **options):
+        try:
+            backend = accel.NativeAccel(threads=4, chunk_macs=1, **options)
+        except accel.AccelError as exc:
+            self.skipTest(str(exc))
+        self.addCleanup(backend.close)
+        return backend
+
+    def copied(self, backend, rows, cols, source):
+        with mock.patch.object(accel, "_zero_copy_functions", return_value=None):
+            return backend.prepare_matrix(rows, cols, source)
+
+    def assert_same_products(self, backend, matrix, expected):
+        cols = matrix.cols
+        xs = [array.array("d", [math.sin(1.7 * index + shift) for index in range(cols)])
+              for shift in range(5)]
+        bias = [0.25 * row for row in range(matrix.rows)]
+        self.assertEqual(backend.matvec(matrix, xs[0]), backend.matvec(expected, xs[0]))
+        self.assertEqual(backend.matvec(matrix, xs[0], bias),
+                         backend.matvec(expected, xs[0], bias))
+        self.assertEqual(backend.matmul(matrix, xs, bias), backend.matmul(expected, xs, bias))
+        for index in (0, matrix.rows // 2, matrix.rows - 1):
+            self.assertEqual(matrix.row(index), expected.row(index))
+
+    def test_stacked_gguf_tensors_keep_one_part_each(self):
+        from wsbuilder.graph_convert import open_gguf
+
+        path = write_mixed_gguf(os.path.join(self.directory, "m.gguf"), tied=False)
+        _spec, _tokenizer, weights = open_gguf(path)
+        self.addCleanup(weights.close)
+        groups = [["blk.0.attn_q.weight", "blk.0.attn_k.weight", "blk.0.attn_v.weight"],
+                  ["blk.0.ffn_gate.weight", "blk.0.ffn_up.weight"],
+                  ["blk.1.attn_q.weight", "blk.1.attn_k.weight", "blk.1.attn_v.weight"],
+                  ["blk.1.ffn_gate.weight", "blk.1.ffn_up.weight"], ["output.weight"]]
+        for simd in ("none", "auto"):
+            for fast in (False, True):
+                backend = self.backend(simd=simd, fast=fast)
+                for names in groups:
+                    with self.subTest(simd=simd, fast=fast, names=names):
+                        stacked = _StackedTensor([weights.tensor(name) for name in names])
+                        matrix = backend.prepare_matrix(*stacked.shape, stacked)
+                        expected = self.copied(backend, *stacked.shape, stacked)
+                        self.assertEqual(matrix.part_count, len(names))
+                        self.assertEqual(expected.part_count, 1)
+                        self.assertEqual(matrix.mapped_bytes, matrix.nbytes)
+                        self.assertEqual(expected.mapped_bytes, 0)
+                        self.assert_same_products(backend, matrix, expected)
+
+    def test_unaligned_floats_are_copied_and_blocks_are_not(self):
+        backend = self.backend()
+        rng = random.Random(3)
+        rows, cols = 6, 256
+        for dtype in ("F32", "F64", "F16", "BF16", "Q8_0", "Q4_K"):
+            if dtype in DEQUANTIZED_TYPES:
+                block, _ = DEQUANTIZED_TYPES[dtype]
+                data = random_blocks(dtype, rows * cols // block, rng, (-12, -7))
+            else:
+                data = raw_values(dtype, rows * cols, rng)
+            for offset in (0, 1, 2):
+                with self.subTest(dtype=dtype, offset=offset):
+                    tensor = _ViewTensor(dtype, data, rows, offset)
+                    matrix = backend.prepare_matrix(rows, cols, tensor)
+                    expected = backend.prepare_matrix(rows, cols, _RawTensor(dtype, data))
+                    aligned = offset % {"F32": 4, "F64": 8}.get(dtype, 1) == 0
+                    self.assertEqual(matrix.mapped_bytes, len(data) if aligned else 0)
+                    self.assert_same_products(backend, matrix, expected)
+
+    def test_parts_are_checked(self):
+        backend = self.backend()
+        data = raw_values("F32", 4 * 8, random.Random(1))
+        with self.assertRaisesRegex(ValueError, "expected 5"):
+            backend.prepare_matrix(5, 8, _ViewTensor("F32", data, 4))
+        with self.assertRaisesRegex(ValueError, "whole rows"):
+            backend.prepare_matrix(4, 8, _ViewTensor("F32", data[:-4], 4))
+        # A part without views: the stack is copied in one buffer.
+        raw = _RawTensor("F32", data)
+        raw.shape = (4, 8)
+        mixed = _StackedTensor([_ViewTensor("F32", data, 4), raw])
+        self.assertIsNone(mixed.raw_views())
+        matrix = backend.prepare_matrix(8, 8, mixed)
+        self.assertEqual((matrix.part_count, matrix.mapped_bytes), (1, 0))
+        both = _StackedTensor([_ViewTensor("F32", data, 4), _ViewTensor("F32", data, 4)])
+        stacked = backend.prepare_matrix(8, 8, both)
+        self.assertEqual((stacked.part_count, stacked.mapped_bytes), (2, 2 * len(data)))
+        self.assert_same_products(backend, stacked, matrix)
+        # Parts whose bytes do not fit their rows are refused by the stack.
+        bad = _StackedTensor([_ViewTensor("F32", data, 3), _ViewTensor("F32", data, 4)])
+        with self.assertRaisesRegex(ValueError, "do not fit"):
+            bad.raw_views()
 
 
 if __name__ == "__main__":

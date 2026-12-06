@@ -28,6 +28,7 @@ import os
 import re
 import struct
 import sys
+import threading
 import uuid
 
 from .graph import GRAPH_FORMAT, GRAPH_FORMAT_VERSION
@@ -815,6 +816,7 @@ class _MappedTensor:
     Same reading interface as :class:`~wsbuilder.ndjson_model.ModelTensor`
     (``to_array``, ``row_array``, ``row_arrays``, ``raw_chunks``), straight
     from the memory-mapped file: nothing is converted or written.
+    ``raw_views`` gives the bytes in place, for the native backend.
     """
 
     encoding = "raw"
@@ -880,6 +882,17 @@ class _MappedTensor:
             for row in range(count):
                 yield flat[row * width:(row + 1) * width]
 
+    def raw_views(self):
+        """The bytes as one read-only view of the mapped file, without a copy.
+
+        The view keeps the map open until it is released (the native backend
+        multiplies straight from it); the reader's ``close`` then leaves the
+        map to go with the last view.
+        """
+        self._check_2d()
+        with self._tensor.raw() as view:
+            return [view[self._offset:self._offset + self.nbytes]]
+
     def raw_chunks(self):
         self._check_2d()
         step = max(1, _CHUNK_BYTES // max(1, self._row_bytes)) * self._row_bytes
@@ -893,6 +906,8 @@ class _GGUFWeights:
     def __init__(self, loaded, used, experts):
         self._reader = loaded["reader"]
         self._tensors = {}
+        self._prefetcher = None
+        self._stop = threading.Event()
         for name in used:
             if name in experts:
                 tensor, index = _stacked(loaded, experts, name)
@@ -913,8 +928,102 @@ class _GGUFWeights:
     def names(self):
         return list(self._tensors)
 
+    def prefetch(self):
+        """Read the tensor bytes into the page cache in a background thread.
+
+        The native backend multiplies straight from the mapped file, so the
+        first products would otherwise fault every page in, from many threads
+        and out of order; one sequential read is much faster from a cold disk
+        (and nearly free when the file is cached: the bytes go to
+        ``/dev/null`` with ``sendfile`` where it exists, without a copy). A
+        hint only: skipped when the tensors take more than
+        :data:`PREFETCH_MAX_MEMORY_FRACTION` of the physical memory, stopped
+        by :meth:`close`, and any error just ends it. Returns the thread, or
+        ``None`` when skipped.
+        """
+        if self._prefetcher is not None or self._reader.closed:
+            return self._prefetcher
+        start, end = self._reader.data_offset, self._reader.file_size
+        memory = _physical_memory()
+        if end <= start or (memory and end - start > memory * PREFETCH_MAX_MEMORY_FRACTION):
+            return None
+        self._prefetcher = threading.Thread(
+            target=_read_ahead, args=(self._reader.path, start, end, self._stop),
+            name="wsbuilder-gguf-prefetch", daemon=True)
+        self._prefetcher.start()
+        return self._prefetcher
+
     def close(self):
+        self._stop.set()
+        prefetcher = self._prefetcher
+        if prefetcher is not None and prefetcher is not threading.current_thread():
+            prefetcher.join(PREFETCH_JOIN_SECONDS)
         self._reader.close()
+
+
+#: :meth:`_GGUFWeights.prefetch` reads the tensors ahead only when they take at
+#: most this fraction of the physical memory (the cache could not hold more).
+PREFETCH_MAX_MEMORY_FRACTION = 0.5
+#: Bytes per read of the prefetch thread (it checks for close() between reads).
+_PREFETCH_CHUNK_BYTES = 8 << 20
+#: Seconds close() waits for the prefetch thread to stop (one read at most).
+PREFETCH_JOIN_SECONDS = 2.0
+
+
+def _physical_memory():
+    """Bytes of physical memory, or ``None`` when the system does not tell."""
+    try:
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def _read_ahead(path, start, end, stop):
+    """Read ``path`` from ``start`` to ``end`` in order, to fill the page cache."""
+    try:
+        handle = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        if hasattr(os, "posix_fadvise"):
+            try:
+                os.posix_fadvise(handle, start, end - start, os.POSIX_FADV_SEQUENTIAL)
+            except OSError:
+                pass  # a hint for the kernel's read-ahead; read anyway
+        position = _send_to_null(handle, start, end, stop)
+        buffer = bytearray(1 << 20)
+        while position < end and not stop.is_set():
+            count = os.preadv(handle, [buffer], position) if hasattr(os, "preadv") else 0
+            if count <= 0:
+                break
+            position += count
+    except OSError:
+        pass
+    finally:
+        os.close(handle)
+
+
+def _send_to_null(handle, start, end, stop):
+    """``sendfile`` to ``/dev/null`` (reads into the cache without a copy); returns
+    the position reached, ``start`` when it is not available."""
+    if not hasattr(os, "sendfile"):
+        return start
+    position = start
+    try:
+        null = os.open(os.devnull, os.O_WRONLY)
+    except OSError:
+        return start
+    try:
+        while position < end and not stop.is_set():
+            count = os.sendfile(null, handle, position, min(_PREFETCH_CHUNK_BYTES, end - position))
+            if count <= 0:
+                break
+            position += count
+    except OSError:
+        pass
+    finally:
+        os.close(null)
+    return position
 
 
 def open_gguf(path, *, name=None):

@@ -243,6 +243,26 @@ next pull request moves those entries under the new version heading.
   Qwen3-4B Q4_K_M: 2.1 instead of 1.7 tokens/s (prompt: 6.4 instead of 5.5).
   Logits and KV cache keep the same SHA-256 as before, with 1, 5 or 12
   threads.
+- AVX2 K-quant matvec (Q2_K..Q6_K, same bits): floats widen to double straight from
+  memory, and E-cores run 128-bit kernels picked per core (CPUID 0x1A). i7-1355U:
+  Q4_K/Q6_K 6.7/6.0 to 8.0/6.9 GMAC/s on a P-core, 2.1/1.8 to 2.6/2.4 on an E-core;
+  Qwen3-4B Q4_K_M decodes at 2.7 tokens/s instead of 2.3 (same logits and KV cache).
+- A GGUF file run with the native backend is multiplied straight from its
+  memory map instead of being copied (kernel ABI 9: the pool products take a
+  matrix in parts, one per tensor of a fused Q/K/V or gate/up matrix, since
+  llama.cpp stores those tensors apart). Same bytes: the logits and the KV
+  cache keep their SHA-256. On an i7-1355U with the file in the page cache,
+  Qwen3-4B Q4_K_M loads in 0.4-0.5 s instead of 1.0 s and Qwen3-0.6B Q8_0 in
+  0.37 s instead of 0.56 s, and the process holds the model once (page cache)
+  instead of twice: 2.5 GB resident after 8 tokens for the 4B instead of
+  4.9 GB (anonymous memory: 126 MB instead of 2.5 GB), 0.75 GB instead of
+  1.35 GB for the 0.6B. After loading, a thread reads the file in order
+  (`sendfile` to `/dev/null`) so the first products do not fault the pages in
+  one by one from a cold disk: with the page cache dropped, loading plus the
+  first token takes 2.6 s instead of 3.6 s (4B, NVMe). Decode and prompt
+  speeds are unchanged. `GraphModel.mapped_bytes` reports the bytes used in
+  place; `close()` unmaps the file. Do not change a loaded `.gguf` in place
+  (replacing it with a new file is fine).
 
 ### Fixed
 
