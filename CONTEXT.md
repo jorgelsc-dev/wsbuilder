@@ -560,7 +560,17 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   24..31): resultados idénticos bit a bit. `NativeAccel(simd=)` o
   `$WSBUILDER_ACCEL_SIMD` (`SIMD_LEVELS`: `auto`, `avx2`, `none`; `avx2` sin
   soporte → `AccelError`, y `auto` cae entonces a `python`); `describe()["simd"]`
-  da el nivel activo.
+  da el nivel activo. El matvec AVX2 de los K-quants (Q2_K..Q6_K) tiene dos
+  núcleos con los mismos bits: `dot_q*_k_wide` (`WSB_WIDE_KERNEL`: decodificador
+  de 256 bits a un buffer float, inlineado salvo en Q6_K, y conversión a double
+  desde memoria, sin extraer carriles) para núcleos grandes y `dot_q*_k_narrow`
+  (`kq_q*_k` desempaqueta el bloque en int8 y escalas por grupo; luego 4 valores
+  por paso en 128 bits) para núcleos pequeños (E-cores de Intel, que parten
+  cada operación de 256 bits). `kquant_kernel` elige por el tipo del núcleo
+  (CPUID 0x1A; en CPUs híbridas, CPUID 7 EDX bit 15, por CPU lógica con RDPID y
+  la caché `core_types`; sin RDPID, siempre los de núcleos grandes).
+  `wsb_set_block_kernels(0|1|2)` (auto, grandes, pequeños) fuerza la elección
+  en tests y benchmarks.
   Modo rápido opcional (inexacto, desactivado por defecto): `fast=True` en
   `GraphModel.load`/`__init__`, `LanguageModel.from_file`/`from_graph`,
   `ModelStore.load`, `NativeAccel` o `create_backend`, o `$WSBUILDER_ACCEL_FAST=1`

@@ -1406,6 +1406,95 @@ class TestNativeSimd(unittest.TestCase):
                                 out.buffer_info()[0], 1, 8, 1), -1)
 
 
+K_QUANTS = ("Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K")
+
+
+@unittest.skipUnless(HAS_COMPILER, "no C compiler")
+class TestNativeKQuantKernels(unittest.TestCase):
+    """The AVX2 K-quant kernels of big cores (256-bit, mode 1) and of small
+    cores (128-bit, mode 2) both give the scalar results, bit for bit."""
+
+    @classmethod
+    def setUpClass(cls):
+        rng = random.Random(29)
+        cls.cases = []
+        # Several blocks per row, odd row counts; scales across the whole
+        # f16 range (d and dmin apart, so d * q - m rounds).
+        for dtype in K_QUANTS:
+            for rows, blocks, exponents in ((1, 1, (-20, 4)), (5, 3, (-20, 4)),
+                                            (7, 2, (-24, 15))):
+                data = random_blocks(dtype, rows * blocks, rng, exponents)
+                cols = 256 * blocks
+                weights = accel._convert(dtype, memoryview(data), rows * cols).tolist()
+                xs = [[rng.uniform(-1.0, 1.0) for _ in range(cols)] for _ in range(5)]
+                bias = [rng.uniform(-1.0, 1.0) for _ in range(rows)]
+                expected = [[ordered_dot(weights[r * cols:(r + 1) * cols], x, dtype)
+                             for r in range(rows)] for x in xs]
+                cls.cases.append((dtype, rows, cols, data, xs, bias, expected))
+
+    def backend(self, simd, **options):
+        try:
+            backend = accel.NativeAccel(simd=simd, **options)
+        except accel.AccelError as exc:
+            self.skipTest(f"no {simd} kernels: {exc}")
+        self.addCleanup(backend.close)
+        return backend
+
+    def set_mode(self, library, mode):
+        previous = library.wsb_set_block_kernels(mode)
+        self.addCleanup(library.wsb_set_block_kernels, previous)
+
+    def check(self, backend):
+        for dtype, rows, cols, data, xs, bias, expected in self.cases:
+            with self.subTest(dtype=dtype, rows=rows, cols=cols):
+                matrix = backend.prepare_matrix(rows, cols, _RawTensor(dtype, data))
+                with_bias = [[value + b for value, b in zip(row, bias)] for row in expected]
+                for x, plain, biased in zip(xs, expected, with_bias):
+                    self.assertEqual(list(backend.matvec(matrix, x)), plain)
+                    self.assertEqual(list(backend.matvec(matrix, x, bias)), biased)
+                self.assertEqual([list(row) for row in backend.matmul(matrix, xs, bias)],
+                                 with_bias)
+
+    def test_every_mode_is_exact(self):
+        for mode in (0, 1, 2):
+            for threads, chunk_macs in ((1, accel.NATIVE_CHUNK_MACS), (3, 1)):
+                backend = self.backend("avx2", threads=threads, chunk_macs=chunk_macs)
+                with self.subTest(mode=mode, threads=threads):
+                    self.set_mode(backend._library, mode)
+                    self.check(backend)
+
+    def test_scalar_kernels_are_exact(self):
+        self.check(self.backend("none", threads=1))
+
+    def test_modes_agree_on_larger_rows(self):
+        # Rows of 4096 values: the long sums of a real model's rows.
+        backend = self.backend("avx2", threads=1)
+        rng = random.Random(31)
+        rows, cols = 6, 4096
+        for dtype in K_QUANTS:
+            with self.subTest(dtype=dtype):
+                data = random_blocks(dtype, rows * cols // 256, rng)
+                matrix = backend.prepare_matrix(rows, cols, _RawTensor(dtype, data))
+                x = [rng.uniform(-1.0, 1.0) for _ in range(cols)]
+                results = []
+                for mode in (1, 2):
+                    self.set_mode(backend._library, mode)
+                    results.append(struct.pack(f"<{rows}d", *backend.matvec(matrix, x)))
+                weights = accel._convert(dtype, memoryview(data), rows * cols).tolist()
+                expected = [ordered_dot(weights[r * cols:(r + 1) * cols], x, dtype)
+                            for r in range(rows)]
+                self.assertEqual(results, [struct.pack(f"<{rows}d", *expected)] * 2)
+
+    def test_mode_selection(self):
+        library = accel.load_native_library()[0]
+        self.set_mode(library, 0)
+        self.assertEqual(library.wsb_set_block_kernels(2), 0)
+        self.assertEqual(library.wsb_set_block_kernels(1), 2)
+        for bad in (-1, 3):
+            self.assertEqual(library.wsb_set_block_kernels(bad), -1)
+        self.assertEqual(library.wsb_set_block_kernels(0), 1)
+
+
 
 # -- the native thread pool ---------------------------------------------------
 

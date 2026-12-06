@@ -243,6 +243,10 @@ next pull request moves those entries under the new version heading.
   Qwen3-4B Q4_K_M: 2.1 instead of 1.7 tokens/s (prompt: 6.4 instead of 5.5).
   Logits and KV cache keep the same SHA-256 as before, with 1, 5 or 12
   threads.
+- AVX2 K-quant matvec (Q2_K..Q6_K, same bits): floats widen to double straight from
+  memory, and E-cores run 128-bit kernels picked per core (CPUID 0x1A). i7-1355U:
+  Q4_K/Q6_K 6.7/6.0 to 8.0/6.9 GMAC/s on a P-core, 2.1/1.8 to 2.6/2.4 on an E-core;
+  Qwen3-4B Q4_K_M decodes at 2.7 tokens/s instead of 2.3 (same logits and KV cache).
 
 ### Fixed
 
