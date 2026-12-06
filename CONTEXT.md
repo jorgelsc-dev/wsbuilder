@@ -460,8 +460,8 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   por token. `AccelBackend.attend_batch(qs, keys, values, heads, kv_heads,
   head_dim, starts, lengths, scale, softcap)` y `append_kv(keys, values, ks,
   vs, kv_heads, head_dim)` tienen versión por defecto (bucle sobre `attend`,
-  `extend` por cabeza); `native` usa `wsb_attend_heads` (ABI 6: items
-  (query, cabeza KV) en rangos `item_start`/`item_end` para hilos, cada uno con
+  `extend` por cabeza); `native` usa `wsb_pool_attend_heads` (items
+  (query, cabeza KV) repartidos por el pool de hilos en C, cada uno con
   `wsb_attend`, también para `attend` de un token) y `wsb_kv_scatter`.
   Fusión al cargar (`fuse=True` en `GraphModel`/`load`; `fused_linears` cuenta
   los grupos): `_Compiler._linear_group` junta las `linear` seguidas con la
@@ -506,15 +506,31 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   modelo de grafo. `matmul(matrix, xs, bias)` = `matvec` por vector, bit a bit
   (por defecto un bucle; `native` usa `wsb_matmul`: decodifica cada
   fila una vez a double y la aplica a grupos de 4 vectores con el mismo orden
-  de sumas que `wsb_matvec`; `MATMUL_RANGES_PER_THREAD` rangos de filas por
-  hilo). `GraphModel.load(path, accel=None, fuse=True)` o `$WSBUILDER_ACCEL`
+  de sumas que `wsb_matvec`). `GraphModel.load(path, accel=None, fuse=True)` o `$WSBUILDER_ACCEL`
   (`ACCEL_BACKENDS`: `auto`, `native`, `process`, `python`). `auto` prueba
   `native` y cae a `python`; `process` (pool con `multiprocessing.shared_memory`)
   solo si se pide, porque con spawn/forkserver los workers reimportan el script
   principal (requiere `if __name__ == "__main__":`). `native` (solo POSIX) compila
   `_accel_kernels.c` en tiempo de ejecución con el compilador del sistema
-  (`$CC`, `CFLAGS` sin `-march=native` ni `-ffast-math`), lo carga con `ctypes`
-  y reparte filas entre hilos. Caché en `$WSBUILDER_CACHE/accel` (por defecto
+  (`$CC`, `CFLAGS` sin `-march=native` ni `-ffast-math`, con `-pthread`), lo
+  carga con `ctypes`. Hilos (ABI 7): pool POSIX en C por instancia
+  (`wsb_pool_create(threads, spin_ns)`/`wsb_pool_destroy`, guardado con
+  `weakref.finalize`, `atexit=False`); `wsb_pool_matvec`/`wsb_pool_matmul`/
+  `wsb_pool_attend_heads` (una llamada ctypes por producto, argumentos
+  validados antes de lanzar trabajo) reparten bloques de ~`NATIVE_CHUNK_MACS`
+  (2^14) MACs (filas o items) con un contador atómico (`__atomic`) entre el
+  llamante y los workers (reparto dinámico; <2 bloques → solo el llamante);
+  resultados idénticos con cualquier número de hilos. Workers: spin
+  `NATIVE_SPIN_NS` (20 µs) y luego condvar; señales bloqueadas. Un producto a
+  la vez por pool (`trylock`: otro hilo calcula solo); `close()` espera las
+  llamadas en curso (`_enter`/`_exit`, contador `_calls` y por hilo en
+  `_local`, `RLock`) y es idempotente; desde un hilo con una llamada activa
+  (p. ej. un handler de señal) no espera y la última llamada para el pool;
+  tras `fork()` el C detecta otro pid y corre en el llamante, y Python
+  (`os.register_at_fork`) crea un pool nuevo. `threads` por defecto = CPUs de
+  `os.sched_getaffinity` (`_native_threads`, tope `MAX_THREADS`);
+  `describe()["pool_threads"]` los hilos reales. Sin `__atomic`/POSIX
+  (`WSB_POOL` sin definir) no hay pool. Caché en `$WSBUILDER_CACHE/accel` (por defecto
   `~/.cache/wsbuilder/accel`): directorio 0700 propio del usuario, nombre por
   SHA-256 de fuente, plataforma, Python y compilador, sidecar con el SHA-256 de
   la librería (si no coincide se recompila, nunca se carga), `flock` entre
@@ -538,9 +554,8 @@ console_level="warning")` con `log(level, event, message="", exc=None,
   (`__attribute__((target("avx2,f16c")))`, nunca `fma`) de todos los productos
   (`dot_*`, decodificadores de bloque, `decode_row`, `dot_group`); `wsb_init`
   detecta AVX2+F16C (`__builtin_cpu_supports`, `cpuid`) y `wsb_simd_level()`
-  lo expone. `wsb_matvec`/`wsb_matmul` reciben el nivel como primer argumento
-  (0 escalar, 1 AVX2; uno no soportado → -1); `NativeAccel` lo fija con
-  `functools.partial`. Los carriles de dos `__m256d` son las ocho sumas
+  lo expone. `wsb_matvec`/`wsb_matmul` (y las variantes `wsb_pool_*`, tras el
+  pool) reciben el nivel (0 escalar, 1 AVX2; uno no soportado → -1). Los carriles de dos `__m256d` son las ocho sumas
   parciales del código escalar (Q4_0 conserva su orden 0..7, 16..23, 8..15,
   24..31): resultados idénticos bit a bit. `NativeAccel(simd=)` o
   `$WSBUILDER_ACCEL_SIMD` (`SIMD_LEVELS`: `auto`, `avx2`, `none`; `avx2` sin

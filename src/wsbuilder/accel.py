@@ -10,13 +10,17 @@ this repository and using only the standard library:
   with, ``cc``, ``gcc`` or ``clang``) and called through :mod:`ctypes`. The
   matrices keep their file dtype (F32, F64, F16, BF16, the ggml blocks Q8_0,
   Q4_0, Q4_1, Q5_0, Q5_1 or the K-quants Q2_K to Q6_K) in one contiguous
-  buffer, products accumulate in double and large matrices are
-  split by rows over a thread pool (ctypes releases the GIL). A batch of
+  buffer and products accumulate in double. One ctypes call (which releases
+  the GIL) runs a product on a thread pool written in C: the calling thread
+  and the workers take small blocks of rows from an atomic counter, so fast
+  and slow cores share the work as they can, and the results do not depend
+  on the number of threads. A batch of
   vectors (``matmul``: the prompt of a graph model) decodes each row once
   for all of them, with the same additions as one product per vector.
-  Attention runs in C too. On x86-64 CPUs with AVX2 and F16C, built with GCC
-  or Clang, the products use AVX2 kernels with the same operations in the
-  same order, so the results are bit-identical to the scalar kernels;
+  Attention runs in C too, on the same pool. On x86-64 CPUs with AVX2 and
+  F16C, built with GCC or Clang, the products use AVX2 kernels with the
+  same operations in the same order, so the results are bit-identical to the
+  scalar kernels;
   ``simd="none"`` (or ``$WSBUILDER_ACCEL_SIMD=none``) forces the scalar code.
 * ``process``: no compiler needed. Large matrices live in
   :mod:`multiprocessing.shared_memory` and a pool of processes computes row
@@ -41,7 +45,6 @@ older versions stay in the directory until it is deleted.
 
 import array
 import ctypes
-import functools
 import hashlib
 import json
 import math
@@ -59,7 +62,7 @@ import sys
 import sysconfig
 import threading
 import weakref
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, wait
+from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from importlib import resources
 from itertools import chain
@@ -97,19 +100,19 @@ KERNEL_SOURCE = "_accel_kernels.c"
 #: Compiler flags. No -march=native (the cache may be copied to another CPU),
 #: no -ffast-math and no fused multiply-add (-ffp-contract=off): the results
 #: must not depend on the CPU or the compiler's defaults.
-CFLAGS = ("-O3", "-ffp-contract=off", "-fPIC", "-shared")
+CFLAGS = ("-O3", "-ffp-contract=off", "-fPIC", "-shared", "-pthread")
 COMPILE_TIMEOUT_SECONDS = 120
-#: Multiply-adds per native row range (one per thread for ``matvec``, up to
-#: ``threads * MATMUL_RANGES_PER_THREAD`` for ``matmul``): smaller products use
-#: fewer ranges (waking a thread costs about as much as 10^5 multiply-adds),
-#: down to one call.
-NATIVE_CHUNK_MACS = 1 << 18
-#: Row ranges per native thread in a batched product (``matmul``).
-MATMUL_RANGES_PER_THREAD = 4
+#: Multiply-adds per block of rows (or attention items) of the native thread
+#: pool: the threads take blocks from a shared counter, so faster cores take
+#: more; a product of fewer than two blocks runs in the calling thread alone.
+NATIVE_CHUNK_MACS = 1 << 14
+#: Nanoseconds an idle native worker spins before it sleeps: back-to-back
+#: products skip the wake-up, longer pauses do not burn CPU.
+NATIVE_SPIN_NS = 20_000
 #: Matrices with fewer multiply-adds stay in the parent process.
 PROCESS_MIN_MACS = 1 << 18
 MAX_THREADS = 32
-_ABI_VERSION = 6
+_ABI_VERSION = 7
 #: ``array`` typecode of a C pointer (the KV head addresses passed to C).
 _POINTER_TYPECODE = next(code for code in "QLI" if array.array(code).itemsize
                          == ctypes.sizeof(ctypes.c_void_p))
@@ -212,6 +215,22 @@ def ref_argmax(x):
 VECTOR_OPS = ("rms_norm", "head_rms_norm", "silu", "swiglu", "add", "mul", "scale", "rope",
               "argmax")
 REFERENCE_OPS = {name: globals()[f"ref_{name}"] for name in VECTOR_OPS}
+
+
+def _available_cpus():
+    try:
+        return len(os.sched_getaffinity(0)) or 1
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
+def _native_threads(value):
+    """By default the CPUs this process may use (its affinity mask), at most
+    ``MAX_THREADS``: the blocks go to whichever thread is free, so slow or
+    busy cores take less work instead of holding up the product."""
+    if value is None:
+        return max(1, min(MAX_THREADS, _available_cpus()))
+    return _thread_count(value)
 
 
 def _thread_count(value):
@@ -567,13 +586,33 @@ class PythonAccel(AccelBackend):
         return result if bias is None else list(map(_add, result, bias))
 
 
+_NATIVE_BACKENDS = weakref.WeakSet()
+
+
+def _reset_native_backends_after_fork():
+    for backend in list(_NATIVE_BACKENDS):
+        backend._after_fork_in_child()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_native_backends_after_fork)
+
+
 class NativeAccel(AccelBackend):
     """C kernels compiled on demand (see the module docstring).
 
-    ``threads`` (default: the CPU count, at most 32) split large matrices by
-    rows, one range per ``chunk_macs`` multiply-adds at most. ``compiler`` overrides
-    ``$CC``; ``cache_dir`` the cache directory. ``simd`` (default
-    ``$WSBUILDER_ACCEL_SIMD`` or ``auto``) picks the kernels, one of
+    ``threads`` (default: the CPUs the process may use, at most 32) is the
+    size of a thread pool in C: each product (``matvec``, ``matmul``, the
+    attention) is split in blocks of about ``chunk_macs`` multiply-adds that
+    the calling thread and the pool's workers take as they free up, and
+    products of fewer than two blocks run in the calling thread. Idle workers
+    spin ``spin_ns`` nanoseconds, then sleep. The results do not depend on
+    the threads. One product runs on the pool at a time: concurrent calls
+    from other threads compute in their own thread. :meth:`close` waits for
+    the products in progress and stops the pool (so does collecting the
+    backend); a child process after ``fork()`` starts a pool of its own.
+    ``compiler`` overrides ``$CC``; ``cache_dir`` the cache directory.
+    ``simd`` (default ``$WSBUILDER_ACCEL_SIMD`` or ``auto``) picks the kernels, one of
     :data:`SIMD_LEVELS`; all give the same results. Raises :class:`AccelError`
     when the library cannot be built or loaded, or ``avx2`` is not available
     (so :func:`create_backend` with ``auto`` then falls back to ``python``:
@@ -590,18 +629,21 @@ class NativeAccel(AccelBackend):
     name = "native"
 
     def __init__(self, *, threads=None, cache_dir=None, compiler=None,
-                 chunk_macs=NATIVE_CHUNK_MACS, simd=None, vector_ops=True):
-        self.threads = _thread_count(threads)
+                 chunk_macs=NATIVE_CHUNK_MACS, simd=None, vector_ops=True,
+                 spin_ns=NATIVE_SPIN_NS):
+        self.threads = _native_threads(threads)
         self.chunk_macs = max(1, int(chunk_macs))
+        self.spin_ns = max(0, int(spin_ns))
         requested = _requested_simd(simd)
         library, self.library_path, self.compiled = load_native_library(
             cache_dir=cache_dir, compiler=compiler)
         self.simd = _simd_level(library, requested)
-        code = _SIMD_CODES[self.simd]
-        self._matvec = functools.partial(library.wsb_matvec, code)
-        self._matmul = functools.partial(library.wsb_matmul, code)
+        self._simd_code = _SIMD_CODES[self.simd]
+        self._library = library
+        self._matvec = library.wsb_pool_matvec
+        self._matmul = library.wsb_pool_matmul
         self._attend = library.wsb_attend
-        self._attend_heads = library.wsb_attend_heads
+        self._attend_heads = library.wsb_pool_attend_heads
         self._kv_scatter = library.wsb_kv_scatter
         self._rms = library.wsb_rms_norm
         self._silu = library.wsb_silu
@@ -611,12 +653,71 @@ class NativeAccel(AccelBackend):
         self._sum = library.wsb_sum
         # sum() of floats is compensated (Neumaier) since CPython 3.12.
         self.compensated = int(sys.version_info >= (3, 12))
-        self._pool = None
-        self._pool_lock = threading.Lock()
+        self._new_call_state()
         self._closed = False
+        self._start_pool()
+        _NATIVE_BACKENDS.add(self)
         self.vector_ops = ()
         if vector_ops:
             self.vector_ops = self._enable_vector_ops()
+
+    # -- the thread pool -------------------------------------------------
+
+    def _start_pool(self):
+        """A pool of ``threads`` (fewer if the system refuses threads)."""
+        library = self._library
+        handle = library.wsb_pool_create(self.threads, self.spin_ns) if self.threads > 1 else None
+        self._pool = handle or None
+        self._pid = os.getpid()
+        self.pool_threads = library.wsb_pool_threads(self._pool)
+        # Frees the pool if the backend is collected without close(). Not at
+        # exit: daemon threads may still multiply then, and the system ends
+        # the workers (they never run Python code).
+        self._finalizer = weakref.finalize(self, library.wsb_pool_destroy, self._pool)
+        self._finalizer.atexit = False
+
+    def _new_call_state(self):
+        # Reentrant: a signal handler may call close() while its thread is
+        # inside _enter() or _exit().
+        self._pool_lock = threading.RLock()
+        self._idle = threading.Condition(self._pool_lock)
+        self._calls = 0  # calls using the pool, all threads
+        self._local = threading.local()  # .calls: those of this thread
+
+    def _after_fork_in_child(self):
+        """The child of fork(): only the forking thread exists, so no call
+        is in progress and the locks may have been copied held. The parent's
+        pool is left alone (the C side runs alone meanwhile); the next call
+        starts a pool of the child's own."""
+        self._new_call_state()
+
+    def _enter(self):
+        """Register a call that uses the pool; returns the pool handle."""
+        with self._pool_lock:
+            if self._closed:
+                raise ValueError("the backend is closed")
+            if self._pid != os.getpid():
+                # A forked child: the parent's workers are not here.
+                self._finalizer.detach()
+                self._start_pool()
+            # This thread's count first and last (see _exit): a close() from
+            # a signal handler in between then never waits for this call.
+            self._local.calls = getattr(self._local, "calls", 0) + 1
+            self._calls += 1
+            return self._pool
+
+    def _exit(self):
+        with self._pool_lock:
+            self._calls -= 1
+            self._local.calls -= 1
+            if self._calls:
+                return
+            self._idle.notify_all()
+            last_of_closed = self._closed
+            if last_of_closed:
+                self._pool = None
+        if last_of_closed:  # close() was called from inside a call: stop the pool now
+            self._finalizer()
 
     # -- element-wise ops ------------------------------------------------
 
@@ -722,41 +823,14 @@ class NativeAccel(AccelBackend):
     def prepare_vector(self, values):
         return array.array("d", values)
 
-    def _ensure_open(self):
-        """Reject work after :meth:`close`, including single-threaded paths."""
-        with self._pool_lock:
-            if self._closed:
-                raise ValueError("the backend is closed")
-
-    def _executor(self):
-        with self._pool_lock:
-            if self._closed:
-                raise ValueError("the backend is closed")
-            if self._pool is None:
-                self._pool = ThreadPoolExecutor(max_workers=self.threads - 1,
-                                                thread_name_prefix="wsbuilder-accel")
-            return self._pool
-
-    def _split_rows(self, kernel, args, rows, parts):
-        """``kernel(*args, start, end)`` over ``parts`` row ranges; returns the codes.
-
-        The calling thread runs the first range and the pool the others.
-        """
-        ranges = list(_row_ranges(rows, parts))
-        pool = self._executor()
-        futures = []
-        try:
-            for start, end in ranges[1:]:
-                futures.append(pool.submit(kernel, *args, start, end))
-        except RuntimeError as exc:  # close() shut the pool down meanwhile
-            # The submitted ranges still write to the caller's buffers: wait
-            # for them before those buffers can be freed.
-            wait(futures)
-            raise ValueError("the backend is closed") from exc
-        return [kernel(*args, *ranges[0])] + [future.result() for future in futures]
-
     def matvec(self, matrix, x, bias=None):
-        self._ensure_open()
+        pool = self._enter()
+        try:
+            return self._matvec_on(pool, matrix, x, bias)
+        finally:
+            self._exit()
+
+    def _matvec_on(self, pool, matrix, x, bias):
         rows, cols = matrix.rows, matrix.cols
         if len(x) != cols:
             raise ValueError(f"the vector has {len(x)} values, expected {cols}")
@@ -766,19 +840,20 @@ class NativeAccel(AccelBackend):
             bias = array.array("d", bias)
         xs = _doubles(x)
         out = array.array("d", bytes(8 * rows))
-        args = (matrix.code, matrix.address, xs.buffer_info()[0],
-                None if bias is None else bias.buffer_info()[0], out.buffer_info()[0], rows, cols)
-        parts = min(self.threads, rows, rows * cols // self.chunk_macs)
-        if parts > 1:
-            codes = self._split_rows(self._matvec, args, rows, parts)
-        else:
-            codes = [self._matvec(*args, 0, rows)]
-        if any(codes):
+        if self._matvec(pool, self._simd_code, matrix.code, matrix.address, xs.buffer_info()[0],
+                        None if bias is None else bias.buffer_info()[0], out.buffer_info()[0],
+                        rows, cols, self.chunk_macs):
             raise AccelError("the native matvec kernel refused its arguments")
         return out
 
     def matmul(self, matrix, xs, bias=None):
-        self._ensure_open()
+        pool = self._enter()
+        try:
+            return self._matmul_on(pool, matrix, xs, bias)
+        finally:
+            self._exit()
+
+    def _matmul_on(self, pool, matrix, xs, bias):
         rows, cols = matrix.rows, matrix.cols
         xs = list(xs)
         for x in xs:
@@ -795,17 +870,10 @@ class NativeAccel(AccelBackend):
         for x in xs:
             packed.extend(_doubles(x))
         out = array.array("d", bytes(8 * rows * count))
-        args = (matrix.code, matrix.address, packed.buffer_info()[0], count,
-                None if bias is None else bias.buffer_info()[0], out.buffer_info()[0], rows, cols)
-        # More ranges than threads: the pool hands them out as threads free
-        # up, so slower cores (efficiency cores, busy siblings) do less.
-        parts = min(self.threads * MATMUL_RANGES_PER_THREAD if self.threads > 1 else 1, rows,
-                    rows * cols * count // self.chunk_macs)
-        if parts > 1:
-            codes = self._split_rows(self._matmul, args, rows, parts)
-        else:
-            codes = [self._matmul(*args, 0, rows)]
-        if any(codes):
+        if self._matmul(pool, self._simd_code, matrix.code, matrix.address,
+                        packed.buffer_info()[0], count,
+                        None if bias is None else bias.buffer_info()[0], out.buffer_info()[0],
+                        rows, cols, self.chunk_macs):
             raise AccelError("the native matmul kernel refused its arguments")
         return [out[index * rows:(index + 1) * rows] for index in range(count)]
 
@@ -832,8 +900,8 @@ class NativeAccel(AccelBackend):
 
     def _attention(self, qs, keys, values, heads, kv_heads, head_dim, starts, lengths, scale,
                    softcap):
-        """All the (query, KV head) pairs in one C call, split over threads when
-        the work is large; the shapes are checked by the caller."""
+        """All the (query, KV head) pairs in one C call, on the pool when the
+        work is large; the shapes are checked by the caller."""
         count = len(qs)
         width = heads * head_dim
         if count == 1:
@@ -847,18 +915,16 @@ class NativeAccel(AccelBackend):
         first = array.array("q", starts)
         ends = array.array("q", lengths)
         cap = 0.0 if softcap is None else float(softcap)
-        args = (packed.buffer_info()[0], key_addresses.buffer_info()[0],
-                value_addresses.buffer_info()[0], out.buffer_info()[0], count, heads, kv_heads,
-                head_dim, first.buffer_info()[0], ends.buffer_info()[0], float(scale), cap)
-        items = count * kv_heads
-        # Multiply-adds: scores and weighted values of every query head.
-        work = 2 * heads * head_dim * sum(end - start for start, end in zip(starts, lengths))
-        parts = min(self.threads, items, work // self.chunk_macs)
-        if parts > 1:
-            codes = self._split_rows(self._attend_heads, args, items, parts)
-        else:
-            codes = [self._attend_heads(*args, 0, items)]
-        if any(codes):
+        pool = self._enter()
+        try:
+            code = self._attend_heads(pool, packed.buffer_info()[0],
+                                      key_addresses.buffer_info()[0],
+                                      value_addresses.buffer_info()[0], out.buffer_info()[0],
+                                      count, heads, kv_heads, head_dim, first.buffer_info()[0],
+                                      ends.buffer_info()[0], float(scale), cap, self.chunk_macs)
+        finally:
+            self._exit()
+        if code:
             raise AccelError("the native attention kernel refused its arguments")
         if count == 1:
             return [out]
@@ -896,16 +962,23 @@ class NativeAccel(AccelBackend):
                 raise AccelError("the native KV kernel refused its arguments")
 
     def describe(self):
-        return {"name": self.name, "threads": self.threads, "simd": self.simd,
-                "library": self.library_path, "compiled_now": self.compiled,
-                "vector_ops": list(self.vector_ops)}
+        return {"name": self.name, "threads": self.threads, "pool_threads": self.pool_threads,
+                "simd": self.simd, "library": self.library_path,
+                "compiled_now": self.compiled, "vector_ops": list(self.vector_ops)}
 
     def close(self):
+        """Waits for the products in progress, then stops the pool (idempotent).
+
+        Called from a thread that is itself inside a call (a signal handler,
+        say), it does not wait: the last call to finish stops the pool."""
         with self._pool_lock:
             self._closed = True
-            pool, self._pool = self._pool, None
-        if pool is not None:
-            pool.shutdown(wait=True)
+            if getattr(self._local, "calls", 0):
+                return
+            while self._calls:
+                self._idle.wait()
+            self._pool = None  # a call that got past the closed check runs alone
+        self._finalizer()
 
 
 # -- self-check of the element-wise ops -------------------------------------
@@ -1410,6 +1483,22 @@ def _open_library(path):
     library.wsb_simd_level.restype = ctypes.c_int
     library.wsb_simd_level.argtypes = []
     pointer, int64 = ctypes.c_void_p, ctypes.c_int64
+    library.wsb_pool_create.restype = pointer
+    library.wsb_pool_create.argtypes = [ctypes.c_int, int64]
+    library.wsb_pool_threads.restype = ctypes.c_int
+    library.wsb_pool_threads.argtypes = [pointer]
+    library.wsb_pool_destroy.restype = None
+    library.wsb_pool_destroy.argtypes = [pointer]
+    library.wsb_pool_matvec.restype = ctypes.c_int
+    library.wsb_pool_matvec.argtypes = [pointer, ctypes.c_int, ctypes.c_int, pointer, pointer,
+                                        pointer, pointer, int64, int64, int64]
+    library.wsb_pool_matmul.restype = ctypes.c_int
+    library.wsb_pool_matmul.argtypes = [pointer, ctypes.c_int, ctypes.c_int, pointer, pointer,
+                                        int64, pointer, pointer, int64, int64, int64]
+    library.wsb_pool_attend_heads.restype = ctypes.c_int
+    library.wsb_pool_attend_heads.argtypes = [pointer, pointer, pointer, pointer, pointer, int64,
+                                              int64, int64, int64, pointer, pointer,
+                                              ctypes.c_double, ctypes.c_double, int64]
     library.wsb_matvec.restype = ctypes.c_int
     library.wsb_matvec.argtypes = [ctypes.c_int, ctypes.c_int, pointer, pointer, pointer,
                                    pointer, int64, int64, int64, int64]

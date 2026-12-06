@@ -1,6 +1,7 @@
 /*
  * Native kernels of wsbuilder.accel, compiled on demand with the system C
- * compiler (see accel.py) and loaded with ctypes. Plain C99, libm only.
+ * compiler (see accel.py) and loaded with ctypes. Plain C99 with libm and
+ * POSIX threads (the thread pool near the end).
  *
  * Weights stay in their file layout (little-endian): F32, F64, F16, BF16, the
  * ggml blocks Q8_0, Q4_0, Q4_1, Q5_0 and Q5_1 and the K-quants Q2_K, Q3_K,
@@ -20,10 +21,22 @@
  * CPU and the OS support AVX2 and F16C; the caller can ask for the scalar
  * code with simd = WSB_SIMD_NONE.
  */
+#if !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* The thread pool needs POSIX threads and the GCC/Clang __atomic builtins. */
+#if defined(__GNUC__) && !defined(__TINYC__) && (defined(__unix__) || defined(__APPLE__))
+#define WSB_POOL 1
+#include <pthread.h>
+#include <signal.h>
+#include <time.h>
+#include <unistd.h>
+#endif
 
 /* x86-64 only: 32-bit x86 may compute the scalar code with x87 extended
  * precision, which would round differently from the SSE/AVX2 code. GCC
@@ -56,7 +69,7 @@
 #define WSB_SIMD_NONE 0
 #define WSB_SIMD_AVX2 1
 
-#define WSB_ABI_VERSION 6
+#define WSB_ABI_VERSION 7
 
 static float f16_table[65536];
 static int f16_ready = 0;
@@ -954,22 +967,32 @@ WSB_AVX2 static void matvec_avx2(int dtype, const unsigned char *base, int64_t s
  * with the kernels of `simd` (WSB_SIMD_NONE, or at most wsb_simd_level()).
  * bias may be NULL. Returns 0, or -1 for an unknown dtype or bad arguments.
  */
-int wsb_matvec(int simd, int dtype, const void *weights, const double *x, const double *bias,
-               double *out, int64_t rows, int64_t cols, int64_t row_start, int64_t row_end)
+static int check_matvec(int simd, int dtype, const void *weights, const double *x,
+                        const double *out, int64_t rows, int64_t cols, int64_t row_start,
+                        int64_t row_end)
 {
-    const unsigned char *base = (const unsigned char *)weights;
-    int64_t stride = row_bytes(dtype, cols);
-    int64_t r;
-    if (stride < 0 || row_start < 0 || row_end > rows || row_start > row_end || !f16_ready
-        || !weights || !x || !out || simd < WSB_SIMD_NONE || simd > simd_supported)
+    if (row_bytes(dtype, cols) < 0 || row_start < 0 || row_end > rows || row_start > row_end
+        || !f16_ready || !weights || !x || !out || simd < WSB_SIMD_NONE || simd > simd_supported)
         return -1;
     if (block_size(dtype) && cols % block_size(dtype))
         return -1;
+    return 0;
+}
+
+/* wsb_matvec without the checks. */
+static void matvec_rows(int simd, int dtype, const unsigned char *base, const double *x,
+                        const double *bias, double *out, int64_t cols, int64_t row_start,
+                        int64_t row_end)
+{
+    int64_t stride = row_bytes(dtype, cols);
+    int64_t r;
 #ifdef WSB_X86_SIMD
     if (simd == WSB_SIMD_AVX2) {
         matvec_avx2(dtype, base, stride, x, bias, out, cols, row_start, row_end);
-        return 0;
+        return;
     }
+#else
+    (void)simd;
 #endif
     for (r = row_start; r < row_end; r++) {
         const unsigned char *row = base + stride * r;
@@ -992,6 +1015,15 @@ int wsb_matvec(int simd, int dtype, const void *weights, const double *x, const 
         }
         out[r] = bias ? value + bias[r] : value;
     }
+}
+
+int wsb_matvec(int simd, int dtype, const void *weights, const double *x, const double *bias,
+               double *out, int64_t rows, int64_t cols, int64_t row_start, int64_t row_end)
+{
+    if (check_matvec(simd, dtype, weights, x, out, rows, cols, row_start, row_end))
+        return -1;
+    matvec_rows(simd, dtype, (const unsigned char *)weights, x, bias, out, cols, row_start,
+                row_end);
     return 0;
 }
 
@@ -1237,29 +1269,45 @@ WSB_AVX2 static void dot_q4_0_group_avx2(const double *w, const double *x, int64
  * bias may be NULL. Returns 0, or -1 for an unknown dtype, bad arguments or
  * no memory.
  */
-int wsb_matmul(int simd, int dtype, const void *weights, const double *xs, int64_t count,
-               const double *bias, double *out, int64_t rows, int64_t cols,
-               int64_t row_start, int64_t row_end)
+static int check_matmul(int simd, int dtype, const void *weights, const double *xs,
+                        int64_t count, const double *out, int64_t rows, int64_t cols,
+                        int64_t row_start, int64_t row_end)
 {
-    const unsigned char *base = (const unsigned char *)weights;
-    int64_t stride = row_bytes(dtype, cols);
-    double *decoded = NULL;
-    double result[WSB_GROUP];
-    int64_t r, v;
-    int k;
-    if (stride < 0 || count < 0 || row_start < 0 || row_end > rows || row_start > row_end
-        || !f16_ready || !weights || (count && (!xs || !out)) || simd < WSB_SIMD_NONE
-        || simd > simd_supported)
+    if (row_bytes(dtype, cols) < 0 || count < 0 || row_start < 0 || row_end > rows
+        || row_start > row_end || !f16_ready || !weights || (count && (!xs || !out))
+        || simd < WSB_SIMD_NONE || simd > simd_supported)
         return -1;
     if (block_size(dtype) && cols % block_size(dtype))
         return -1;
-    if (count == 0 || row_start == row_end)
-        return 0;
-    if (dtype != WSB_F64) {
-        decoded = (double *)malloc(sizeof(double) * (size_t)(cols > 0 ? cols : 1));
-        if (!decoded)
-            return -1;
-    }
+    return 0;
+}
+
+/* A row of decoded weights for matmul_rows, or NULL for F64 (no decoding);
+ * *failed is set when it cannot be allocated. */
+static double *matmul_scratch(int dtype, int64_t cols, int *failed)
+{
+    double *decoded;
+    *failed = 0;
+    if (dtype == WSB_F64)
+        return NULL;
+    decoded = (double *)malloc(sizeof(double) * (size_t)(cols > 0 ? cols : 1));
+    if (!decoded)
+        *failed = 1;
+    return decoded;
+}
+
+/* wsb_matmul without the checks; decoded comes from matmul_scratch. */
+static void matmul_rows(int simd, int dtype, const unsigned char *base, const double *xs,
+                        int64_t count, const double *bias, double *out, int64_t rows,
+                        int64_t cols, int64_t row_start, int64_t row_end, double *decoded)
+{
+    int64_t stride = row_bytes(dtype, cols);
+    double result[WSB_GROUP];
+    int64_t r, v;
+    int k;
+#ifndef WSB_X86_SIMD
+    (void)simd;
+#endif
     for (r = row_start; r < row_end; r++) {
         const double *w = (const double *)(base + stride * r);
         if (decoded) {
@@ -1296,6 +1344,23 @@ int wsb_matmul(int simd, int dtype, const void *weights, const double *xs, int64
                 out[(v + k) * rows + r] = bias ? result[k] + bias[r] : result[k];
         }
     }
+}
+
+int wsb_matmul(int simd, int dtype, const void *weights, const double *xs, int64_t count,
+               const double *bias, double *out, int64_t rows, int64_t cols,
+               int64_t row_start, int64_t row_end)
+{
+    double *decoded;
+    int failed;
+    if (check_matmul(simd, dtype, weights, xs, count, out, rows, cols, row_start, row_end))
+        return -1;
+    if (count == 0 || row_start == row_end)
+        return 0;
+    decoded = matmul_scratch(dtype, cols, &failed);
+    if (failed)
+        return -1;
+    matmul_rows(simd, dtype, (const unsigned char *)weights, xs, count, bias, out, rows, cols,
+                row_start, row_end, decoded);
     free(decoded);
     return 0;
 }
@@ -1525,29 +1590,60 @@ int64_t wsb_argmax(const double *x, int64_t n)
 }
 
 /*
- * Attention of a whole layer in one call (ABI 6): `count` queries (a prompt
+ * Attention of a whole layer in one call: `count` queries (a prompt
  * batch, or one token) over the `kv_heads` KV heads of the cache. Work item
  * w = query * kv_heads + KV head; items [item_start, item_end) are computed,
  * each by wsb_attend (one query, the `group` query heads of one KV head), so
  * the arithmetic and its order are those of one wsb_attend call per query
- * and KV head, and disjoint ranges can run on different threads.
+ * and KV head; wsb_pool_attend_heads hands the items out to the thread pool.
  *   q, out:          count x heads x head_dim
  *   keys[h]/values[h]: the cache rows of KV head h, head_dim values per position
  *   query j attends positions [starts[j], lengths[j]) (causal mask, window).
  */
+static int check_attend_heads(const double *q, const double *const *keys,
+                              const double *const *values, const double *out, int64_t count,
+                              int64_t heads, int64_t kv_heads, int64_t head_dim,
+                              const int64_t *starts, const int64_t *lengths)
+{
+    if (count < 1 || heads < 1 || kv_heads < 1 || heads % kv_heads || head_dim < 1
+        || !q || !keys || !values || !out || !starts || !lengths)
+        return -1;
+    return 0;
+}
+
+/* Items [item_start, item_end) of wsb_attend_heads; scores holds the
+ * longest span of those items. Returns the first wsb_attend error. */
+static int attend_items(const double *q, const double *const *keys,
+                        const double *const *values, double *out, int64_t heads,
+                        int64_t kv_heads, int64_t head_dim, const int64_t *starts,
+                        const int64_t *lengths, double scale, double softcap,
+                        int64_t item_start, int64_t item_end, double *scores)
+{
+    int64_t group = heads / kv_heads;
+    int64_t item;
+    int code = 0;
+    for (item = item_start; item < item_end && !code; item++) {
+        int64_t query = item / kv_heads;
+        int64_t head = item % kv_heads;
+        int64_t offset = (query * heads + head * group) * head_dim;
+        code = wsb_attend(q + offset, keys[head], values[head], out + offset, scores, group,
+                          head_dim, starts[query], lengths[query], scale, softcap);
+    }
+    return code;
+}
+
 int wsb_attend_heads(const double *q, const double *const *keys, const double *const *values,
                      double *out, int64_t count, int64_t heads, int64_t kv_heads,
                      int64_t head_dim, const int64_t *starts, const int64_t *lengths,
                      double scale, double softcap, int64_t item_start, int64_t item_end)
 {
-    int64_t group, item, longest = 1;
+    int64_t item, longest = 1;
     double *scores;
-    int code = 0;
-    if (count < 1 || heads < 1 || kv_heads < 1 || heads % kv_heads || head_dim < 1
-        || item_start < 0 || item_start > item_end || item_end > count * kv_heads
-        || !q || !keys || !values || !out || !starts || !lengths)
+    int code;
+    if (check_attend_heads(q, keys, values, out, count, heads, kv_heads, head_dim, starts,
+                           lengths)
+        || item_start < 0 || item_start > item_end || item_end > count * kv_heads)
         return -1;
-    group = heads / kv_heads;
     for (item = item_start; item < item_end; item++) {
         int64_t query = item / kv_heads;
         int64_t span = lengths[query] - starts[query];
@@ -1557,13 +1653,8 @@ int wsb_attend_heads(const double *q, const double *const *keys, const double *c
     scores = malloc((size_t)longest * sizeof *scores);
     if (!scores)
         return -2;
-    for (item = item_start; item < item_end && !code; item++) {
-        int64_t query = item / kv_heads;
-        int64_t head = item % kv_heads;
-        int64_t offset = (query * heads + head * group) * head_dim;
-        code = wsb_attend(q + offset, keys[head], values[head], out + offset, scores, group,
-                          head_dim, starts[query], lengths[query], scale, softcap);
-    }
+    code = attend_items(q, keys, values, out, heads, kv_heads, head_dim, starts, lengths, scale,
+                        softcap, item_start, item_end, scores);
     free(scores);
     return code;
 }
@@ -1585,4 +1676,516 @@ int wsb_kv_scatter(const double *rows, double *const *dest, int64_t count, int64
                    rows + (token * kv_heads + head) * head_dim,
                    (size_t)head_dim * sizeof *rows);
     return 0;
+}
+
+/*
+ * Thread pool (ABI 7). wsb_pool_create(threads, spin_ns) starts threads - 1
+ * POSIX threads; wsb_pool_matvec, wsb_pool_matmul and wsb_pool_attend_heads
+ * split one product (the rows of a matrix, or the (query, KV head) items of
+ * an attention) in blocks of about block_macs multiply-adds that the calling
+ * thread and the workers take from an atomic counter, so faster cores
+ * (performance cores, idle siblings) take more blocks. Each row or item is
+ * computed by the same code whoever takes it: the results do not depend on
+ * the number of threads. Every argument is checked before any thread starts.
+ *
+ * One product at a time per pool: a call that finds the pool busy (another
+ * thread of the caller) runs alone in its own thread. Idle workers spin for
+ * spin_ns nanoseconds, then sleep on a condition variable. In a child after
+ * fork() the workers do not exist: the calls run in the calling thread and
+ * wsb_pool_destroy leaves the pool alone. Without GCC/Clang atomics and
+ * POSIX threads there is no pool (wsb_pool_create returns NULL) and the
+ * calls run in the calling thread.
+ */
+#ifdef WSB_POOL
+#define WSB_LOAD(p) __atomic_load_n((p), __ATOMIC_SEQ_CST)
+#define WSB_STORE(p, v) __atomic_store_n((p), (v), __ATOMIC_SEQ_CST)
+#define WSB_FETCH_ADD(p, v) __atomic_fetch_add((p), (v), __ATOMIC_SEQ_CST)
+#define WSB_ADD_FETCH(p, v) __atomic_add_fetch((p), (v), __ATOMIC_SEQ_CST)
+#else
+#define WSB_LOAD(p) (*(p))
+#define WSB_STORE(p, v) (*(p) = (v))
+static int64_t wsb_fetch_add(int64_t *p, int64_t v)
+{
+    int64_t old = *p;
+    *p += v;
+    return old;
+}
+#define WSB_FETCH_ADD(p, v) wsb_fetch_add((p), (v))
+#endif
+
+#define WSB_JOB_MATVEC 0
+#define WSB_JOB_MATMUL 1
+#define WSB_JOB_ATTEND 2
+
+typedef struct {
+    int kind, simd, dtype;
+    const unsigned char *weights;
+    const double *x; /* matvec: the vector; matmul: count vectors; attention: q */
+    int64_t count;
+    const double *bias;
+    double *out;
+    int64_t rows, cols; /* attention: rows = count * kv_heads items */
+    const double *const *keys;
+    const double *const *values;
+    int64_t heads, kv_heads, head_dim, longest;
+    const int64_t *starts, *lengths;
+    double scale, softcap;
+    int64_t block;
+    int64_t next; /* atomic: the first row (item) of the next block */
+    int failed;   /* atomic: a thread could not allocate its scratch */
+} wsb_job;
+
+/* The scratch a thread needs for `job` (NULL when none); *failed is set
+ * when it cannot be allocated. */
+static double *job_scratch(const wsb_job *job, int *failed)
+{
+    double *scratch;
+    *failed = 0;
+    if (job->kind == WSB_JOB_MATMUL)
+        return matmul_scratch(job->dtype, job->cols, failed);
+    if (job->kind != WSB_JOB_ATTEND)
+        return NULL;
+    scratch = (double *)malloc((size_t)job->longest * sizeof *scratch);
+    if (!scratch)
+        *failed = 1;
+    return scratch;
+}
+
+/* Takes blocks until none is left; called by every thread of the product. */
+static void run_job(wsb_job *job)
+{
+    double *scratch = NULL;
+    int ready = 0, failed = 0;
+    int64_t start;
+    while ((start = WSB_FETCH_ADD(&job->next, job->block)) < job->rows) {
+        int64_t end = job->rows - start < job->block ? job->rows : start + job->block;
+        if (!ready) {
+            scratch = job_scratch(job, &failed);
+            ready = 1;
+        }
+        if (failed) {
+            WSB_STORE(&job->failed, 1);
+            break;
+        }
+        switch (job->kind) {
+        case WSB_JOB_MATVEC:
+            matvec_rows(job->simd, job->dtype, job->weights, job->x, job->bias, job->out,
+                        job->cols, start, end);
+            break;
+        case WSB_JOB_MATMUL:
+            matmul_rows(job->simd, job->dtype, job->weights, job->x, job->count, job->bias,
+                        job->out, job->rows, job->cols, start, end, scratch);
+            break;
+        default:
+            /* checked by wsb_pool_attend_heads: wsb_attend cannot refuse */
+            attend_items(job->x, job->keys, job->values, job->out, job->heads, job->kv_heads,
+                         job->head_dim, job->starts, job->lengths, job->scale, job->softcap,
+                         start, end, scratch);
+            break;
+        }
+    }
+    free(scratch);
+}
+
+#ifdef WSB_POOL
+
+#define WSB_MAX_WORKERS 255
+
+struct wsb_pool;
+
+typedef struct {
+    struct wsb_pool *pool;
+    int index;
+} wsb_worker;
+
+typedef struct wsb_pool {
+    pthread_mutex_t lock; /* the condition variables */
+    pthread_cond_t wake, done;
+    pthread_mutex_t busy; /* one product at a time */
+    pthread_t *threads;
+    wsb_worker *args;
+    int workers;
+    pid_t pid;
+    int64_t spin_ns;
+    wsb_job *job;
+    /* atomics: (generation << 8) | engaged workers, the engaged workers
+     * still working, sleeping workers, a waiting caller, the stop flag */
+    uint64_t ticket;
+    int active, sleepers, caller_waiting, stop;
+} wsb_pool;
+
+static void cpu_relax(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield");
+#endif
+}
+
+static int64_t now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+/* Spins until cond(pool, arg) or spin_ns pass; returns cond(pool, arg). */
+static int spin_until(wsb_pool *pool, int (*cond)(wsb_pool *, void *), void *arg)
+{
+    int64_t start = 0;
+    unsigned int round;
+    for (round = 0;; round++) {
+        if (cond(pool, arg))
+            return 1;
+        cpu_relax();
+        if ((round & 63) == 63) {
+            int64_t now = now_ns();
+            if (!start)
+                start = now;
+            else if (now - start >= pool->spin_ns)
+                return cond(pool, arg);
+        }
+    }
+}
+
+static int new_ticket(wsb_pool *pool, void *seen)
+{
+    return WSB_LOAD(&pool->ticket) != *(uint64_t *)seen || WSB_LOAD(&pool->stop);
+}
+
+static void *worker_main(void *arg)
+{
+    wsb_worker *self = (wsb_worker *)arg;
+    wsb_pool *pool = self->pool;
+    uint64_t seen = 0, ticket;
+    for (;;) {
+        if (!spin_until(pool, new_ticket, &seen)) {
+            pthread_mutex_lock(&pool->lock);
+            WSB_ADD_FETCH(&pool->sleepers, 1);
+            /* the caller stores the ticket, then reads sleepers: one of the
+             * two sees the other (sequentially consistent atomics) */
+            while (!new_ticket(pool, &seen))
+                pthread_cond_wait(&pool->wake, &pool->lock);
+            WSB_ADD_FETCH(&pool->sleepers, -1);
+            pthread_mutex_unlock(&pool->lock);
+        }
+        if (WSB_LOAD(&pool->stop))
+            return NULL;
+        seen = ticket = WSB_LOAD(&pool->ticket);
+        if ((int)(ticket & 0xff) <= self->index)
+            continue; /* not needed for this product */
+        /* engaged: the caller waits for this worker, so the job stays valid */
+        run_job(pool->job);
+        if (WSB_ADD_FETCH(&pool->active, -1) == 0 && WSB_LOAD(&pool->caller_waiting)) {
+            pthread_mutex_lock(&pool->lock);
+            pthread_cond_signal(&pool->done);
+            pthread_mutex_unlock(&pool->lock);
+        }
+    }
+}
+
+static int workers_done(wsb_pool *pool, void *arg)
+{
+    (void)arg;
+    return WSB_LOAD(&pool->active) == 0;
+}
+
+/* Runs the job with the calling thread and up to blocks - 1 workers; returns
+ * when every engaged worker has finished with it. */
+static void pool_run(wsb_pool *pool, wsb_job *job, int64_t blocks)
+{
+    int engaged = blocks - 1 < pool->workers ? (int)(blocks - 1) : pool->workers;
+    uint64_t generation = (WSB_LOAD(&pool->ticket) >> 8) + 1;
+    WSB_STORE(&pool->active, engaged);
+    pool->job = job;
+    WSB_STORE(&pool->ticket, (generation << 8) | (uint64_t)engaged);
+    if (WSB_LOAD(&pool->sleepers)) {
+        pthread_mutex_lock(&pool->lock);
+        pthread_cond_broadcast(&pool->wake);
+        pthread_mutex_unlock(&pool->lock);
+    }
+    run_job(job);
+    if (!spin_until(pool, workers_done, NULL)) {
+        pthread_mutex_lock(&pool->lock);
+        WSB_STORE(&pool->caller_waiting, 1);
+        while (WSB_LOAD(&pool->active))
+            pthread_cond_wait(&pool->done, &pool->lock);
+        WSB_STORE(&pool->caller_waiting, 0);
+        pthread_mutex_unlock(&pool->lock);
+    }
+}
+
+static void stop_workers(wsb_pool *pool, int count)
+{
+    int index;
+    pthread_mutex_lock(&pool->lock);
+    WSB_STORE(&pool->stop, 1);
+    pthread_cond_broadcast(&pool->wake);
+    pthread_mutex_unlock(&pool->lock);
+    for (index = 0; index < count; index++)
+        pthread_join(pool->threads[index], NULL);
+}
+
+static void free_pool(wsb_pool *pool)
+{
+    pthread_mutex_destroy(&pool->lock);
+    pthread_mutex_destroy(&pool->busy);
+    pthread_cond_destroy(&pool->wake);
+    pthread_cond_destroy(&pool->done);
+    free(pool->threads);
+    free(pool->args);
+    free(pool);
+}
+
+void *wsb_pool_create(int threads, int64_t spin_ns)
+{
+    wsb_pool *pool;
+    sigset_t all, saved;
+    int index, wanted = threads - 1;
+    if (wanted < 1)
+        return NULL;
+    if (wanted > WSB_MAX_WORKERS)
+        wanted = WSB_MAX_WORKERS;
+    pool = (wsb_pool *)calloc(1, sizeof *pool);
+    if (!pool)
+        return NULL;
+    pool->threads = (pthread_t *)calloc((size_t)wanted, sizeof *pool->threads);
+    pool->args = (wsb_worker *)calloc((size_t)wanted, sizeof *pool->args);
+    if (!pool->threads || !pool->args) {
+        free(pool->threads);
+        free(pool->args);
+        free(pool);
+        return NULL;
+    }
+    if (pthread_mutex_init(&pool->lock, NULL)) {
+        free(pool->threads);
+        free(pool->args);
+        free(pool);
+        return NULL;
+    }
+    if (pthread_mutex_init(&pool->busy, NULL)) {
+        pthread_mutex_destroy(&pool->lock);
+        free(pool->threads);
+        free(pool->args);
+        free(pool);
+        return NULL;
+    }
+    if (pthread_cond_init(&pool->wake, NULL)) {
+        pthread_mutex_destroy(&pool->busy);
+        pthread_mutex_destroy(&pool->lock);
+        free(pool->threads);
+        free(pool->args);
+        free(pool);
+        return NULL;
+    }
+    if (pthread_cond_init(&pool->done, NULL)) {
+        pthread_cond_destroy(&pool->wake);
+        pthread_mutex_destroy(&pool->busy);
+        pthread_mutex_destroy(&pool->lock);
+        free(pool->threads);
+        free(pool->args);
+        free(pool);
+        return NULL;
+    }
+    pool->pid = getpid();
+    pool->spin_ns = spin_ns > 0 ? spin_ns : 0;
+    /* the workers block every signal: they never run Python code */
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &saved);
+    for (index = 0; index < wanted; index++) {
+        pool->args[index].pool = pool;
+        pool->args[index].index = index;
+        if (pthread_create(&pool->threads[index], NULL, worker_main, &pool->args[index]))
+            break; /* fewer threads */
+    }
+    pthread_sigmask(SIG_SETMASK, &saved, NULL);
+    pool->workers = index;
+    if (!index) {
+        free_pool(pool);
+        return NULL;
+    }
+    return pool;
+}
+
+/* Threads that work on a product: the workers and the calling thread. */
+int wsb_pool_threads(void *handle)
+{
+    return handle ? ((wsb_pool *)handle)->workers + 1 : 1;
+}
+
+/* Waits for the product in progress, stops and joins the workers and frees
+ * the pool. Does nothing in a child process after fork(). The caller makes
+ * sure no other call uses the pool during or after this one. */
+void wsb_pool_destroy(void *handle)
+{
+    wsb_pool *pool = (wsb_pool *)handle;
+    if (!pool || getpid() != pool->pid)
+        return;
+    pthread_mutex_lock(&pool->busy);
+    stop_workers(pool, pool->workers);
+    pthread_mutex_unlock(&pool->busy);
+    free_pool(pool);
+}
+
+/* Runs `job` (of `blocks` blocks) on the pool when it is free and there are
+ * at least two blocks, else in the calling thread alone. */
+static void run_product(void *handle, wsb_job *job, int64_t blocks)
+{
+    wsb_pool *pool = (wsb_pool *)handle;
+    if (pool && blocks >= 2 && getpid() == pool->pid && !pthread_mutex_trylock(&pool->busy)) {
+        pool_run(pool, job, blocks);
+        pthread_mutex_unlock(&pool->busy);
+        return;
+    }
+    job->block = job->rows; /* one block: the plain kernels over every row */
+    run_job(job);
+}
+
+#else /* no pool: the products run in the calling thread */
+
+void *wsb_pool_create(int threads, int64_t spin_ns)
+{
+    (void)threads;
+    (void)spin_ns;
+    return NULL;
+}
+
+int wsb_pool_threads(void *handle)
+{
+    (void)handle;
+    return 1;
+}
+
+void wsb_pool_destroy(void *handle)
+{
+    (void)handle;
+}
+
+static void run_product(void *handle, wsb_job *job, int64_t blocks)
+{
+    (void)handle;
+    (void)blocks;
+    job->block = job->rows;
+    run_job(job);
+}
+
+#endif
+
+/* Rows (items) per block of about block_macs multiply-adds, at least one;
+ * *blocks receives the number of blocks. */
+static int64_t rows_per_block(int64_t rows, int64_t macs_per_row, int64_t block_macs,
+                              int64_t *blocks)
+{
+    int64_t block = macs_per_row > 0 ? block_macs / macs_per_row : rows;
+    if (block < 1)
+        block = 1;
+    *blocks = rows ? (rows + block - 1) / block : 0;
+    return block;
+}
+
+/*
+ * wsb_matvec of every row, on the pool (NULL: the calling thread) in
+ * blocks of about block_macs multiply-adds; a product of fewer than two
+ * blocks runs in the calling thread. Returns 0, or -1 like wsb_matvec.
+ */
+int wsb_pool_matvec(void *handle, int simd, int dtype, const void *weights, const double *x,
+                    const double *bias, double *out, int64_t rows, int64_t cols,
+                    int64_t block_macs)
+{
+    wsb_job job;
+    int64_t blocks;
+    if (check_matvec(simd, dtype, weights, x, out, rows, cols, 0, rows))
+        return -1;
+    memset(&job, 0, sizeof job);
+    job.kind = WSB_JOB_MATVEC;
+    job.simd = simd;
+    job.dtype = dtype;
+    job.weights = (const unsigned char *)weights;
+    job.x = x;
+    job.count = 1;
+    job.bias = bias;
+    job.out = out;
+    job.rows = rows;
+    job.cols = cols;
+    job.block = rows_per_block(rows, cols, block_macs, &blocks);
+    run_product(handle, &job, blocks);
+    return 0;
+}
+
+/* wsb_matmul of every row, split like wsb_pool_matvec. Returns 0, or -1
+ * like wsb_matmul. */
+int wsb_pool_matmul(void *handle, int simd, int dtype, const void *weights, const double *xs,
+                    int64_t count, const double *bias, double *out, int64_t rows, int64_t cols,
+                    int64_t block_macs)
+{
+    wsb_job job;
+    int64_t blocks;
+    if (check_matmul(simd, dtype, weights, xs, count, out, rows, cols, 0, rows))
+        return -1;
+    if (count == 0 || rows == 0)
+        return 0;
+    memset(&job, 0, sizeof job);
+    job.kind = WSB_JOB_MATMUL;
+    job.simd = simd;
+    job.dtype = dtype;
+    job.weights = (const unsigned char *)weights;
+    job.x = xs;
+    job.count = count;
+    job.bias = bias;
+    job.out = out;
+    job.rows = rows;
+    job.cols = cols;
+    job.block = rows_per_block(rows, cols * count, block_macs, &blocks);
+    run_product(handle, &job, blocks);
+    return WSB_LOAD(&job.failed) ? -1 : 0;
+}
+
+/*
+ * wsb_attend_heads of every item (count * kv_heads), split like
+ * wsb_pool_matvec by the average multiply-adds of an item. Every query must
+ * attend at least one position (0 <= starts[j] < lengths[j]). Returns 0, -1
+ * for bad arguments or -2 for no memory, like wsb_attend_heads.
+ */
+int wsb_pool_attend_heads(void *handle, const double *q, const double *const *keys,
+                          const double *const *values, double *out, int64_t count,
+                          int64_t heads, int64_t kv_heads, int64_t head_dim,
+                          const int64_t *starts, const int64_t *lengths, double scale,
+                          double softcap, int64_t block_macs)
+{
+    wsb_job job;
+    int64_t query, blocks, items, spans = 0, longest = 1;
+    if (check_attend_heads(q, keys, values, out, count, heads, kv_heads, head_dim, starts,
+                           lengths))
+        return -1;
+    for (query = 0; query < count; query++) {
+        int64_t span = lengths[query] - starts[query];
+        if (starts[query] < 0 || span < 1)
+            return -1;
+        if (span > longest)
+            longest = span;
+        spans += span;
+    }
+    items = count * kv_heads;
+    memset(&job, 0, sizeof job);
+    job.kind = WSB_JOB_ATTEND;
+    job.x = q;
+    job.out = out;
+    job.rows = items;
+    job.keys = keys;
+    job.values = values;
+    job.heads = heads;
+    job.kv_heads = kv_heads;
+    job.head_dim = head_dim;
+    job.longest = longest;
+    job.starts = starts;
+    job.lengths = lengths;
+    job.scale = scale;
+    job.softcap = softcap;
+    /* scores and weighted values: 2 * head_dim multiply-adds per query head
+     * and position */
+    job.block = rows_per_block(items, 2 * heads * head_dim * spans / items, block_macs,
+                               &blocks);
+    run_product(handle, &job, blocks);
+    return WSB_LOAD(&job.failed) ? -2 : 0;
 }
