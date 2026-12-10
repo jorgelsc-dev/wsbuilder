@@ -871,6 +871,64 @@ class App:
             **kwargs,
         )
 
+    def enable_pq_tls(
+        self,
+        ca=None,
+        common_name="localhost",
+        dns_names=None,
+        ip_addresses=("127.0.0.1",),
+        *,
+        algorithm="ML-DSA-65",
+        valid_days=90,
+        client_ca_pem=None,
+        require_client_cert=False,
+        attr_name="tls",
+    ):
+        """Attach a post-quantum (ML-DSA) certificate as ``app.tls``.
+
+        Everything is wsbuilder's own code: the ML-DSA keys, the X.509
+        certificate and, over HTTP/3, the TLS handshake (hybrid
+        X25519MLKEM768 key exchange). ``ca`` is a
+        :class:`~wsbuilder.pqc.x509.PQCertificateAuthority`; without one a
+        throwaway authority is created for development (``app.tls_ca``).
+
+        Serve it with ``wsbuilder.http3_server.install_http3(app, app.tls)``,
+        or over TCP with ``app.run(host, port, ssl_context=app.tls)`` (TCP
+        needs Python built against OpenSSL 3.5+).
+        """
+        from .pqc.x509 import PQCertificateAuthority
+
+        if ca is None:
+            ca = PQCertificateAuthority.generate(f"{common_name} PQ CA", algorithm=algorithm)
+        material = ca.issue_server(
+            common_name,
+            dns_names=dns_names,
+            ip_addresses=ip_addresses,
+            valid_days=valid_days,
+            algorithm=algorithm,
+        )
+        if client_ca_pem:
+            material = material.with_client_auth(client_ca_pem, require=require_client_cert)
+        self.tls_ca = ca
+        setattr(self, str(attr_name or "tls"), material)
+        return material
+
+    def enable_pq_tokens(self, private_key=None, **options):
+        """Attach an ML-DSA :class:`~wsbuilder.pqc.TokenAuthority` as ``app.pq_tokens``.
+
+        ``tokens.issue(claims)`` mints post-quantum bearer tokens and
+        ``@tokens.protect()`` guards routes with them. Pass ``private_key``
+        (armored text, bytes or key) to keep tokens valid across restarts;
+        a verifying-only service passes ``public_keys=[...]`` instead.
+        """
+        from .pqc.tokens import TokenAuthority, install_pq_tokens
+
+        attr_name = options.pop("attr_name", "pq_tokens")
+        if private_key is None and not options.get("public_keys"):
+            options.setdefault("algorithm", "ML-DSA-65")
+        authority = TokenAuthority(private_key, **options)
+        return install_pq_tokens(self, authority, attr_name=attr_name)
+
     def enable_logs(
         self,
         path="logs/wsbuilder.ndjson",

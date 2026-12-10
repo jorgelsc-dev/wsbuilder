@@ -3,6 +3,7 @@
 import importlib.util
 
 from . import models as models  # wsbuilder.models: import_gguf, import_model, save
+from . import pqc as pqc  # wsbuilder.pqc: ML-KEM, ML-DSA, hybrid encryption, PQ tokens
 from .bpe import BPEStreamDecoder, BPETokenizer, format_qwen3_chat
 from .cache import Cache, SQLiteMemoryCache, install_cache
 from .caches import GlobalCacheRule, ViewResponseCache, install_caches
@@ -337,6 +338,7 @@ __all__ = [
     "evaluate_errors",
     "submit_training_task",
     "Predictor",
+    "pqc",
     "RpcClient",
     "RpcCodec",
     "RpcError",

@@ -290,8 +290,15 @@ class TLSMaterial:
         require_client_cert=False,
         alpn_protocols=None,
         minimum_version=ssl.TLSVersion.TLSv1_2,
+        key_exchange="hybrid",
     ):
-        """Build an ``SSLContext``, touching disk only for the load itself."""
+        """Build an ``SSLContext``, touching disk only for the load itself.
+
+        ``key_exchange`` is the post-quantum policy (see
+        :func:`wsbuilder.pqc.tls_status.harden_ssl_context`): with OpenSSL
+        3.5+ ``"hybrid"`` negotiates X25519MLKEM768 whenever the peer can,
+        and ``"pq"`` also makes the context TLS 1.3 only.
+        """
         context = ssl.create_default_context(purpose)
         context.minimum_version = minimum_version
         with self.materialize() as files:
@@ -315,7 +322,9 @@ class TLSMaterial:
             )
         if alpn_protocols:
             context.set_alpn_protocols([str(p) for p in alpn_protocols])
-        return context
+        from .pqc.tls_status import harden_ssl_context
+
+        return harden_ssl_context(context, key_exchange)
 
 
 def _write_private(directory, name, payload):
@@ -548,6 +557,7 @@ class CertificateManager:
         require_client_cert=False,
         minimum_version=ssl.TLSVersion.TLSv1_2,
         time_source=None,
+        key_exchange="hybrid",
     ):
         if material is None and provider is None and ca is None:
             raise ValueError("a manager needs material, a provider or a ca to issue from")
@@ -572,6 +582,8 @@ class CertificateManager:
         self.client_ca_pem = bytes(client_ca_pem) if client_ca_pem else None
         self.require_client_cert = bool(require_client_cert)
         self.minimum_version = minimum_version
+        #: Post-quantum key exchange policy for TCP TLS contexts.
+        self.key_exchange = key_exchange
         self._now = time_source or _utcnow
 
         self._lock = threading.RLock()
@@ -697,6 +709,7 @@ class CertificateManager:
                     require_client_cert=self.require_client_cert,
                     alpn_protocols=self.alpn_protocols,
                     minimum_version=self.minimum_version,
+                    key_exchange=self.key_exchange,
                 )
             return self._context
 

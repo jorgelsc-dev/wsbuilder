@@ -28,6 +28,7 @@ nav:
       - Cache y seguridad: cache-security.md
       - Seguridad: security.md
       - Certificados TLS: tls-certificates.md
+      - Criptografia postcuantica: post-quantum.md
       - Observabilidad: observability.md
       - Observabilidad y tareas: observability-tasks.md
       - Tareas: tasks.md

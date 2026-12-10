@@ -362,7 +362,7 @@ class _Http3Transport:
     name = TRANSPORT_HTTP3
 
     def __init__(self, host, port, *, trust, ca_pem, client_material, server_name, timeout,
-                 max_response_bytes):
+                 max_response_bytes, key_exchange=None, cipher_suites=None):
         try:
             from .http3_client import Http3Client
         except ImportError as exc:
@@ -380,6 +380,8 @@ class _Http3Transport:
             client_material=client_material,
             timeout=timeout,
             max_response_bytes=max_response_bytes,
+            key_exchange=key_exchange,
+            cipher_suites=cipher_suites,
         )
 
     def request(self, method, path, headers, body, timeout):
@@ -397,8 +399,12 @@ class _Http3Transport:
         self.client.close()
 
 
-def _ssl_context(trust, ca_pem, client_material):
-    """A verifying client context, presenting ``client_material`` if given."""
+def _ssl_context(trust, ca_pem, client_material, key_exchange=None):
+    """A verifying client context, presenting ``client_material`` if given.
+
+    With OpenSSL 3.5+ the context offers the hybrid X25519MLKEM768 group and
+    accepts ML-DSA certificates; ``key_exchange="pq"`` makes it TLS 1.3 only.
+    """
     if trust is not None and not isinstance(trust, (bytes, str)) and ca_pem is None:
         ca_pem = getattr(trust, "certificate_pem", None)
         if ca_pem is None:
@@ -411,13 +417,27 @@ def _ssl_context(trust, ca_pem, client_material):
     else:
         context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
-    if client_material is not None:
+    if client_material is not None and hasattr(client_material, "materialize"):
         with client_material.materialize() as files:
             context.load_cert_chain(
                 certfile=files.certificate,
                 keyfile=files.private_key,
                 password=getattr(client_material, "key_password", None),
             )
+    elif client_material is not None:
+        # Post-quantum (ML-DSA) material from wsbuilder.pqc.x509.
+        import shutil
+        import tempfile
+
+        directory = tempfile.mkdtemp(prefix="wsbuilder-pq-")
+        try:
+            paths = client_material.write(directory, "client")
+            context.load_cert_chain(certfile=paths["crt"], keyfile=paths["key"])
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+    from .pqc.tls_status import harden_ssl_context
+
+    harden_ssl_context(context, key_exchange)
     return context
 
 
@@ -450,6 +470,8 @@ class RpcClient:
         timeout=DEFAULT_TIMEOUT_SECONDS,
         headers=None,
         max_response_bytes=DEFAULT_MAX_RESPONSE_BYTES,
+        key_exchange=None,
+        cipher_suites=None,
     ):
         parts = urlsplit(str(base_url))
         scheme = (parts.scheme or "").lower()
@@ -483,11 +505,13 @@ class RpcClient:
                 server_name=self.server_name,
                 timeout=self.timeout,
                 max_response_bytes=max_response_bytes,
+                key_exchange=key_exchange,
+                cipher_suites=cipher_suites,
             )
         else:
             context = None
             if scheme == "https":
-                context = _ssl_context(trust, ca_pem, client_material)
+                context = _ssl_context(trust, ca_pem, client_material, key_exchange)
             elif client_material is not None:
                 raise ValueError("a client certificate needs an https:// base_url")
             self._transport = _Http1Transport(
