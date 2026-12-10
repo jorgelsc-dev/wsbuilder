@@ -29,7 +29,7 @@ from .packet import (
     QuicPacketError,
     new_connection_id,
 )
-from .tls import ClientHandshake, TLSError
+from .tls import DEFAULT_KEY_EXCHANGE, ClientHandshake, TLSError
 
 #: RFC 9000 section 20.1: CONNECTION_CLOSE codes. 0x100 + alert is CRYPTO_ERROR.
 ERROR_PROTOCOL_VIOLATION = 0x0A
@@ -49,6 +49,8 @@ class QuicClientConnection(QuicConnection):
         on_stream_data=None,
         certificate_chain_der=None,
         private_key=None,
+        key_exchange=DEFAULT_KEY_EXCHANGE,
+        cipher_suites=None,
     ):
         super().__init__(
             [b"unused"],
@@ -77,6 +79,8 @@ class QuicClientConnection(QuicConnection):
             transport_parameters=b"",
             certificate_chain_der=certificate_chain_der,
             private_key=private_key,
+            key_exchange=key_exchange,
+            cipher_suites=cipher_suites,
         )
         self._install_initial_keys(self.original_dcid)
         #: Set when the connection is closed by a TLS or transport error.
@@ -93,9 +97,18 @@ class QuicClientConnection(QuicConnection):
 
     def _install(self, level, client_secret, server_secret):
         self.keys[level] = {
-            "recv": PacketKeys(server_secret),
-            "send": PacketKeys(client_secret),
+            "recv": self._packet_keys(server_secret),
+            "send": self._packet_keys(client_secret),
         }
+
+    def _pads_datagram(self, level):
+        # Padding Handshake datagrams too, until the handshake is done, raises
+        # the server's anti-amplification budget (three times what it
+        # received): a post-quantum server flight with ML-DSA certificates is
+        # larger than three ClientHello datagrams.
+        if level == LEVEL_INITIAL:
+            return True
+        return level == LEVEL_HANDSHAKE and not self.handshake_complete
 
     def _transport_parameters(self):
         values = decode_transport_parameters(super()._transport_parameters())

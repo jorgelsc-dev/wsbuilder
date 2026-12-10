@@ -11,6 +11,27 @@ next pull request moves those entries under the new version heading.
 
 ### Security
 
+- Post-quantum key exchange by default: wsbuilder's own TLS 1.3 handshake for
+  QUIC (HTTP/3, RPC over HTTP/3, WebSocket over HTTP/3) now offers and prefers
+  the hybrid `X25519MLKEM768` group, and also negotiates `SecP256r1MLKEM768`,
+  `SecP384r1MLKEM1024`, `MLKEM768` and `MLKEM1024`. Classical peers still
+  connect under the default `key_exchange="hybrid"` policy; `"pq"` refuses
+  peers without ML-KEM with a TLS alert. TCP TLS contexts (`TLSMaterial`,
+  `CertificateManager`, `RpcClient` over http1) take the same policy and use
+  OpenSSL's hybrid group when Python is built against OpenSSL 3.5+.
+- ML-DSA (post-quantum) certificates for HTTP/3, RPC and mutual TLS: TLS
+  signature schemes `mldsa44/65/87`, ML-DSA trust roots in `CertificateTrust`,
+  and the peer certificate in `request.tls["peer_cert"]`.
+- QUIC: CRYPTO data is split over several Initial/Handshake packets (a
+  post-quantum ClientHello no longer fits one datagram), every Initial
+  datagram is padded to 1200 bytes, datagrams held back by the
+  anti-amplification limit are sent as the client's address is proven, a
+  valid Retry token lifts that limit, and a refused ClientHello closes the
+  connection with `CRYPTO_ERROR` instead of leaving the client to time out.
+  The negotiated cipher suite (AES-256-GCM, ChaCha20-Poly1305) now drives
+  packet protection, and `cipher_suites=` (e.g. `CNSA2_CIPHER_SUITES`) is
+  accepted by `Http3Server`, `Http3Client` and `RpcClient`.
+
 - HTTP/2: streams reset by the client keep their `MAX_CONCURRENT_STREAMS` slot
   until their handler finishes, queued handlers of reset streams no longer run,
   and a connection that resets too many streams is closed with
@@ -28,6 +49,23 @@ next pull request moves those entries under the new version heading.
   case-sensitive; header values reject `DEL` (#89, #91).
 
 ### Added
+
+- `wsbuilder.pqc`: post-quantum cryptography implemented in-house in pure
+  Python on the standard library, with no new dependency. ML-KEM-512/768/1024
+  (FIPS 203), ML-DSA-44/65/87 (FIPS 204), X25519, ChaCha20-Poly1305 and HKDF;
+  `pqc.seal()` / `pqc.open_sealed()` hybrid X25519 + ML-KEM encryption for
+  application data; `pqc.sign()` / `pqc.verify()`; text-armored keys;
+  `pqc.status()` reporting what each layer negotiates.
+- `wsbuilder.pqc.x509`: ML-DSA certificate authority, server and client
+  certificates, PKCS#8 keys and chain validation (`PQCertificateAuthority`,
+  `PQTLSMaterial`, `PQTrustStore`), readable by OpenSSL 3.5+.
+- `app.enable_pq_tls()` attaches an ML-DSA certificate usable over HTTP/3 and,
+  with OpenSSL 3.5+, over TCP (`app.run(..., ssl_context=app.tls)`).
+- `app.enable_pq_tokens()` / `pqc.TokenAuthority`: ML-DSA signed bearer tokens
+  with `exp`/`nbf`/`iss`/`aud` checks, key rotation and a `@tokens.protect()`
+  route decorator.
+- `request.tls` over HTTP/3 reports `key_exchange` and `post_quantum`;
+  `Http3Client.post_quantum` and `describe()` do too.
 
 - Optional fast mode for block-quantized models, off by default:
   `GraphModel.load(path, fast=True)` (also `LanguageModel.from_file`,

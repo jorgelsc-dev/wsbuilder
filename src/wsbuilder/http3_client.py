@@ -87,19 +87,20 @@ def build_trust(trust=None, ca_pem=None):
 
 
 def _client_identity(material):
-    """``(chain_der, private_key)`` from TLS material, or ``(None, None)``."""
+    """``(chain_der, private_key)`` from TLS material, or ``(None, None)``.
+
+    Classical and ML-DSA (post-quantum) material are both accepted.
+    """
     if material is None:
         return None, None
-    from cryptography import x509
-    from cryptography.hazmat.primitives import serialization
+    from .quic.tls import load_certificate_chain_der, load_private_key_pem
 
-    pem = bytes(material.certificate_pem) + b"\n" + bytes(getattr(material, "chain_pem", b"") or b"")
-    certificates = x509.load_pem_x509_certificates(pem)
-    chain = [cert.public_bytes(serialization.Encoding.DER) for cert in certificates]
-    password = getattr(material, "key_password", None)
-    if isinstance(password, str):
-        password = password.encode("utf-8")
-    key = serialization.load_pem_private_key(bytes(material.private_key_pem), password=password)
+    chain = load_certificate_chain_der(
+        bytes(material.certificate_pem), bytes(getattr(material, "chain_pem", b"") or b"")
+    )
+    key = load_private_key_pem(
+        bytes(material.private_key_pem), password=getattr(material, "key_password", None)
+    )
     return chain, key
 
 
@@ -132,7 +133,8 @@ class _Session:
     #: Upper bound on how long the I/O thread sleeps without checking timers.
     POLL_SECONDS = 0.05
 
-    def __init__(self, address, family, server_name, trust, identity, max_response_bytes):
+    def __init__(self, address, family, server_name, trust, identity, max_response_bytes,
+                 key_exchange=None, cipher_suites=None):
         chain, key = identity
         self.max_response_bytes = int(max_response_bytes)
         self.sock = socket.socket(family, socket.SOCK_DGRAM)
@@ -150,6 +152,8 @@ class _Session:
             on_stream_data=self._on_stream_data,
             certificate_chain_der=chain,
             private_key=key,
+            key_exchange=key_exchange,
+            cipher_suites=cipher_suites,
         )
         self.connection.on_stream_reset = self._on_stream_reset
         self._lock = threading.Lock()
@@ -410,7 +414,16 @@ class Http3Client:
         timeout=DEFAULT_TIMEOUT_SECONDS,
         max_response_bytes=DEFAULT_MAX_RESPONSE_BYTES,
         idle_reconnect_seconds=DEFAULT_IDLE_RECONNECT_SECONDS,
+        key_exchange=None,
+        cipher_suites=None,
     ):
+        from .quic.tls import DEFAULT_KEY_EXCHANGE, resolve_cipher_suites, resolve_groups
+
+        #: Post-quantum key exchange policy (``"hybrid"`` by default: offers
+        #: X25519MLKEM768 and X25519; ``"pq"`` requires ML-KEM).
+        self.key_exchange = DEFAULT_KEY_EXCHANGE if key_exchange is None else key_exchange
+        resolve_groups(self.key_exchange)
+        self.cipher_suites = resolve_cipher_suites(cipher_suites)
         self.host = str(host)
         self.port = int(port)
         self.server_name = str(server_name or host)
@@ -461,6 +474,8 @@ class Http3Client:
                 self._trust,
                 self._identity,
                 self.max_response_bytes,
+                key_exchange=self.key_exchange,
+                cipher_suites=self.cipher_suites,
             )
             # Connect under the lock: concurrent callers wait for this
             # handshake instead of each opening a connection of their own.
@@ -524,6 +539,12 @@ class Http3Client:
             self._retired = []
         for session in sessions:
             session.close()
+
+    @property
+    def post_quantum(self):
+        """True when the current connection negotiated an ML-KEM key exchange."""
+        session = self._session
+        return bool(session is not None and session.connection.post_quantum)
 
     def describe(self):
         session = self._session

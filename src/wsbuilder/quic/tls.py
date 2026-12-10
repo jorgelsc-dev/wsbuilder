@@ -10,7 +10,13 @@ provides.
 Scope stays deliberately small, because narrow is safer than general here:
 
 * three cipher suites, all AEAD and all TLS 1.3 only
-* two key exchange groups, X25519 and secp256r1
+* post-quantum key exchange by default: the hybrid groups X25519MLKEM768,
+  SecP256r1MLKEM768 and SecP384r1MLKEM1024 and the pure ML-KEM-768/1024
+  groups, next to the classical X25519 and secp256r1; ML-KEM is
+  wsbuilder's own implementation (:mod:`wsbuilder.pqc.mlkem`)
+* ML-DSA-44/65/87 certificates and CertificateVerify signatures, verified
+  with wsbuilder's own X.509 and ML-DSA code, next to ECDSA, Ed25519 and
+  RSA-PSS
 * both halves: the server, and the client used for service-to-service
   calls, with optional client certificates (mutual TLS) in both
 * no session resumption, no 0-RTT, no HelloRetryRequest
@@ -25,6 +31,9 @@ import os
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa, x25519
 
+from ..pqc import keys as _pqkeys
+from ..pqc import mlkem as _mlkem
+from ..pqc import x25519 as _pq_x25519
 from .crypto import hkdf_expand_label, hkdf_extract
 
 # Handshake message types (RFC 8446 section 4).
@@ -67,7 +76,95 @@ CIPHER_SUITE_PARAMETERS = {
 
 GROUP_X25519 = 0x001D
 GROUP_SECP256R1 = 0x0017
-SUPPORTED_GROUPS = (GROUP_X25519, GROUP_SECP256R1)
+GROUP_SECP384R1 = 0x0018
+#: Pure ML-KEM groups (draft-ietf-tls-mlkem).
+GROUP_MLKEM768 = 0x0201
+GROUP_MLKEM1024 = 0x0202
+#: Hybrid ECDHE + ML-KEM groups (draft-ietf-tls-ecdhe-mlkem).
+GROUP_SECP256R1MLKEM768 = 0x11EB
+GROUP_X25519MLKEM768 = 0x11EC
+GROUP_SECP384R1MLKEM1024 = 0x11ED
+
+#: Groups whose secret survives a quantum computer, best first. Hybrids come
+#: first: they stay secure as long as either half holds.
+PQ_GROUPS = (
+    GROUP_X25519MLKEM768,
+    GROUP_SECP256R1MLKEM768,
+    GROUP_SECP384R1MLKEM1024,
+    GROUP_MLKEM1024,
+    GROUP_MLKEM768,
+)
+CLASSICAL_GROUPS = (GROUP_X25519, GROUP_SECP256R1)
+#: Everything this module can negotiate, in server preference order.
+SUPPORTED_GROUPS = PQ_GROUPS + CLASSICAL_GROUPS
+
+GROUP_NAMES = {
+    GROUP_X25519: "X25519",
+    GROUP_SECP256R1: "secp256r1",
+    GROUP_MLKEM768: "MLKEM768",
+    GROUP_MLKEM1024: "MLKEM1024",
+    GROUP_SECP256R1MLKEM768: "SecP256r1MLKEM768",
+    GROUP_X25519MLKEM768: "X25519MLKEM768",
+    GROUP_SECP384R1MLKEM1024: "SecP384r1MLKEM1024",
+}
+
+#: Key exchange policies.
+#: ``"hybrid"`` (default): prefer post-quantum groups, still accept classical
+#: peers. ``"pq"``: only groups containing ML-KEM; a classical-only peer is
+#: refused. ``"classical"``: no ML-KEM at all.
+KEY_EXCHANGE_HYBRID = "hybrid"
+KEY_EXCHANGE_PQ = "pq"
+KEY_EXCHANGE_CLASSICAL = "classical"
+DEFAULT_KEY_EXCHANGE = KEY_EXCHANGE_HYBRID
+_POLICY_GROUPS = {
+    KEY_EXCHANGE_HYBRID: SUPPORTED_GROUPS,
+    KEY_EXCHANGE_PQ: PQ_GROUPS,
+    KEY_EXCHANGE_CLASSICAL: CLASSICAL_GROUPS,
+}
+_POLICY_ALIASES = {"pq-only": KEY_EXCHANGE_PQ, "pq_only": KEY_EXCHANGE_PQ,
+                   "required": KEY_EXCHANGE_PQ, "default": KEY_EXCHANGE_HYBRID}
+DEFAULT_GROUPS = _POLICY_GROUPS[DEFAULT_KEY_EXCHANGE]
+
+
+def group_name(group):
+    return GROUP_NAMES.get(group, f"0x{group:04x}")
+
+
+def is_post_quantum_group(group):
+    return group in PQ_GROUPS
+
+
+def resolve_groups(key_exchange=DEFAULT_KEY_EXCHANGE):
+    """The groups a policy name (or an explicit list of group ids) allows."""
+    if key_exchange is None:
+        key_exchange = DEFAULT_KEY_EXCHANGE
+    if isinstance(key_exchange, str):
+        policy = _POLICY_ALIASES.get(key_exchange.lower(), key_exchange.lower())
+        if policy not in _POLICY_GROUPS:
+            raise ValueError(
+                f"key_exchange must be one of {sorted(_POLICY_GROUPS)} or a list of groups, "
+                f"got {key_exchange!r}"
+            )
+        return _POLICY_GROUPS[policy]
+    groups = tuple(int(group) for group in key_exchange)
+    unknown = [group for group in groups if group not in SUPPORTED_GROUPS]
+    if unknown or not groups:
+        raise ValueError(f"unsupported key exchange groups: {[hex(g) for g in unknown] or 'none'}")
+    return groups
+
+
+def resolve_cipher_suites(cipher_suites=None):
+    if cipher_suites is None:
+        return SUPPORTED_CIPHER_SUITES
+    suites = tuple(int(suite) for suite in cipher_suites)
+    if not suites or any(suite not in CIPHER_SUITE_PARAMETERS for suite in suites):
+        raise ValueError("cipher_suites must name TLS 1.3 AEAD suites this module supports")
+    return suites
+
+
+#: Only AES-256-GCM: the profile of NSA CNSA 2.0, for deployments that want
+#: the largest symmetric margin against Grover's algorithm.
+CNSA2_CIPHER_SUITES = (TLS_AES_256_GCM_SHA384,)
 TLS_1_3_VERSION = 0x0304
 TLS_1_2_LEGACY = 0x0303
 
@@ -78,9 +175,22 @@ RSA_PSS_RSAE_SHA512 = 0x0806
 ECDSA_SECP256R1_SHA256 = 0x0403
 ECDSA_SECP384R1_SHA384 = 0x0503
 ED25519 = 0x0807
+#: ML-DSA signature schemes (draft-ietf-tls-mldsa).
+MLDSA44 = 0x0904
+MLDSA65 = 0x0905
+MLDSA87 = 0x0906
+MLDSA_SCHEMES = {
+    _pqkeys.ALG_MLDSA44: MLDSA44,
+    _pqkeys.ALG_MLDSA65: MLDSA65,
+    _pqkeys.ALG_MLDSA87: MLDSA87,
+}
+_MLDSA_ALGORITHM_FOR_SCHEME = {scheme: alg for alg, scheme in MLDSA_SCHEMES.items()}
 
 #: What a peer's CertificateVerify may use, as offered in our hellos.
 VERIFIABLE_SIGNATURE_SCHEMES = (
+    MLDSA65,
+    MLDSA87,
+    MLDSA44,
     ECDSA_SECP256R1_SHA256,
     ECDSA_SECP384R1_SHA384,
     ED25519,
@@ -320,6 +430,128 @@ def derive_shared_secret(group, private_key, peer_share):
     raise TLSError(f"unsupported group 0x{group:04x}", ALERT_ILLEGAL_PARAMETER)
 
 
+#: Hybrid layouts: (ML-KEM parameter set, classical half, ML-KEM part first?).
+#: X25519MLKEM768 puts ML-KEM first; the NIST-curve hybrids put ECDH first.
+_HYBRIDS = {
+    GROUP_X25519MLKEM768: (_mlkem.ML_KEM_768, "x25519", True),
+    GROUP_SECP256R1MLKEM768: (_mlkem.ML_KEM_768, "p256", False),
+    GROUP_SECP384R1MLKEM1024: (_mlkem.ML_KEM_1024, "p384", False),
+}
+_PURE_KEMS = {GROUP_MLKEM768: _mlkem.ML_KEM_768, GROUP_MLKEM1024: _mlkem.ML_KEM_1024}
+_CLASSICAL_SIZES = {"x25519": 32, "p256": 65, "p384": 97}
+
+
+def _ecdh_generate(kind):
+    if kind == "x25519":
+        public, private = _pq_x25519.generate_keypair()
+        return private, public
+    curve = ec.SECP256R1() if kind == "p256" else ec.SECP384R1()
+    private = ec.generate_private_key(curve)
+    public = private.public_key().public_bytes(
+        encoding=serialization.Encoding.X962,
+        format=serialization.PublicFormat.UncompressedPoint,
+    )
+    return private, public
+
+
+def _ecdh_exchange(kind, private, peer):
+    try:
+        if kind == "x25519":
+            return _pq_x25519.exchange(private, peer)
+        curve = ec.SECP256R1() if kind == "p256" else ec.SECP384R1()
+        point = ec.EllipticCurvePublicKey.from_encoded_point(curve, bytes(peer))
+        return private.exchange(ec.ECDH(), point)
+    except ValueError as exc:
+        raise TLSError(f"invalid key share: {exc}", ALERT_ILLEGAL_PARAMETER) from None
+
+
+def _split_hybrid(group, share, kem_part_size):
+    _kem, kind, kem_first = _HYBRIDS[group]
+    classical_size = _CLASSICAL_SIZES[kind]
+    if len(share) != kem_part_size + classical_size:
+        raise TLSError(
+            f"{group_name(group)} key share has the wrong length", ALERT_ILLEGAL_PARAMETER
+        )
+    if kem_first:
+        return share[:kem_part_size], share[kem_part_size:]
+    return share[classical_size:], share[:classical_size]
+
+
+def _join_hybrid(group, kem_part, classical_part):
+    return kem_part + classical_part if _HYBRIDS[group][2] else classical_part + kem_part
+
+
+def client_key_share(group):
+    """The client's ``(private_state, key_share)`` for any supported group."""
+    if group in (GROUP_X25519, GROUP_SECP256R1):
+        return generate_key_share(group)
+    if group in _PURE_KEMS:
+        ek, dk = _PURE_KEMS[group].keygen()
+        return (dk, None), ek
+    if group in _HYBRIDS:
+        kem, kind, _first = _HYBRIDS[group]
+        ek, dk = kem.keygen()
+        private, public = _ecdh_generate(kind)
+        return (dk, private), _join_hybrid(group, ek, public)
+    raise TLSError(f"unsupported group 0x{group:04x}", ALERT_ILLEGAL_PARAMETER)
+
+
+def server_key_share(group, client_share):
+    """Answer a client's share: ``(server_share, shared_secret)``.
+
+    For ML-KEM groups the server encapsulates to the client's key, so its
+    share is a ciphertext rather than a public key.
+    """
+    client_share = bytes(client_share)
+    if group in (GROUP_X25519, GROUP_SECP256R1):
+        private, public = generate_key_share(group)
+        try:
+            return public, derive_shared_secret(group, private, client_share)
+        except ValueError as exc:
+            raise TLSError(f"invalid key share: {exc}", ALERT_ILLEGAL_PARAMETER) from None
+    if group in _PURE_KEMS:
+        try:
+            secret, ciphertext = _PURE_KEMS[group].encapsulate(client_share)
+        except ValueError as exc:
+            raise TLSError(f"invalid ML-KEM key share: {exc}", ALERT_ILLEGAL_PARAMETER) from None
+        return ciphertext, secret
+    if group in _HYBRIDS:
+        kem, kind, kem_first = _HYBRIDS[group]
+        ek, peer_classical = _split_hybrid(group, client_share, kem.public_key_size)
+        try:
+            kem_secret, ciphertext = kem.encapsulate(ek)
+        except ValueError as exc:
+            raise TLSError(f"invalid ML-KEM key share: {exc}", ALERT_ILLEGAL_PARAMETER) from None
+        private, public = _ecdh_generate(kind)
+        classical_secret = _ecdh_exchange(kind, private, peer_classical)
+        secret = kem_secret + classical_secret if kem_first else classical_secret + kem_secret
+        return _join_hybrid(group, ciphertext, public), secret
+    raise TLSError(f"unsupported group 0x{group:04x}", ALERT_ILLEGAL_PARAMETER)
+
+
+def client_shared_secret(group, private_state, server_share):
+    """The shared secret from the client's state and the server's share."""
+    server_share = bytes(server_share)
+    if group in (GROUP_X25519, GROUP_SECP256R1):
+        try:
+            return derive_shared_secret(group, private_state, server_share)
+        except ValueError as exc:
+            raise TLSError(f"invalid key share: {exc}", ALERT_ILLEGAL_PARAMETER) from None
+    if group in _PURE_KEMS:
+        kem = _PURE_KEMS[group]
+        if len(server_share) != kem.ciphertext_size:
+            raise TLSError("ML-KEM ciphertext has the wrong length", ALERT_ILLEGAL_PARAMETER)
+        return kem.decapsulate(private_state[0], server_share)
+    if group in _HYBRIDS:
+        kem, kind, kem_first = _HYBRIDS[group]
+        ciphertext, peer_classical = _split_hybrid(group, server_share, kem.ciphertext_size)
+        dk, private = private_state
+        kem_secret = kem.decapsulate(dk, ciphertext)
+        classical_secret = _ecdh_exchange(kind, private, peer_classical)
+        return kem_secret + classical_secret if kem_first else classical_secret + kem_secret
+    raise TLSError(f"unsupported group 0x{group:04x}", ALERT_ILLEGAL_PARAMETER)
+
+
 def build_handshake(message_type, body):
     return _u8(message_type) + _block24(body)
 
@@ -427,23 +659,32 @@ class CertificateTrust:
     def __init__(self, ca_certificates_der):
         from cryptography import x509
 
+        from ..pqc import x509 as pq_x509
+
         roots = []
+        pq_roots = []
         for der in ca_certificates_der:
-            roots.append(x509.load_der_x509_certificate(bytes(der)))
-        if not roots:
+            der = bytes(der)
+            # ML-DSA roots are parsed and checked by wsbuilder's own X.509.
+            if pq_x509.is_mldsa_certificate(der):
+                pq_roots.append(der)
+            else:
+                roots.append(x509.load_der_x509_certificate(der))
+        if not roots and not pq_roots:
             raise ValueError("a trust store needs at least one CA certificate")
         self.roots = roots
+        #: Post-quantum (ML-DSA) authorities, or None.
+        self.pq_trust = pq_x509.PQTrustStore(pq_roots) if pq_roots else None
 
     @classmethod
     def from_pem(cls, pem):
         """Trust every certificate in a PEM bundle (bytes or str)."""
-        from cryptography import x509
+        from ..pqc import x509 as pq_x509
 
-        data = pem.encode("ascii") if isinstance(pem, str) else bytes(pem)
-        certificates = x509.load_pem_x509_certificates(data)
-        return cls(
-            [cert.public_bytes(serialization.Encoding.DER) for cert in certificates]
-        )
+        certificates = pq_x509.certificates_from_pem(pem)
+        if not certificates:
+            raise ValueError("no certificate found in the PEM data")
+        return cls(certificates)
 
     @classmethod
     def system(cls):
@@ -467,7 +708,25 @@ class CertificateTrust:
     def _builder(self):
         from cryptography.x509.verification import PolicyBuilder, Store
 
+        if not self.roots:
+            raise TLSError("no classical CA is trusted for this certificate", ALERT_BAD_CERTIFICATE)
         return PolicyBuilder().store(Store(self.roots))
+
+    def _verify_pq(self, chain_der, purpose, server_name=None):
+        from ..pqc import x509 as pq_x509
+
+        if self.pq_trust is None:
+            raise TLSError("no ML-DSA certificate authority is trusted", ALERT_BAD_CERTIFICATE)
+        try:
+            return self.pq_trust.verify(chain_der, purpose=purpose, server_name=server_name)
+        except pq_x509.CertificateError as exc:
+            raise TLSError(f"{purpose} certificate rejected: {exc}", ALERT_BAD_CERTIFICATE) from None
+
+    @staticmethod
+    def _is_pq_chain(chain_der):
+        from ..pqc import x509 as pq_x509
+
+        return bool(chain_der) and pq_x509.is_mldsa_certificate(chain_der[0])
 
     def verify_server(self, chain_der, server_name):
         """Check a server chain for ``server_name``; return the leaf certificate."""
@@ -476,6 +735,8 @@ class CertificateTrust:
         from cryptography import x509
         from cryptography.x509.verification import VerificationError
 
+        if self._is_pq_chain(chain_der):
+            return self._verify_pq(chain_der, "server", server_name)
         leaf, intermediates = self._load_chain(chain_der)
         try:
             subject = x509.IPAddress(ipaddress.ip_address(server_name))
@@ -491,6 +752,8 @@ class CertificateTrust:
         """Check a client chain; return the leaf certificate."""
         from cryptography.x509.verification import VerificationError
 
+        if self._is_pq_chain(chain_der):
+            return self._verify_pq(chain_der, "client")
         leaf, intermediates = self._load_chain(chain_der)
         builder = self._builder()
         if not hasattr(builder, "build_client_verifier"):
@@ -507,6 +770,11 @@ class CertificateTrust:
 def describe_certificate(certificate):
     """The parts of a verified peer certificate an application acts on."""
     from cryptography import x509
+
+    from ..pqc import x509 as pq_x509
+
+    if isinstance(certificate, pq_x509.PQCertificate):
+        return certificate.describe()
 
     try:
         san = certificate.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
@@ -533,7 +801,11 @@ def describe_certificate(certificate):
 
 
 def _signature_scheme_for(private_key, offered):
-    if isinstance(private_key, ed25519.Ed25519PrivateKey):
+    if isinstance(private_key, _pqkeys.PrivateKey):
+        if private_key.algorithm not in MLDSA_SCHEMES:
+            raise TLSError("only ML-DSA post-quantum keys sign TLS handshakes")
+        scheme = MLDSA_SCHEMES[private_key.algorithm]
+    elif isinstance(private_key, ed25519.Ed25519PrivateKey):
         scheme = ED25519
     elif isinstance(private_key, ec.EllipticCurvePrivateKey):
         scheme = ECDSA_SECP256R1_SHA256
@@ -563,7 +835,10 @@ def build_certificate_verify(private_key, transcript_hash, offered_schemes=(), s
     """Sign the transcript, binding the certificate to this handshake."""
     scheme = _signature_scheme_for(private_key, offered_schemes)
     content = _certificate_verify_content(transcript_hash, side)
-    if scheme == ED25519:
+    if scheme in _MLDSA_ALGORITHM_FOR_SCHEME:
+        # Pure ML-DSA over the same content, with an empty context string.
+        signature = private_key.sign(content)
+    elif scheme == ED25519:
         signature = private_key.sign(content)
     elif scheme == ECDSA_SECP256R1_SHA256:
         signature = private_key.sign(content, ec.ECDSA(hashes.SHA256()))
@@ -599,6 +874,16 @@ def verify_certificate_verify(public_key, body, transcript_hash, side="server"):
     if reader.remaining():
         raise TLSError("trailing bytes in CertificateVerify", ALERT_DECODE_ERROR)
     content = _certificate_verify_content(transcript_hash, side)
+    if scheme in _MLDSA_ALGORITHM_FOR_SCHEME:
+        if not isinstance(public_key, _pqkeys.PublicKey) or (
+            public_key.algorithm != _MLDSA_ALGORITHM_FOR_SCHEME[scheme]
+        ):
+            raise TLSError("signature scheme does not match the key", ALERT_ILLEGAL_PARAMETER)
+        if not public_key.verify(content, signature):
+            raise TLSError("CertificateVerify does not verify", ALERT_DECRYPT_ERROR)
+        return scheme
+    if isinstance(public_key, _pqkeys.PublicKey):
+        raise TLSError("an ML-DSA certificate needs an ML-DSA signature", ALERT_ILLEGAL_PARAMETER)
     try:
         if scheme == ED25519:
             if not isinstance(public_key, ed25519.Ed25519PublicKey):
@@ -719,7 +1004,11 @@ class ServerHandshake:
 
     def __init__(self, certificate_chain_der, private_key, *, alpn_protocols=("h3",),
                  transport_parameters=b"", client_trust=None,
-                 require_client_certificate=False):
+                 require_client_certificate=False, key_exchange=DEFAULT_KEY_EXCHANGE,
+                 cipher_suites=None):
+        #: Groups accepted, in preference order (see :func:`resolve_groups`).
+        self.groups = resolve_groups(key_exchange)
+        self.cipher_suites = resolve_cipher_suites(cipher_suites)
         #: When set, the server asks for a client certificate and checks it
         #: against these authorities (mutual TLS).
         self.client_trust = client_trust
@@ -770,16 +1059,22 @@ class ServerHandshake:
             raise TLSError("client does not offer TLS 1.3", ALERT_PROTOCOL_VERSION)
         offered = hello.cipher_suites or ()
         self.cipher_suite = next(
-            (suite for suite in SUPPORTED_CIPHER_SUITES if suite in offered), None
+            (suite for suite in self.cipher_suites if suite in offered), None
         )
         if self.cipher_suite is None:
             raise TLSError("no supported cipher suite", ALERT_HANDSHAKE_FAILURE)
 
         shares = dict(hello.key_shares or ())
-        self.group = next((g for g in SUPPORTED_GROUPS if g in shares), None)
+        self.group = next((g for g in self.groups if g in shares), None)
         if self.group is None:
             # A HelloRetryRequest would ask for a group we do accept;
             # refusing outright is also a correct answer, and simpler.
+            if self.groups == PQ_GROUPS or all(is_post_quantum_group(g) for g in self.groups):
+                raise TLSError(
+                    "post-quantum key exchange is required and the client offered no "
+                    "ML-KEM key share",
+                    ALERT_HANDSHAKE_FAILURE,
+                )
             raise TLSError("no supported key share offered", ALERT_MISSING_EXTENSION)
         peer_share = shares[self.group]
 
@@ -792,7 +1087,7 @@ class ServerHandshake:
         self.peer_transport_parameters = hello.transport_parameters
 
         self.transcript.add(message)
-        self._private, public_bytes = generate_key_share(self.group)
+        public_bytes, shared = server_key_share(self.group, peer_share)
         server_hello = build_server_hello(
             hello.legacy_session_id,
             public_bytes,
@@ -800,7 +1095,6 @@ class ServerHandshake:
             group=self.group,
         )
         self.transcript.add(server_hello)
-        shared = derive_shared_secret(self.group, self._private, peer_share)
         client_hs, server_hs = self.schedule.enter_handshake(shared, self.transcript.hash())
 
         flight = bytearray()
@@ -911,7 +1205,8 @@ class ClientHandshake:
     """
 
     def __init__(self, server_name, trust, *, alpn_protocols=("h3",), transport_parameters=b"",
-                 certificate_chain_der=None, private_key=None):
+                 certificate_chain_der=None, private_key=None,
+                 key_exchange=DEFAULT_KEY_EXCHANGE, cipher_suites=None):
         if trust is None:
             raise ValueError("a client handshake needs a trust store to check the server")
         if bool(certificate_chain_der) != (private_key is not None):
@@ -922,7 +1217,12 @@ class ClientHandshake:
         self.transport_parameters = bytes(transport_parameters)
         self.certificate_chain = [bytes(der) for der in certificate_chain_der or ()]
         self.private_key = private_key
-        self.cipher_suite = TLS_AES_128_GCM_SHA256
+        #: Groups offered in supported_groups, best first.
+        self.groups = resolve_groups(key_exchange)
+        #: Suites offered; the server picks one and the transcript hash follows.
+        self.cipher_suites = resolve_cipher_suites(cipher_suites)
+        self.cipher_suite = self.cipher_suites[0]
+        self._hello_message = None
         self.transcript = Transcript(hash_for(self.cipher_suite))
         self.schedule = KeySchedule(hash_for(self.cipher_suite), secret_length(self.cipher_suite))
         self.selected_alpn = None
@@ -939,18 +1239,20 @@ class ClientHandshake:
         if self._state != "start":
             raise TLSError("the ClientHello was already built")
         shares = b""
-        # One share is enough: every server we talk to accepts X25519, and a
-        # second share would only cost bytes in the first datagram.
-        private, public = generate_key_share(GROUP_X25519)
-        self._shares[GROUP_X25519] = private
-        shares += _u16(GROUP_X25519) + _block16(public)
+        # A share for the preferred group and, when that one is post-quantum,
+        # one for the best classical group too: a server without ML-KEM can
+        # still answer without a HelloRetryRequest (which is not supported).
+        for group in self._share_groups():
+            private, public = client_key_share(group)
+            self._shares[group] = private
+            shares += _u16(group) + _block16(public)
 
         extensions = b""
         name = self.server_name
         if name and not _is_ip_literal(name):
             entry = _u8(0) + _block16(name.encode("idna"))
             extensions += _u16(EXT_SERVER_NAME) + _block16(_block16(entry))
-        groups = b"".join(_u16(group) for group in SUPPORTED_GROUPS)
+        groups = b"".join(_u16(group) for group in self.groups)
         extensions += _u16(EXT_SUPPORTED_GROUPS) + _block16(_block16(groups))
         schemes = b"".join(_u16(scheme) for scheme in VERIFIABLE_SIGNATURE_SCHEMES)
         extensions += _u16(EXT_SIGNATURE_ALGORITHMS) + _block16(_block16(schemes))
@@ -965,14 +1267,24 @@ class ClientHandshake:
             _u16(TLS_1_2_LEGACY)
             + os.urandom(32)
             + _block8(b"")  # RFC 9001 section 8.4: no legacy session id in QUIC
-            + _block16(_u16(self.cipher_suite))
+            + _block16(b"".join(_u16(suite) for suite in self.cipher_suites))
             + _block8(b"\x00")
             + _block16(extensions)
         )
         message = build_handshake(CLIENT_HELLO, body)
+        self._hello_message = message
         self.transcript.add(message)
         self._state = "wait_server_hello"
         return message
+
+    def _share_groups(self):
+        first = self.groups[0]
+        groups = [first]
+        if is_post_quantum_group(first):
+            classical = next((g for g in self.groups if not is_post_quantum_group(g)), None)
+            if classical is not None:
+                groups.append(classical)
+        return groups
 
     def handle_server_hello(self, message):
         """Consume the ServerHello; return the handshake traffic secrets."""
@@ -990,8 +1302,14 @@ class ClientHandshake:
         if body.block8():
             raise TLSError("the server echoed a session id we never sent", ALERT_ILLEGAL_PARAMETER)
         suite = body.u16()
-        if suite != self.cipher_suite:
+        if suite not in self.cipher_suites:
             raise TLSError("the server chose a suite we did not offer", ALERT_ILLEGAL_PARAMETER)
+        if suite != self.cipher_suite:
+            # The transcript hash and key schedule follow the chosen suite.
+            self.cipher_suite = suite
+            self.transcript = Transcript(hash_for(suite))
+            self.transcript.add(self._hello_message)
+            self.schedule = KeySchedule(hash_for(suite), secret_length(suite))
         if body.u8() != 0:
             raise TLSError("only null compression is allowed", ALERT_ILLEGAL_PARAMETER)
         version = None
@@ -1011,7 +1329,7 @@ class ClientHandshake:
             raise TLSError("the server's key share is for a group we did not send", ALERT_ILLEGAL_PARAMETER)
         self.group = share[0]
         self.transcript.add(message)
-        shared = derive_shared_secret(self.group, self._shares.pop(self.group), share[1])
+        shared = client_shared_secret(self.group, self._shares.pop(self.group), share[1])
         self._shares.clear()
         self._state = "wait_encrypted_extensions"
         return self.schedule.enter_handshake(shared, self.transcript.hash())
@@ -1118,6 +1436,29 @@ class ClientHandshake:
         }
 
 
+def load_private_key_pem(pem, password=None):
+    """A TLS private key from PEM: ML-DSA (wsbuilder's own) or classical."""
+    from ..pqc import x509 as pq_x509
+
+    key = pq_x509.load_private_key_pem(pem)
+    if key is not None:
+        return key
+    if isinstance(password, str):
+        password = password.encode("utf-8")
+    return serialization.load_pem_private_key(bytes(pem), password=password)
+
+
+def load_certificate_chain_der(*pems):
+    """DER of every certificate in the given PEM blobs, in order."""
+    from ..pqc import x509 as pq_x509
+
+    chain = []
+    for pem in pems:
+        if pem:
+            chain.extend(pq_x509.certificates_from_pem(pem))
+    return chain
+
+
 def _is_ip_literal(name):
     import ipaddress
 
@@ -1153,6 +1494,34 @@ __all__ = [
     "SUPPORTED_CIPHER_SUITES",
     "SUPPORTED_GROUPS",
     "GROUP_SECP256R1",
+    "GROUP_SECP384R1",
+    "GROUP_MLKEM768",
+    "GROUP_MLKEM1024",
+    "GROUP_SECP256R1MLKEM768",
+    "GROUP_X25519MLKEM768",
+    "GROUP_SECP384R1MLKEM1024",
+    "PQ_GROUPS",
+    "CLASSICAL_GROUPS",
+    "DEFAULT_GROUPS",
+    "GROUP_NAMES",
+    "KEY_EXCHANGE_HYBRID",
+    "KEY_EXCHANGE_PQ",
+    "KEY_EXCHANGE_CLASSICAL",
+    "DEFAULT_KEY_EXCHANGE",
+    "CNSA2_CIPHER_SUITES",
+    "MLDSA44",
+    "MLDSA65",
+    "MLDSA87",
+    "MLDSA_SCHEMES",
+    "client_key_share",
+    "client_shared_secret",
+    "group_name",
+    "is_post_quantum_group",
+    "load_private_key_pem",
+    "load_certificate_chain_der",
+    "resolve_cipher_suites",
+    "resolve_groups",
+    "server_key_share",
     "CIPHER_SUITE_PARAMETERS",
     "derive_shared_secret",
     "generate_key_share",

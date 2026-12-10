@@ -16,8 +16,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from cryptography import x509
-from cryptography.hazmat.primitives import serialization
+import cryptography  # noqa: F401  (the QUIC handshake needs the tls extra)
 
 from . import http3
 from .http import _close_response_stream, _status_allows_body
@@ -33,6 +32,14 @@ from .quic.packet import (
     new_connection_id,
     parse_long_header,
 )
+from .quic.tls import (
+    DEFAULT_KEY_EXCHANGE,
+    group_name,
+    load_certificate_chain_der,
+    load_private_key_pem,
+    resolve_cipher_suites,
+    resolve_groups,
+)
 
 DEFAULT_MAX_CONNECTIONS = 256
 #: Same ceiling HTTPServer applies to HTTP/1 and HTTP/2 request bodies.
@@ -45,17 +52,27 @@ def alt_svc_header(port, max_age=86400):
 
 
 def certificate_chain_der(material):
-    """DER for the leaf and any chain, which is what TLS puts on the wire."""
-    chain = [x509.load_pem_x509_certificate(material.certificate_pem)]
-    remaining = material.chain_pem
-    while remaining and b"BEGIN CERTIFICATE" in remaining:
-        certificate = x509.load_pem_x509_certificate(remaining)
-        chain.append(certificate)
-        marker = remaining.find(b"-----END CERTIFICATE-----")
-        if marker < 0:
-            break
-        remaining = remaining[marker + len(b"-----END CERTIFICATE-----") :].lstrip()
-    return [c.public_bytes(serialization.Encoding.DER) for c in chain]
+    """DER for the leaf and any chain, which is what TLS puts on the wire.
+
+    Read with wsbuilder's own PEM parser, so classical and ML-DSA
+    (post-quantum) certificates are handled alike.
+    """
+    chain = load_certificate_chain_der(material.certificate_pem, getattr(material, "chain_pem", b""))
+    if not chain:
+        raise ValueError("the TLS material holds no certificate")
+    return chain
+
+
+def _tls_meta(connection):
+    """What ``request.tls`` says about an HTTP/3 connection."""
+    group = getattr(connection, "key_exchange_group", None)
+    return {
+        "enabled": True,
+        "version": "TLSv1.3",
+        "alpn": connection.alpn,
+        "key_exchange": group_name(group) if group is not None else None,
+        "post_quantum": bool(getattr(connection, "post_quantum", False)),
+    }
 
 
 #: Server-initiated unidirectional stream id 3 carries the control stream.
@@ -80,8 +97,15 @@ class Http3Server:
 
     def __init__(self, host, port, app, tls, *, max_connections=DEFAULT_MAX_CONNECTIONS,
                  require_address_validation=False,
-                 max_request_body_bytes=DEFAULT_MAX_REQUEST_BODY_BYTES):
+                 max_request_body_bytes=DEFAULT_MAX_REQUEST_BODY_BYTES,
+                 key_exchange=DEFAULT_KEY_EXCHANGE, cipher_suites=None):
         self.host = host
+        #: Post-quantum key exchange policy: ``"hybrid"`` (default, prefers
+        #: X25519MLKEM768), ``"pq"`` (refuse peers without ML-KEM) or
+        #: ``"classical"``; see :func:`wsbuilder.quic.tls.resolve_groups`.
+        self.key_exchange = key_exchange
+        resolve_groups(key_exchange)
+        self.cipher_suites = resolve_cipher_suites(cipher_suites)
         self.max_request_body_bytes = int(max_request_body_bytes)
         if self.max_request_body_bytes < 0:
             raise ValueError("max_request_body_bytes must be at least 0")
@@ -269,11 +293,17 @@ class Http3Server:
                     return []
             retry = self._maybe_retry(datagram, address)
             if retry is not None:
-                return [retry]
+                # b"" means a Retry already went out for this client's first
+                # flight (a post-quantum ClientHello spans two datagrams).
+                return [retry] if retry else []
             connection = self._new_connection(address)
             retry_context = self.__dict__.pop("_retry_context", None)
             if retry_context is not None:
                 connection.retry_context = retry_context
+                # A valid token proves the address (RFC 9000 section 8.1.3),
+                # which lifts the amplification limit for the large
+                # post-quantum server flight.
+                connection.amplification.validate()
             replies = list(connection.receive_datagram(datagram, address=address))
             if connection.largest_received[LEVEL_INITIAL] < 0:
                 # Nothing in the datagram opened with the Initial keys, so
@@ -310,6 +340,15 @@ class Http3Server:
                 self._retry_context = (bytes(original), bytes(header.destination_cid))
                 return None
 
+        recent = self.__dict__.setdefault("_recent_retries", {})
+        now = time.monotonic()
+        marker = (tuple(address), bytes(header.destination_cid))
+        if now - recent.get(marker, -60.0) < 10.0:
+            return b""
+        if len(recent) > 4096:
+            for stale in [k for k, t in recent.items() if now - t >= 10.0]:
+                del recent[stale]
+        recent[marker] = now
         token = self.addresses.issue(address, header.destination_cid)
         new_cid = new_connection_id(8)
         body = build_retry(header.version, header.source_cid, new_cid, token, b"")
@@ -319,8 +358,8 @@ class Http3Server:
 
     def _new_connection(self, address):
         material = self._material()
-        private_key = serialization.load_pem_private_key(
-            material.private_key_pem, password=material.key_password
+        private_key = load_private_key_pem(
+            material.private_key_pem, password=getattr(material, "key_password", None)
         )
         connection = QuicConnection(
             certificate_chain_der(material),
@@ -330,6 +369,8 @@ class Http3Server:
             on_stream_data=self._on_stream_data,
             client_trust=self._client_trust(),
             require_client_certificate=bool(getattr(self.tls, "require_client_cert", False)),
+            key_exchange=self.key_exchange,
+            cipher_suites=self.cipher_suites,
         )
         connection.on_outbound = self._wake
         # RFC 9114 section 6.2.1: the server opens a control stream carrying
@@ -429,7 +470,7 @@ class Http3Server:
             return []
         stream.answered = True
 
-        tls_meta = {"enabled": True, "version": "TLSv1.3", "alpn": connection.alpn}
+        tls_meta = _tls_meta(connection)
         peer = getattr(connection, "peer_certificate", None)
         if peer is not None:
             from .quic.tls import describe_certificate
@@ -551,7 +592,7 @@ class Http3Server:
 
     def _open_websocket(self, connection, stream):
         """Answer an extended CONNECT: accept it onto a route, or refuse it."""
-        tls_meta = {"enabled": True, "version": "TLSv1.3", "alpn": connection.alpn}
+        tls_meta = _tls_meta(connection)
         peer = getattr(connection, "peer_certificate", None)
         if peer is not None:
             from .quic.tls import describe_certificate
@@ -677,6 +718,12 @@ class Http3Server:
             "connections": len({id(c) for c in self.connections.values()}),
             "alt_svc": alt_svc_header(self.server_address[1]),
             "address_validation": self.require_address_validation,
+            "key_exchange": self.key_exchange if isinstance(self.key_exchange, str) else [
+                group_name(g) for g in self.key_exchange
+            ],
+            "post_quantum_connections": sum(
+                1 for c in {id(c): c for c in self.connections.values()}.values() if c.post_quantum
+            ),
             "retries_sent": self.retries_sent,
             "recovery": [
                 c.recovery.describe()
@@ -685,9 +732,13 @@ class Http3Server:
         }
 
 
-def install_http3(app, tls, host="0.0.0.0", port=0, attr_name="http3"):
-    """Attach an :class:`Http3Server` to an app without starting it."""
-    server = Http3Server(host, port, app, tls)
+def install_http3(app, tls, host="0.0.0.0", port=0, attr_name="http3", **options):
+    """Attach an :class:`Http3Server` to an app without starting it.
+
+    ``options`` go to :class:`Http3Server` (``key_exchange``,
+    ``cipher_suites``, ``require_address_validation``...).
+    """
+    server = Http3Server(host, port, app, tls, **options)
     setattr(app, str(attr_name or "http3"), server)
     return server
 

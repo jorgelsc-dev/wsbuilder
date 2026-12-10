@@ -436,6 +436,13 @@ class HTTPServer:
                 tls_meta["peer_cert"] = conn.getpeercert()
                 tls_meta["cipher"] = conn.cipher()
                 tls_meta["version"] = conn.version()
+                group_of = getattr(conn, "group", None)
+                if callable(group_of):
+                    # Python builds that report the key exchange group say
+                    # whether it was post-quantum (X25519MLKEM768 and others).
+                    group = group_of()
+                    tls_meta["key_exchange"] = group
+                    tls_meta["post_quantum"] = bool(group and "MLKEM" in str(group).upper())
             except ssl.SSLError as e:
                 get_log(self.app).warning("tls", f"handshake error from {addr}: {e}")
                 try:

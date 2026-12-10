@@ -15,6 +15,9 @@ Sirve para crear:
 - DNS local, mDNS y descubrimiento de servicios, reverse proxy y balanceo.
 - comunicacion entre microservicios en binario (CBOR) sobre HTTP/3 cifrado,
   con identidad de servicio por mTLS.
+- criptografia postcuantica propia (ML-KEM, ML-DSA): HTTP/3 y RPC negocian
+  X25519MLKEM768 por defecto, certificados ML-DSA para mTLS, cifrado hibrido de
+  datos y tokens firmados con ML-DSA.
 - prediccion simple y redes neuronales basicas desde Python puro.
 - modelos de lenguaje (LLM): motor nativo en Python puro (`ByteLanguageModel`)
   para entrenar y generar texto, un unico formato NDJSON para el modelo y sus
@@ -40,6 +43,7 @@ Tambien puedes leer:
 - [mDNS y DNS-SD](https://wsbuilder.jorgelsc.dev/mdns/) (extra opcional `wsbuilder[mdns]`)
 - [Modelos de lenguaje (LLM)](https://wsbuilder.jorgelsc.dev/llm/) (motor nativo, formato NDJSON, API compatible con OpenAI)
 - [RPC entre servicios](https://wsbuilder.jorgelsc.dev/rpc/) (CBOR sobre HTTP/3; HTTP/3 usa el extra `wsbuilder[tls]`)
+- [Criptografia postcuantica](https://wsbuilder.jorgelsc.dev/post-quantum/) (ML-KEM, ML-DSA, X25519MLKEM768, tokens y cifrado hibrido)
 - [Proyecto integral](https://wsbuilder.jorgelsc.dev/full-project/)
 
 ## Instalacion rapida

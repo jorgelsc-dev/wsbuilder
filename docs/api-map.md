@@ -79,6 +79,24 @@ Filtros `QuerySet` documentados:
 Metodo de la app: `App.rpc(path, methods=("POST",), *, codec="cbor")`. Guia
 completa en [RPC entre servicios](rpc.md).
 
+## Criptografia postcuantica
+
+| Grupo | Exportaciones |
+| --- | --- |
+| Modulo | `wsbuilder.pqc` (sin dependencias: Python puro sobre la biblioteca estandar) |
+| Cifrado hibrido | `pqc.seal`, `pqc.open_sealed`, `pqc.encapsulate`, `pqc.decapsulate`, `pqc.generate_kem_key` |
+| Firmas ML-DSA | `pqc.generate_signing_key`, `pqc.sign`, `pqc.verify` |
+| Claves | `pqc.PrivateKey`, `pqc.PublicKey`, `pqc.load_key`, `pqc.load_private_key`, `pqc.load_public_key` |
+| Tokens | `pqc.TokenAuthority`, `pqc.TokenError`, `pqc.sign_token`, `pqc.verify_token` |
+| Certificados | `pqc.x509.PQCertificateAuthority`, `pqc.x509.PQTLSMaterial`, `pqc.x509.PQTrustStore` |
+| Primitivas | `pqc.mlkem` (FIPS 203), `pqc.mldsa` (FIPS 204), `pqc.x25519`, `pqc.aead` |
+| Diagnostico | `pqc.status()` |
+
+Metodos de la app: `App.enable_pq_tls(...)` y `App.enable_pq_tokens(...)`.
+`Http3Server`, `Http3Client`, `RpcClient` y `CertificateManager` aceptan
+`key_exchange="hybrid" | "pq" | "classical"`. Guia completa en
+[Criptografia postcuantica](post-quantum.md).
+
 ## DNS y proxy
 
 | Grupo | Exportaciones |

@@ -35,7 +35,13 @@ from .packet import (
     parse_long_header,
 )
 from .recovery import LossRecovery, SentPacket
-from .tls import ServerHandshake, TLSError
+from .tls import (
+    CIPHER_SUITE_PARAMETERS,
+    DEFAULT_KEY_EXCHANGE,
+    ServerHandshake,
+    TLSError,
+    hash_for,
+)
 from .varint import decode_varint, encode_varint
 
 LEVEL_INITIAL = "initial"
@@ -46,6 +52,14 @@ VERSION_1 = 0x00000001
 MAX_DATAGRAM_SIZE = 1350
 #: Largest stream payload put in one frame, leaving room for the packet header.
 STREAM_CHUNK_SIZE = 1000
+#: Largest payload of an Initial or Handshake packet. Post-quantum handshakes
+#: are large (an ML-KEM key share is 1.2 KB, an ML-DSA certificate several
+#: KB), so their CRYPTO data is cut to fit datagrams of about 1200 bytes.
+LONG_PACKET_PAYLOAD = 1100
+#: Datagrams held back by the amplification limit, sent as the peer proves
+#: its address; beyond this many the newest are dropped (loss recovery
+#: resends their frames).
+MAX_AMPLIFICATION_BACKLOG = 64
 
 #: Receive windows we advertise and keep topping up as data is delivered
 #: (RFC 9000 section 4). A peer that writes past them is closed.
@@ -177,6 +191,8 @@ class QuicConnection:
         on_stream_data=None,
         client_trust=None,
         require_client_certificate=False,
+        key_exchange=DEFAULT_KEY_EXCHANGE,
+        cipher_suites=None,
     ):
         self.client_address = client_address
         self.on_stream_data = on_stream_data
@@ -231,7 +247,10 @@ class QuicConnection:
             transport_parameters=b"",
             client_trust=client_trust,
             require_client_certificate=require_client_certificate,
+            key_exchange=key_exchange,
+            cipher_suites=cipher_suites,
         )
+        self._amplification_backlog = []
 
     @property
     def peer_certificate(self):
@@ -247,11 +266,31 @@ class QuicConnection:
             "send": PacketKeys(server_secret),
         }
 
+    def _packet_keys(self, secret):
+        """Packet protection for the negotiated suite (AEAD and hash)."""
+        suite = getattr(self._tls, "cipher_suite", None)
+        if suite is None:
+            return PacketKeys(secret)
+        return PacketKeys(secret, CIPHER_SUITE_PARAMETERS[suite][0], hash_for(suite))
+
     def _install(self, level, client_secret, server_secret):
         self.keys[level] = {
-            "recv": PacketKeys(client_secret),
-            "send": PacketKeys(server_secret),
+            "recv": self._packet_keys(client_secret),
+            "send": self._packet_keys(server_secret),
         }
+
+    @property
+    def key_exchange_group(self):
+        """The negotiated TLS group id, or None before the ServerHello."""
+        return getattr(self._tls, "group", None)
+
+    @property
+    def post_quantum(self):
+        """True once the handshake used a key exchange containing ML-KEM."""
+        from .tls import is_post_quantum_group
+
+        group = self.key_exchange_group
+        return group is not None and is_post_quantum_group(group)
 
     def _transport_parameters(self):
         values = {
@@ -287,6 +326,10 @@ class QuicConnection:
         if address is not None and tuple(address) != tuple(self.client_address):
             outgoing.extend(self._on_address_change(address))
         while offset < len(data) and not self.closed:
+            if not data[offset]:
+                # Datagram padding after the last packet: no packet can start
+                # with a zero byte (short headers set the fixed bit).
+                break
             if not is_long_header(data[offset]):
                 consumed = self._receive_short(data[offset:], outgoing)
                 offset += consumed if consumed else len(data) - offset
@@ -484,9 +527,17 @@ class QuicConnection:
             if len(message) < 4 + body_length:
                 return  # The ClientHello spans more packets.
             self._tls.transport_parameters = self._transport_parameters()
-            server_hello, flight, secrets = self._tls.handle_client_hello(
-                message[: 4 + body_length]
-            )
+            try:
+                server_hello, flight, secrets = self._tls.handle_client_hello(
+                    message[: 4 + body_length]
+                )
+            except TLSError as exc:
+                # RFC 9001 section 4.8: tell the client why (CRYPTO_ERROR
+                # 0x100 + alert) instead of leaving it to time out.
+                self.handshake_error = str(exc)
+                alert = int(getattr(exc, "alert", 40))
+                self._close_with_error(level, 0x100 + alert, str(exc), outgoing)
+                return
             self.alpn = self._tls.selected_alpn
             self.peer_transport_parameters = decode_transport_parameters(
                 self._tls.peer_transport_parameters
@@ -809,7 +860,6 @@ class QuicConnection:
 
     def _flush(self, outgoing):
         datagrams = []
-        carries_initial = False
         # Acknowledge at every level something arrived on, even where we have
         # nothing else to send: without this a peer sees no packet confirmed,
         # retransmits for ever and eventually gives up on the connection.
@@ -823,26 +873,72 @@ class QuicConnection:
                 frame_list = [ack] + list(frame_list)
             if not frame_list:
                 continue
-            packet = self._build_packet(level, frame_list)
-            if packet:
+            for packet_frames in self._packetize(level, frame_list):
+                packet = self._build_packet(level, packet_frames)
+                if not packet:
+                    continue
+                # A datagram carrying an Initial must reach the minimum size,
+                # so a server's reply cannot amplify traffic at a spoofed
+                # address. It must NOT be applied to short header packets:
+                # they run to the end of their datagram, so trailing padding
+                # would land inside the AEAD ciphertext.
+                if self._pads_datagram(level) and len(packet) < MIN_INITIAL_DATAGRAM:
+                    packet = qframes.pad_to(packet, MIN_INITIAL_DATAGRAM)
                 datagrams.append(packet)
-                carries_initial = carries_initial or level == LEVEL_INITIAL
-        # A datagram carrying an Initial must reach the minimum size, so a
-        # server's reply cannot amplify traffic at a spoofed address. It must
-        # NOT be applied to anything else: a short header packet runs to the
-        # end of its datagram, so trailing padding lands inside the AEAD
-        # ciphertext and the peer cannot open it.
-        if carries_initial and datagrams and len(datagrams[0]) < MIN_INITIAL_DATAGRAM:
-            datagrams[0] = qframes.pad_to(datagrams[0], MIN_INITIAL_DATAGRAM)
+        backlog = self._amplification_backlog
+        if backlog:
+            datagrams = backlog + datagrams
+            self._amplification_backlog = backlog = []
         allowed = []
-        for datagram in datagrams:
+        for index, datagram in enumerate(datagrams):
             if not self.amplification.may_send(len(datagram)):
                 # Section 8: answering a possibly spoofed address with more
                 # than three times what arrived turns us into an amplifier.
+                # What is held back leaves as soon as the peer sends more.
+                held = datagrams[index:]
+                self._amplification_backlog = held[:MAX_AMPLIFICATION_BACKLOG]
                 break
             self.amplification.on_sent(len(datagram))
             allowed.append(datagram)
         return allowed
+
+    def _pads_datagram(self, level):
+        """Whether a long header packet at ``level`` is padded to 1200 bytes."""
+        return level == LEVEL_INITIAL
+
+    def _packetize(self, level, frame_list):
+        """Split frames into packets that fit a datagram.
+
+        Only Initial and Handshake packets need it: their CRYPTO data is the
+        whole TLS flight, which with post-quantum keys and certificates is far
+        larger than one datagram. 1-RTT data is already chunked by the stream
+        layer.
+        """
+        if level == LEVEL_APPLICATION:
+            return [frame_list]
+        pieces = []
+        for frame in frame_list:
+            if isinstance(frame, qframes.CryptoFrame) and len(frame.data) > LONG_PACKET_PAYLOAD - 16:
+                step = LONG_PACKET_PAYLOAD - 16
+                for start in range(0, len(frame.data), step):
+                    pieces.append(
+                        qframes.CryptoFrame(frame.offset + start, frame.data[start : start + step])
+                    )
+            else:
+                pieces.append(frame)
+        packets = []
+        current = []
+        size = 0
+        for frame in pieces:
+            length = len(frame.serialize()) if hasattr(frame, "serialize") else 64
+            if current and size + length > LONG_PACKET_PAYLOAD:
+                packets.append(current)
+                current, size = [], 0
+            current.append(frame)
+            size += length
+        if current:
+            packets.append(current)
+        return packets
 
     def _build_packet(self, level, frame_list):
         keys = self.keys.get(level, {}).get("send")
@@ -886,11 +982,22 @@ class QuicConnection:
         self.recovery.on_packet_sent(level, record)
         return packet
 
+    def _describe_group(self):
+        from .tls import group_name
+
+        group = self.key_exchange_group
+        return group_name(group) if group is not None else None
+
     def describe(self):
         return {
             "protocol": "QUIC",
             "alpn": self.alpn,
             "handshake_complete": self.handshake_complete,
+            "key_exchange": self._describe_group(),
+            "post_quantum": self.post_quantum,
+            "cipher_suite": (
+                f"0x{self._tls.cipher_suite:04x}" if getattr(self._tls, "cipher_suite", None) else None
+            ),
             "host_connection_id": self.host_cid.hex(),
             "peer_connection_id": self.peer_cid.hex(),
             "levels": sorted(self.keys),
