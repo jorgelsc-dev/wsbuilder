@@ -1,0 +1,8 @@
+{"format":"wsbuilder-model","version":2,"architecture":"mixed","name":"ñandú","metadata":{"vocab":["a","b"],"eps":1e-05,"big":1e+16},"tensor_count":7}
+{"tensor":"f32","shape":[2,3],"dtype":"F32","data":[0.10000000149011612,-2.5,9.99999993922529e-09,3.3999999521443642e+38,"Infinity","NaN"]}
+{"tensor":"f16","shape":[6],"dtype":"F16","data":[0.0999755859375,65504.0,"Infinity",5.960464477539063e-08,-0.0,"-Infinity"]}
+{"tensor":"bf16","shape":[2,2],"dtype":"BF16","encoding":"base64","data":"zT2AP0BA6MA="}
+{"tensor":"i32","shape":[3],"dtype":"I32","data":[1,-2,2147483647]}
+{"tensor":"i64b","shape":[3],"dtype":"I64","encoding":"base64","data":"AQAAAAAAAAD+/////////wAAAAAAAABA"}
+{"tensor":"f64b","shape":[2,2],"dtype":"F64","encoding":"base64","data":"mpmZmZmZuT+cdQCIPOQ3flnz+MIfbqWBAAAAAAAAAEA="}
+{"tensor":"q4","shape":[2,32],"dtype":"Q4_0","encoding":"base64","data":"AAECAwQFBgcICQoLDA0ODxARAAECAwQFBgcICQoLDA0ODxAR"}

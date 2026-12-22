@@ -1,0 +1,56 @@
+# Verificaciones de cada PR hacia main (y de main tras cada merge).
+# Los nombres de los jobs son los checks que exige la regla de protect-main.yml:
+# si se cambian aquí, hay que cambiarlos allí.
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    name: fmt, clippy y tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain estable
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+      - name: libsqlite3 (el ORM la carga con dlopen)
+        run: sudo apt-get install -y --no-install-recommends libsqlite3-0
+      - name: Formato
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --release
+      - name: Documentación
+        run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  msrv:
+    name: MSRV 1.75
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain 1.75
+        run: rustup toolchain install 1.75 --profile minimal
+      - name: Compilar con 1.75
+        run: cargo +1.75 build --all-targets

@@ -1,0 +1,217 @@
+# Arquitectura de wsbuilder
+
+Mapa del código: qué hay en cada módulo y las decisiones de diseño que
+conviene conocer antes de cambiarlo.
+
+## Principio
+
+**Cero dependencias.** `[dependencies]` en `Cargo.toml` está vacío: solo se
+usa `std` (y la libc del sistema vía `extern "C"` para `signal`, `mmap` y,
+en `mdns.rs`, `SO_REUSEPORT`, `IP_MULTICAST_IF`, `getifaddrs` y
+`gethostname`; `libsqlite3` se carga con `dlopen`). Los límites por defecto,
+los mensajes de error y los formatos JSON/NDJSON forman parte de la API.
+
+## Estructura
+
+```text
+src/lib.rs        reexportaciones y tabla de modulos
+src/main.rs       CLI y app demo (parser de argumentos propio)
+src/app.rs        App, WsRoute, dispatch, CORS, docs, cookies de afinidad
+src/router.rs     Route, Router, Pattern ({id:int}, {x:path}) con backtracking
+src/http.rs       Headers, Request, Response, Body, IntoResponse, query, cookies
+src/http1.rs      Reader con buffer, parser HTTP/1.x, chunked, write_response
+src/server.rs     Server, ServerConfig, StopHandle, senales, upgrade a WebSocket
+src/workers.rs    ThreadPool (conexiones) y RoutePool (workers por vista)
+src/ws.rs         WebSocket RFC 6455, WsSender, origenes, handshake
+src/security.rs   Network (CIDR), AclRule (glob), SecurityPolicy
+src/metrics.rs    AppMetrics, snapshot JSON, stream NDJSON
+src/cache.rs      MemoryCache (KV) y ViewCache (respuestas)
+src/tasks.rs      TaskManager, TaskHandle, TaskContext
+src/logs.rs       Logger NDJSON y consola
+src/json.rs       Json, parser, serializador, macros obj!/arr!
+src/cbor.rs       Cbor (RFC 8949), to_vec/from_slice, macros cbor_map!/cbor_array!
+src/client.rs     HttpClient HTTP/1.1 con pool keep-alive, Url, Connector, tls_connector (https)
+src/rpc.rs        Codec, RpcError, rpc_endpoint (App::rpc), RpcClient, CallError
+src/proxy.rs      ProxyI, ProxyRule, ProxyTarget, Balance, MetricsBucket, dashboard
+src/access.rs     EndpointGuard (redes privadas, token, streams) y stream_query
+src/dns.rs        LocalDNSServer UDP, mensajes DNS, encoders de RDATA, upstreams, query()
+src/mdns.rs       LocalMDNSServer, discover_mdns_services, MDNSService, FFI sys (Linux)
+src/hpack.rs      HPACK (RFC 7541): Huffman, tabla dinamica, Encoder/Decoder
+src/http2.rs      HTTP/2 h2c: marcos, settings, control de flujo, serve_connection
+src/regex.rs      Regex propia en tiempo lineal (search, (?i), clases, {m,n})
+src/crypto.rs     sha1, sha256, hmac_sha256, base64, hex, uuid4, random_bytes
+src/hash.rs       SHA-256/384/512, Hmac, HKDF, hkdf_expand_label (TLS 1.3)
+src/aead.rs       AES-GCM (AES-NI + PCLMUL o software), ChaCha20-Poly1305
+src/bignum.rs     enteros grandes, Montgomery generico (RSA, setup de curvas)
+src/ec.rs         P-256/P-384 (aritmetica fija 4/6 limbs, tablas de G), X25519, Ed25519
+src/rsa.rs        RSA PKCS#1 v1.5 y PSS, CRT, generacion de claves
+src/asn1.rs       DER estricto (lector/escritor), OID, tiempos, PEM
+src/x509.rs       Certificate, PrivateKey, PublicKey, issue_certificate, CertificateTrust
+src/tls.rs        TLS 1.3: ServerHandshake/ClientHandshake por mensajes, TlsStream, accept/connect
+src/conn.rs       Conn (TCP o TLS) para el servidor y WebSocket
+src/pki.rs        CertificateAuthority, TlsMaterial, CertificateManager (TlsProvider)
+src/sha3.rs       SHA3-256/512, SHAKE128/256 (Keccak con XOF de varias llamadas)
+src/mlkem.rs      ML-KEM-512/768/1024 (FIPS 203), rechazo implicito sin ramas
+src/mldsa.rs      ML-DSA-44/65/87 (FIPS 204): pura con contexto, interna y external-mu
+src/pqc.rs        claves WSPQ, KEM hibrido X25519+ML-KEM, seal/open_sealed, sign/verify, status
+src/tokens.rs     tokens wspq1 firmados con ML-DSA, TokenAuthority (protect -> 401/403)
+src/quic/         QUIC: varint, crypto (claves, HP, Retry), packet, frames, recovery (NewReno/PTO),
+                  address (tokens, antiamplificacion, PATH_CHALLENGE), connection (QuicConnection, QuicSender)
+src/qpack.rs      QPACK (RFC 9204): tabla estatica de 99, tabla dinamica, field sections
+src/http3.rs      marcos HTTP/3, SETTINGS, RequestStream, build_request, respuestas
+src/http3_server.rs Http3Server (UDP), Http3WebSocketStream (RFC 9220), alt_svc_header
+src/http3_client.rs Http3Client (sesion por conexion con hilo de E/S), Http3Response
+src/sqlite.rs     enlace con libsqlite3 por dlopen: Connection, Value, Row, Rows, DbError, params!
+src/orm.rs        Database (cerrojo reentrante, SAVEPOINT), replicas, Field/Schema, Model + model!, QuerySet
+src/timeutil.rs   now_unix, iso_utc, http_date
+src/pyrandom.rs   PyRandom (MT19937 con semilla entera): random, uniform, gauss, shuffle, choices
+src/unicode.rs    categorias, NFC/NFD/NFKC/NFKD, casefold, lower/upper, espacios, py_repr
+src/unicode_tables.rs  tablas de Unicode 15.1 (generadas, no editar a mano)
+src/blake2.rs     BLAKE2b con digest_size 1..64 y clave
+src/weights.rs    dtypes, f16/bf16, decuantizacion ggml (Q4_0..Q8_K) -> TensorArray; lectores
+                  SafetensorsReader, ShardedSafetensors y GGUFReader (mmap por libc), open_weights
+src/bpe.rs        BPETokenizer (tokenizer.json, GGUF gpt2), pre-tokenizadores a mano, chat Qwen3,
+                  Utf8StreamDecoder (decodificador UTF-8 incremental)
+src/spm.rs        SentencePieceTokenizer (GGUF llama), orden de fusion de llama.cpp
+src/ia_lm.rs      ByteLanguageModel, sample_token, NativeBackend, submit_lm_training_task
+src/accel.rs      Matrix (F32/F64/F16/BF16/ggml por partes, mmap), Accel (Native/Reference, pool de hilos,
+                  fast int8), kernels con orden de sumas fijo (mismos bits con cualquier numero de hilos)
+src/graph.rs      read_graph_spec, GraphTokenizer, TensorStore, compilador de ops (fusiones), GraphCache,
+                  plantillas de chat, GraphModel (prefill por lotes, stream), GraphStream, GraphBackend
+src/graph_convert.rs ARCHITECTURES, build_graph desde metadatos GGUF, convert_to_graph, GGUFWeights
+                  (mmap + precarga con sendfile), open_gguf, graph_tensors
+src/models.rs     import_weights, import_gguf, import_model, Model (save atomico, graph, chat, import_weights)
+src/llm.rs        default_model_root, detect_model_format, download_file (HTTPS, Range, sha256, sin token
+                  entre hosts), ModelStore, LanguageModel + LlmBackend, OpenAICompatibleBackend, install_llm
+src/ndjson_model.rs ModelReader (indice, lectura por filas) y ModelWriter (atomico), formato wsbuilder-model
+src/ia.rs         estadistica (py_sum, AS241), DataSet, DenseLayer, NeuralNetwork, submit_training_task
+src/predicts.rs   Predictor (QR pivoteado), transpose/matmul/matvec/matinv
+src/ia_text.rs    ByteTokenizer, HashingTextVectorizer
+src/ia_audio.rs   WAV PCM, audio_features, fsum
+tests/server.rs   integracion sobre TCP real (HTTP y WebSocket a mano)
+tests/rpc.rs      RPC de punta a punta con RpcClient
+tests/proxy.rs    edge ProxyI delante de upstreams reales y sockets crudos
+tests/dns.rs      DNS por UDP real: upstream lento/falsificado, saturacion, ataques
+tests/mdns.rs     mDNS multicast real entre responders del mismo host
+tests/http2.rs    h2c con cliente de marcos a mano: flujo, limites, Rapid Reset
+tests/tls.rs      HTTPS de punta a punta: HTTP/1.1, h2 por ALPN, wss, mTLS, rotacion, PQ
+tests/http3.rs    HTTP/3 sobre UDP real: cliente propio, streaming, 413, Retry, RPC, WebSocket a mano
+tests/orm.rs      base en disco con WAL, replicas, transacciones concurrentes
+tests/ia.rs       entrenamiento en tarea con cancelacion; redes, estadistica, texto, audio y modelos NDJSON
+                  bit a bit contra tests/data/ia
+tests/weights.rs  GGUF, safetensors y shards contra tests/data/weights
+tests/bpe.rs      pre-tokenizadores, encode/decode, errores y chat contra tests/data/bpe
+tests/spm.rs      SentencePiece contra tests/data/spm
+tests/ia_lm.rs    pesos, generacion y NDJSON bit a bit contra tests/data/ia_lm
+tests/accel.rs    kernels nativo, fast y de referencia bit a bit contra tests/data/accel
+tests/llm.rs      hub HTTP local (descargas, redirecciones, Range), almacen, backend OpenAI falso, rutas
+tests/pqc.rs      ML-KEM y ML-DSA contra vectores ACVP del NIST (tests/data/; MLKEM_ACVP y
+                  MLDSA_ACVP=juego completo) y claves/tokens/sellos guardados (pqc_vectors.txt)
+tests/data/       datos de referencia de las pruebas (no van en el paquete de crates.io)
+examples/         hello (API), chat (difusion WS), bench (carga), rpc (servicio/cliente), proxy (edge),
+                  dns (servidor + bench), mdns (publish/discover/resolve), h2bench (carga h2c/h2 TLS),
+                  https (servidor TLS con CA local), http3 (h3 + h1/h2 en el mismo puerto, cliente),
+                  crypto_bench (primitivas)
+.github/workflows ci.yml (fmt, clippy, tests, doc, MSRV 1.75), protect-main.yml, main-guard.yml
+```
+
+## Decisiones estables
+
+- La `App` se configura con `&mut` y se congela con `finalize()` en un
+  `Arc<App>`; el servidor solo ve la app congelada.
+- Los handlers son `Fn(&Request) -> impl IntoResponse + Send + Sync`. Un
+  panic se captura con `catch_unwind` y se responde 500 (JSON en rutas API).
+- La seguridad se evalua con las cabeceras, antes de `100 Continue` y del
+  cuerpo; `dispatch(req, security_checked)` evita contarla dos veces.
+- Un WebSocket libera su hilo del pool y corre en un hilo propio, acotado
+  por `max_ws_connections`.
+- Los endpoints RPC reciben su `Logger` en `finalize()` (`LoggerSlot`),
+  porque se registran antes de `enable_logs`.
+- `HttpClient` es el cliente HTTP saliente comun (RPC y proxy). `https://`
+  usa `tls_connector` con las raices del sistema (cacheadas en `OnceLock`);
+  `with_tls`/`with_connector` lo cambian.
+- TLS: los handshakes son maquinas de estados por mensaje
+  (`ServerHandshake`, `ClientHandshake`) separadas de la E/S de registros
+  (`RecordIo`), para reutilizarlas en QUIC. `TlsStream` tiene mitades de
+  lectura y escritura con su propio `Mutex`, asi que `try_clone` permite leer
+  y escribir desde hilos distintos (HTTP/2, WebSocket).
+- El servidor resuelve `ServerConfig.tls` (o `App.tls`) en cada conexion via
+  `TlsProvider::server_config`; `CertificateManager` cachea la configuracion
+  y solo la reconstruye al rotar.
+- P-256/P-384: la aritmetica caliente usa `Fx` (Montgomery con N fijo en
+  compilacion) y `k*G` usa una tabla de 16 multiplos por nibble (~150 KB por
+  curva, construida en el primer uso). Firmar paso de 1050 a 125 us.
+- Grupos TLS como KEM: el cliente manda `ek` (+ mitad clasica), el servidor
+  encapsula y su key_share es el texto cifrado. X25519MLKEM768 pone ML-KEM
+  delante; los hibridos NIST, ECDH delante (draft-ietf-tls-ecdhe-mlkem). El
+  cliente hibrido ofrece dos claves (hibrida + primera clasica) para no
+  provocar HRR en servidores sin PQ.
+- ML-DSA en X.509 (RFC 9881): `PublicKey::MlDsa(params, pk)` y
+  `PrivateKey::MlDsa(Box<MlDsaPrivateKey>)` con semilla opcional y forma
+  expandida. PKCS#8 se escribe como `[0] IMPLICIT seed` (como OpenSSL 3.5);
+  se leen seed, expandedKey y both (comprobando que coinciden). En TLS, la
+  firma es pura con contexto vacio sobre el contenido de CertificateVerify
+  (0x0904/0x0905/0x0906). `verify` exige que el esquema coincida con los
+  parametros de la clave. `build_manager` crea una CA ML-DSA si las hojas lo son.
+- `pqc.rs`/`tokens.rs` son formato de cable: no cambiar etiquetas
+  (`wsbuilder-pqc-hybrid-kem-v1`, `wsbuilder-pqc-seal-v1`, `wsbuilder-token-v1`)
+  ni ids de algoritmo. Los claims se firman con `canonical_json` (claves
+  ordenadas, sin espacios, no ASCII como `\uXXXX`); `tests/pqc.rs` lo
+  comprueba byte a byte contra `pqc_vectors.txt`.
+  `protect` no muta la peticion: el handler recibe `(&Request, &Json)`.
+- `ProxyI::dispatch` toma `self: &Arc<Self>` (el stream NDJSON necesita
+  poseer el proxy). El reenvio se monta con `App::fallback` o una ruta.
+- Metricas y ProxyI usan `EndpointGuard` (redes privadas por defecto); la
+  app le pasa su `SecurityPolicy` en `finalize()` para resolver la IP real.
+- `LocalDNSServer` se configura con metodos que consumen `self` antes de
+  `start()` (usa `Arc::get_mut`); los registros viven en un `RwLock` y se
+  pueden cambiar en caliente. Los valores son `Json`
+  (`{nombre: {tipo: valor}}`).
+- mDNS: los nombres son etiquetas crudas (`Name`), no texto con puntos,
+  porque las instancias DNS-SD admiten puntos y UTF-8. Las respuestas se
+  envian siempre por multicast (salvo consultas legacy con puerto origen
+  distinto de 5353) para que funcione con varios responders en el mismo
+  host compartiendo el puerto con `SO_REUSEPORT`.
+- HTTP/2 se detecta por el preface en `handle_conn` (mismo puerto que
+  HTTP/1.1). Cada conexion lee marcos en su hilo; los handlers van a hilos
+  propios (tope por conexion y global `max_http2_handler_threads`) que
+  esperan 2 s ociosos antes de terminar para reutilizarse: crear un hilo
+  por peticion costaba x7 de rendimiento. Los cuerpos streaming tienen un
+  hilo productor que espera ventana con un `Condvar`.
+- QUIC: `QuicConnection` es una maquina de estados sin E/S (datagramas
+  entran, datagramas salen). Solo el hilo del socket la toca; los handlers
+  usan un `QuicSender` clonable (cola compartida) y un callback
+  `on_outbound` que despierta al hilo con un datagrama de un socket UDP
+  propio, sin pipes ni FFI. Mismo esquema en el servidor y el cliente.
+- El cliente QUIC no usa session_id heredado (RFC 9001 8.4); el servidor
+  difiere paquetes 1-RTT hasta terminar el handshake y descarta Initials en
+  datagramas de menos de 1200 bytes.
+- ORM: SQLite por `dlopen` (sin enlazarlo), una `Connection` tras un
+  `Mutex` mas un cerrojo reentrante propio que una transaccion retiene
+  entera. Fuera de transacciones SQLite va en
+  autocommit. Los modelos son structs de `model!` (trait `Model`); los
+  errores al componer un `QuerySet` salen al ejecutarlo.
+- IA: los resultados son deterministas bit a bit y las pruebas lo comprueban
+  contra `tests/data`. Sumas con `py_sum` (Neumaier) o `fsum`; `max`/`min`
+  con `py_max`/`py_min` (el primero de los empatados); aleatoriedad con
+  `PyRandom`; floats en JSON con `py_float_repr` (digitos mas cortos, empate
+  al par). Cambiar el orden de una suma cambia los bits: si es a proposito,
+  hay que regenerar los datos de referencia.
+- Tokenizadores: sin crate de regex, cada regex de division es un analizador
+  a mano que reproduce el orden de alternativas y el backtracking; cualquier
+  cambio se valida con `tests/bpe.rs`. El decodificador UTF-8 incremental
+  retiene un `ED A0..BF` truncado al final.
+  `py_float_repr` desempata al par como el dtoa de David Gay (`{:e}` de Rust no).
+- `ThreadPool` cuenta su capacidad (hilos + cola) con un atomico, no con
+  el canal, para no rechazar conexiones por carreras de arranque.
+
+## Comandos
+
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+cargo +1.75 build --all-targets   # version minima soportada
+cargo build --release
+cargo run --release --example bench -- 127.0.0.1:8765 /api/health 32 5
+```

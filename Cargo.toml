@@ -1,0 +1,33 @@
+[package]
+name = "wsbuilder"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Framework web en Rust sin dependencias: HTTP/1.1, HTTP/2, HTTP/3, WebSocket, TLS 1.3 poscuantico, ORM SQLite y LLM locales."
+license = "MIT"
+readme = "README.md"
+# Los datos de referencia de las pruebas (~6 MB) y la CI no van en el paquete.
+exclude = ["tests/data/", ".github/"]
+repository = "https://github.com/jorgelsc-dev/wsbuilder"
+keywords = ["http", "websocket", "framework", "server", "zero-dependency"]
+categories = ["network-programming", "web-programming::http-server", "web-programming::websocket"]
+
+# Sin dependencias: todo (JSON, SHA-1, SHA-256, HMAC, base64, HTTP/1.1,
+# WebSocket, pool de hilos, cache, seguridad, metricas) esta escrito a mano
+# sobre la biblioteca estandar de Rust.
+[dependencies]
+
+[lib]
+name = "wsbuilder"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wsbuilder"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"   # los panics de un handler se convierten en 500, no tumban el servidor
+strip = true

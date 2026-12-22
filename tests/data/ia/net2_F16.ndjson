@@ -1,0 +1,5 @@
+{"format":"wsbuilder-model","version":1,"architecture":"wsbuilder.dense","name":"case2","metadata":{"loss":"binary_cross_entropy","task":"classification","learning_rate":0.8,"classification_threshold":0.5,"layer_count":2,"activations":["tanh","sigmoid"],"class_labels":["yes","no"]},"tensor_count":4}
+{"tensor":"blk.0.weight","shape":[6,3],"dtype":"F16","data":[-0.6689453125,-0.40380859375,-0.3369140625,2.65625,2.63671875,0.0673828125,0.415771484375,1.4267578125,-0.76220703125,-1.8056640625,-1.359375,0.30908203125,2.927734375,2.8125,0.39599609375,-1.3994140625,-1.130859375,0.2425537109375]}
+{"tensor":"blk.0.bias","shape":[6],"dtype":"F16","data":[-0.204345703125,-0.1136474609375,0.1663818359375,0.01556396484375,-0.03436279296875,-0.06634521484375]}
+{"tensor":"blk.1.weight","shape":[1,6],"dtype":"F16","data":[-0.544921875,2.525390625,1.4638671875,-1.755859375,2.779296875,-1.1552734375]}
+{"tensor":"blk.1.bias","shape":[1],"dtype":"F16","data":[-0.198486328125]}

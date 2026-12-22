@@ -1,0 +1,82 @@
+# Aplica (o actualiza) la regla "Proteger main": a main solo se llega por PR.
+#
+# - Sin push directo: todo cambio entra por un pull request.
+# - El PR debe pasar los checks de ci.yml y estar al día con main.
+# - Las conversaciones de revisión deben estar resueltas.
+# - Sin force-push ni borrado de la rama.
+# - Nadie puede saltarse la regla (bypass_actors vacío).
+#
+# GITHUB_TOKEN no puede administrar reglas, así que hace falta el secreto
+# ADMIN_TOKEN: un token fine-grained con acceso a este repositorio y el
+# permiso "Administration: Read and write". Se ejecuta a mano (Actions >
+# Proteger main > Run workflow) y cada vez que este fichero cambia en main.
+name: Proteger main
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/protect-main.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  ruleset:
+    name: Regla de protección de main
+    runs-on: ubuntu-latest
+    steps:
+      - name: Crear o actualizar la regla
+        env:
+          GH_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "::error::Falta el secreto ADMIN_TOKEN (token fine-grained con Administration: Read and write)."
+            exit 1
+          fi
+          cat > ruleset.json <<'JSON'
+          {
+            "name": "Proteger main",
+            "target": "branch",
+            "enforcement": "active",
+            "bypass_actors": [],
+            "conditions": {"ref_name": {"include": ["refs/heads/main"], "exclude": []}},
+            "rules": [
+              {"type": "deletion"},
+              {"type": "non_fast_forward"},
+              {"type": "pull_request", "parameters": {
+                "required_approving_review_count": 0,
+                "dismiss_stale_reviews_on_push": true,
+                "require_code_owner_review": false,
+                "require_last_push_approval": false,
+                "required_review_thread_resolution": true
+              }},
+              {"type": "required_status_checks", "parameters": {
+                "strict_required_status_checks_policy": true,
+                "required_status_checks": [
+                  {"context": "fmt, clippy y tests"},
+                  {"context": "MSRV 1.75"}
+                ]
+              }}
+            ]
+          }
+          JSON
+          id=$(gh api "repos/${REPO}/rulesets" --jq '.[] | select(.name == "Proteger main") | .id' | head -n1)
+          if [ -n "${id}" ]; then
+            gh api -X PUT "repos/${REPO}/rulesets/${id}" --input ruleset.json --jq '"Regla actualizada: " + (.id | tostring)'
+          else
+            gh api -X POST "repos/${REPO}/rulesets" --input ruleset.json --jq '"Regla creada: " + (.id | tostring)'
+          fi
+
+      - name: Comprobar la regla
+        env:
+          GH_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${REPO}/rules/branches/main" --jq '.[].type' | sort | tee rules.txt
+          for rule in deletion non_fast_forward pull_request required_status_checks; do
+            grep -qx "${rule}" rules.txt || { echo "::error::Falta la regla ${rule} en main"; exit 1; }
+          done
