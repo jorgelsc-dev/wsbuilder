@@ -124,6 +124,7 @@ jobs:
         run: cargo llvm-cov --release --no-report
       - name: Informes (lcov y HTML)
         run: |
+          mkdir -p target/llvm-cov
           cargo llvm-cov report --release --ignore-filename-regex '(^|/)(tests|examples)/' \
             --lcov --output-path target/llvm-cov/lcov.info
           cargo llvm-cov report --release --ignore-filename-regex '(^|/)(tests|examples)/' --html
