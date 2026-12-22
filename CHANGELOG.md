@@ -7,9 +7,11 @@ y el proyecto usa [Versionado Semántico](https://semver.org/lang/es/). Mientras
 la versión sea 0.x, una versión menor (0.Y.0) puede incluir cambios
 incompatibles en la API.
 
-## [Unreleased]
+Desde la 0.1.0, las notas de cada versión se generan a partir de los títulos de
+los PR fusionados y se publican en
+[GitHub Releases](https://github.com/jorgelsc-dev/wsbuilder/releases).
 
-## [0.1.0] - Sin publicar
+## [0.1.0]
 
 Primera versión pública. Framework web en Rust sin dependencias: todo está
 escrito sobre `std` (y la libc del sistema por `extern "C"`).
@@ -55,5 +57,4 @@ escrito sobre `std` (y la libc del sistema por `extern "C"`).
   API compatible con OpenAI (`/v1/chat/completions`).
 - **CLI** `wsbuilder` con app de demostración, métricas y documentación.
 
-[Unreleased]: https://github.com/jorgelsc-dev/wsbuilder/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/jorgelsc-dev/wsbuilder/releases/tag/v0.1.0

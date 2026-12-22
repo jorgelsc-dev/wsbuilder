@@ -1,5 +1,7 @@
 [package]
 name = "wsbuilder"
+# Versión base. La versión publicada la calcula release.yml desde los tags v* y
+# los títulos de los PR (ver CONTRIBUTING.md); subir esta cifra fuerza un salto.
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.75"

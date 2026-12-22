@@ -113,7 +113,8 @@ examples/         hello (API), chat (difusion WS), bench (carga), rpc (servicio/
                   https (servidor TLS con CA local), http3 (h3 + h1/h2 en el mismo puerto, cliente),
                   crypto_bench (primitivas)
 .github/workflows ci.yml (solo Linux: fmt, clippy, tests, doc, MSRV 1.75, cobertura, publish --dry-run),
-                  release.yml (tag vX.Y.Z: binarios musl, attestations, GitHub Release, crates.io),
+                  release.yml (boton manual: version por Conventional Commits, borrador de release
+                  con binarios musl y attestations; al publicarlo, crates.io), scripts/release_plan.py,
                   scorecard.yml (OpenSSF), audit.yml (cargo audit semanal),
                   benchmarks.yml (crypto_bench y bench en el job summary; manual y semanal)
 .github/          dependabot.yml, CODEOWNERS, ISSUE_TEMPLATE/, pull_request_template.md
@@ -220,8 +221,16 @@ SECURITY.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, CHANGELOG.md (Keep a Changelog
 - Los ejemplos `rust` del README se compilan como doctests
   (`ReadmeDoctests` en `lib.rs`, solo con `cfg(doctest)`); los fragmentos van
   como `rust,ignore`.
-- Publicar: actualizar la seccion de CHANGELOG.md y empujar el tag `vX.Y.Z`
-  igual a la version de Cargo.toml; `release.yml` hace el resto.
+- Versiones: no se guardan en el repo. `release_plan.py` calcula la siguiente
+  desde el ultimo tag `v*` y los titulos de los PR que tocan lo distribuido
+  (fix/otros -> parche, feat -> menor, `!` -> menor en 0.x y mayor desde 1.0;
+  la `version` de Cargo.toml manda si es mayor) y la escribe en
+  Cargo.toml/Cargo.lock solo dentro de los jobs. Publicar: Actions -> Release ->
+  Run workflow en main, modo `borrador` (`simular` por defecto), y despues
+  "Publish release" en el borrador: el tag lo crea el admin (el ruleset "Crear
+  tags (solo admin)" no admite bypass para GitHub Actions en repos personales)
+  y el evento `release: published` publica en crates.io (environment
+  `crates-io`, solo tags v*).
 
 ## Comandos
 

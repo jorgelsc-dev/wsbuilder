@@ -26,5 +26,5 @@ fusionar por squash se convierte en el mensaje del commit.
 - [ ] `cargo +1.75 build --all-targets`
 - [ ] Sin dependencias nuevas: `[dependencies]` sigue vacío
 - [ ] Pruebas para la ruta de éxito y la de error
-- [ ] Entrada en `[Unreleased]` del CHANGELOG si afecta a usuarios
+- [ ] Título en Conventional Commits: decide la siguiente versión (`fix` → parche, `feat` → menor, `!` → incompatible)
 - [ ] Si cambian `tests/data`, el PR explica por qué
