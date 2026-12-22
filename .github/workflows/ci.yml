@@ -71,6 +71,47 @@ jobs:
       - name: Compilar con 1.75
         run: cargo +1.75 build --all-targets
 
+  wycheproof:
+    name: vectores Wycheproof
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Vectores de C2SP/wycheproof fijados por commit; crypto.yml prueba
+      # cada semana la última versión.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: C2SP/wycheproof
+          ref: cb2308fa39a7451e03405ef4796d62dc9924d82d # main, 2026-12-14
+          path: wycheproof
+          persist-credentials: false
+          sparse-checkout: testvectors_v1
+      - name: Toolchain estable
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Vectores Wycheproof
+        env:
+          WYCHEPROOF_DIR: ${{ github.workspace }}/wycheproof/testvectors_v1
+          WYCHEPROOF_REQUIRED: "1"
+        run: |
+          set -o pipefail
+          cargo test --release --test wycheproof -- --nocapture --test-threads 1 2>&1 | tee "${RUNNER_TEMP}/wycheproof.txt"
+      - name: Resumen
+        if: always()
+        run: |
+          {
+            echo "## Vectores Wycheproof"
+            echo
+            echo '```text'
+            grep -E 'casos|FALLO|omitido' "${RUNNER_TEMP}/wycheproof.txt" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   coverage:
     name: cobertura
     runs-on: ubuntu-latest

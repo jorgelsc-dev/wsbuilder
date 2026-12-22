@@ -22,8 +22,11 @@ P-256/P-384, X25519, Ed25519, RSA, ML-KEM (FIPS 203), ML-DSA (FIPS 204), ASN.1,
 X.509 y TLS 1.3.
 
 **Ninguna de estas implementaciones ha sido auditada por terceros.** Se prueban
-contra los vectores publicados (NIST ACVP, RFC) y con pruebas de integración,
-pero eso no sustituye a una auditoría independiente: no hay garantías de tiempo
+contra los vectores publicados (NIST ACVP, RFC), contra los ~13.000 casos de
+[Wycheproof](https://github.com/C2SP/wycheproof) en cada PR
+(`tests/wycheproof.rs`: AEAD, HMAC, HKDF, X25519, Ed25519, ECDSA, ECDH, RSA,
+ML-KEM y ML-DSA), con pruebas de propiedades (`tests/crypto_props.rs`) y con
+pruebas de integración, pero eso no sustituye a una auditoría independiente: no hay garantías de tiempo
 constante en todas las plataformas ni de resistencia a canales laterales. Si tu
 caso de uso exige criptografía certificada o auditada, termina TLS en un
 componente auditado delante de wsbuilder.

@@ -107,12 +107,16 @@ tests/accel.rs    kernels nativo, fast y de referencia bit a bit contra tests/da
 tests/llm.rs      hub HTTP local (descargas, redirecciones, Range), almacen, backend OpenAI falso, rutas
 tests/pqc.rs      ML-KEM y ML-DSA contra vectores ACVP del NIST (tests/data/; MLKEM_ACVP y
                   MLDSA_ACVP=juego completo) y claves/tokens/sellos guardados (pqc_vectors.txt)
+tests/wycheproof.rs vectores de C2SP/wycheproof (AEAD, HMAC/HKDF, X25519/Ed25519, ECDSA/ECDH,
+                  RSA, ML-KEM, ML-DSA); solo con WYCHEPROOF_DIR (la CI clona un commit fijo)
+tests/crypto_props.rs propiedades con PRNG fijo: ida y vuelta, bits alterados, API incremental
 tests/data/       datos de referencia de las pruebas (no van en el paquete de crates.io)
 examples/         hello (API), chat (difusion WS), bench (carga), rpc (servicio/cliente), proxy (edge),
                   dns (servidor + bench), mdns (publish/discover/resolve), h2bench (carga h2c/h2 TLS),
                   https (servidor TLS con CA local), http3 (h3 + h1/h2 en el mismo puerto, cliente),
                   crypto_bench (primitivas)
-.github/workflows ci.yml (solo Linux: fmt, clippy, tests, doc, MSRV 1.75, cobertura, publish --dry-run),
+.github/workflows ci.yml (solo Linux: fmt, clippy, tests, doc, MSRV 1.75, Wycheproof, cobertura,
+                  publish --dry-run), crypto.yml (Wycheproof en su ultima version, semanal),
                   release.yml (boton manual: version por Conventional Commits, borrador de release
                   con binarios musl y attestations; al publicarlo, crates.io), scripts/release_plan.py,
                   scorecard.yml (OpenSSF), audit.yml (cargo audit semanal),
