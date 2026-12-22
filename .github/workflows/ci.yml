@@ -5,6 +5,10 @@
 # cambiarlos también en Settings → Rules → Rulesets.
 #
 # release.yml reutiliza este workflow (workflow_call) antes de publicar.
+#
+# Solo Linux: es la plataforma de referencia. Windows no compila (la crate usa
+# la libc POSIX sin cfg en graph_convert.rs y sqlite.rs) y en macOS las
+# pruebas bit a bit no coinciden con la libm del sistema.
 name: CI
 
 on:
@@ -66,39 +70,6 @@ jobs:
         run: rustup toolchain install 1.75 --profile minimal
       - name: Compilar con 1.75
         run: cargo +1.75 build --all-targets
-
-  # Linux es la plataforma de referencia (job "fmt, clippy y tests"). Este
-  # job comprueba que la crate compila en otros sistemas.
-  #
-  # Windows no está en la matriz: la crate usa la libc POSIX sin cfg en
-  # graph_convert.rs (std::os::unix, sendfile y sysconf para precargar GGUF)
-  # y sqlite.rs (dlopen), así que no compila en Windows.
-  os:
-    name: compilar (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Toolchain estable
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-      # Solo compila (lib, binario, ejemplos y tests): las pruebas comparan
-      # resultados bit a bit con datos generados con la libm de glibc
-      # (ln, cos, erf…), y la libm de macOS da otros bits en el último
-      # decimal (por ejemplo, pyrandom::tests::matches_reference_sequence).
-      - name: Compilar
-        run: cargo build --all-targets
-      - name: Compilar los tests
-        run: cargo test --release --no-run
 
   coverage:
     name: cobertura

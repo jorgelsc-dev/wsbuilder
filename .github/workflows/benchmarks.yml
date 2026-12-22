@@ -1,0 +1,109 @@
+# Benchmarks orientativos: primitivas criptográficas (examples/crypto_bench) y
+# carga HTTP/1.1 keep-alive contra la app de demo (examples/bench). Los
+# resultados van al job summary y como artefacto.
+#
+# Los runners de GitHub son máquinas compartidas: las cifras varían entre
+# ejecuciones y sirven para ver tendencias, no como medida absoluta. El
+# cliente y el servidor comparten la misma máquina.
+name: Benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      connections:
+        description: Conexiones keep-alive de examples/bench
+        default: "32"
+        required: true
+      seconds:
+        description: Segundos de carga
+        default: "10"
+        required: true
+  schedule:
+    - cron: "17 6 * * 1"
+  pull_request:
+    branches: [main]
+    paths: [.github/workflows/benchmarks.yml]
+
+permissions: {}
+
+concurrency:
+  group: benchmarks-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bench:
+    name: benchmarks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CONNECTIONS: ${{ inputs.connections || '32' }}
+      SECONDS_RUN: ${{ inputs.seconds || '10' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain estable
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Validar parámetros
+        run: |
+          [[ "${CONNECTIONS}" =~ ^[0-9]+$ ]] && [ "${CONNECTIONS}" -ge 1 ] && [ "${CONNECTIONS}" -le 512 ] \
+            || { echo "::error::connections debe estar entre 1 y 512"; exit 1; }
+          [[ "${SECONDS_RUN}" =~ ^[0-9]+$ ]] && [ "${SECONDS_RUN}" -ge 1 ] && [ "${SECONDS_RUN}" -le 120 ] \
+            || { echo "::error::seconds debe estar entre 1 y 120"; exit 1; }
+      - name: Compilar (release)
+        run: cargo build --release --locked --bin wsbuilder --example bench --example crypto_bench
+      - name: Máquina
+        run: |
+          mkdir -p bench
+          {
+            echo "## Benchmarks de \`${GITHUB_SHA::7}\`"
+            echo
+            echo "- CPU: $(lscpu | sed -n 's/^Model name: *//p'), $(nproc) hilos"
+            echo "- rustc: $(rustc --version)"
+            echo "- Runner compartido: las cifras son orientativas."
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Primitivas criptográficas
+        run: |
+          ./target/release/examples/crypto_bench | tee bench/crypto.txt
+          {
+            echo "### Criptografía (examples/crypto_bench)"
+            echo
+            echo '```text'
+            cat bench/crypto.txt
+            echo '```'
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Carga HTTP/1.1 (GET /api/health)
+        run: |
+          set -euo pipefail
+          ./target/release/wsbuilder --host 127.0.0.1 --port 8765 > bench/server.log 2>&1 &
+          server=$!
+          trap 'kill "${server}" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 100); do
+            curl -sf http://127.0.0.1:8765/api/health > /dev/null && break
+            sleep 0.1
+          done
+          curl -sf http://127.0.0.1:8765/api/health > /dev/null
+          ./target/release/examples/bench 127.0.0.1:8765 /api/health "${CONNECTIONS}" "${SECONDS_RUN}" \
+            | tee bench/http.json
+          jq -e '.errors == 0' bench/http.json > /dev/null || echo "::warning::bench reportó errores"
+          jq -r '
+            "### HTTP/1.1 keep-alive (examples/bench)\n",
+            "| Conexiones | Segundos | Peticiones/s | p50 | p99 | máx | Errores |",
+            "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| \(.connections) | \(.seconds) | \(.rps) | \(.p50_ms) ms | \(.p99_ms) ms | \(.max_ms) ms | \(.errors) |"
+          ' bench/http.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: benchmarks
+          path: bench/
+          retention-days: 90
