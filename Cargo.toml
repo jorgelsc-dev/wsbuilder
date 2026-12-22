@@ -9,13 +9,27 @@ readme = "README.md"
 # Los datos de referencia de las pruebas (~6 MB) y la CI no van en el paquete.
 exclude = ["tests/data/", ".github/"]
 repository = "https://github.com/jorgelsc-dev/wsbuilder"
-keywords = ["http", "websocket", "framework", "server", "zero-dependency"]
-categories = ["network-programming", "web-programming::http-server", "web-programming::websocket"]
+homepage = "https://docs.rs/wsbuilder"
+documentation = "https://docs.rs/wsbuilder"
+keywords = ["web-framework", "http", "websocket", "http3", "zero-dependency"]
+categories = [
+    "network-programming",
+    "web-programming::http-server",
+    "web-programming::websocket",
+    "cryptography",
+]
 
 # Sin dependencias: todo (JSON, SHA-1, SHA-256, HMAC, base64, HTTP/1.1,
 # WebSocket, pool de hilos, cache, seguridad, metricas) esta escrito a mano
 # sobre la biblioteca estandar de Rust.
 [dependencies]
+
+# docs.rs compila por defecto para varios sistemas; la crate usa la libc de
+# Linux (mmap, sendfile, getifaddrs), así que basta con la documentación de
+# Linux x86_64. No hay features, así que all-features y --cfg docsrs no
+# aportan nada.
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
 
 [lib]
 name = "wsbuilder"

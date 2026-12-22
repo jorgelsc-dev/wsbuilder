@@ -1,0 +1,32 @@
+# Auditoría semanal contra la base de datos de avisos de RustSec. Hoy no hay
+# dependencias, pero el job sigue la crate por si algún día las tiene.
+name: Auditoría
+
+on:
+  schedule:
+    - cron: "41 5 * * 1"
+  push:
+    branches: [main]
+    paths: [Cargo.toml, Cargo.lock]
+  pull_request:
+    paths: [Cargo.toml, Cargo.lock]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: cargo-audit
+      - name: cargo audit
+        run: cargo audit --deny warnings

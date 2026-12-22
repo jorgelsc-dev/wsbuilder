@@ -1,0 +1,73 @@
+name: Reporte de error
+description: Algo no funciona como dice la documentación.
+title: "fix: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Gracias por reportarlo. **Si es una vulnerabilidad, no sigas aquí**:
+        usa el [reporte privado](https://github.com/jorgelsc-dev/wsbuilder/security/advisories/new).
+  - type: input
+    id: version
+    attributes:
+      label: Versión de wsbuilder
+      description: Versión de crates.io o commit (`git rev-parse --short HEAD`).
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Área
+      options:
+        - App, rutas y HTTP/1.1
+        - HTTP/2 o HPACK
+        - HTTP/3, QUIC o QPACK
+        - WebSocket
+        - TLS, PKI o criptografía poscuántica
+        - RPC o CBOR
+        - Proxy inverso (ProxyI)
+        - DNS o mDNS
+        - ORM o SQLite
+        - IA, tokenizadores o LLM
+        - Métricas, logs, caché, tareas o seguridad
+        - CLI o demo
+        - Documentación
+        - Otra
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: Qué pasa
+      description: Comportamiento observado, con el mensaje de error o el panic completos.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Qué esperabas
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Cómo reproducirlo
+      description: Código mínimo, petición (`curl`, …) o pasos exactos.
+      render: rust
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Entorno
+      description: Sistema operativo y arquitectura, y salida de `rustc --version`.
+      placeholder: "Ubuntu 24.04 x86_64, rustc 1.83.0"
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Información adicional
+      description: Logs, capturas o cualquier otro contexto.

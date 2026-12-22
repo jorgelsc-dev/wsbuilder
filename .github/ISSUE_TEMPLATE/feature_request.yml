@@ -1,0 +1,41 @@
+name: Propuesta de mejora
+description: Una funcionalidad o un cambio concreto. Para ideas abiertas, usa Discussions.
+title: "feat: "
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problema que resuelve
+      description: Qué necesitas hacer hoy y por qué no puedes (o cuesta).
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Propuesta
+      description: Cómo te gustaría que funcionara. Un esbozo de la API ayuda.
+      render: rust
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternativas consideradas
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Restricciones del proyecto
+      options:
+        - label: La propuesta puede implementarse sin dependencias nuevas (solo `std`).
+          required: true
+        - label: Es compatible con la MSRV 1.75.
+          required: false
+  - type: dropdown
+    id: contribute
+    attributes:
+      label: ¿Quieres implementarla tú?
+      options:
+        - Sí, puedo abrir un PR
+        - Puedo ayudar a probarla
+        - No

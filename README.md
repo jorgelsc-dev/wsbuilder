@@ -1,10 +1,50 @@
 # wsbuilder
 
+[![CI](https://github.com/jorgelsc-dev/wsbuilder/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jorgelsc-dev/wsbuilder/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/wsbuilder.svg)](https://crates.io/crates/wsbuilder)
+[![docs.rs](https://img.shields.io/docsrs/wsbuilder)](https://docs.rs/wsbuilder)
+[![Licencia MIT](https://img.shields.io/badge/licencia-MIT-blue.svg)](LICENSE)
+[![MSRV 1.75](https://img.shields.io/badge/MSRV-1.75-orange.svg)](https://blog.rust-lang.org/2023/12/28/Rust-1.75.0.html)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/jorgelsc-dev/wsbuilder/badge)](https://scorecard.dev/viewer/?uri=github.com/jorgelsc-dev/wsbuilder)
+[![Zero dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](Cargo.toml)
+
+<!--
+Los bloques `rust,ignore` son fragmentos: usan `app` u otras variables del
+"Inicio rápido" y el operador `?`, así que no compilan solos como doctest.
+El bloque `rust,no_run` sí se compila (src/lib.rs, ReadmeDoctests) y no se
+ejecuta porque abre un socket.
+-->
+
 Framework web en **Rust** pequeño y modular, **sin ninguna dependencia**.
 No usa crates: JSON, criptografía, TLS 1.3, HTTP/1.1, HTTP/2, HTTP/3, el
 protocolo WebSocket, los pools de hilos, la caché, la seguridad, el ORM y los
 modelos de lenguaje están escritos desde cero sobre la biblioteca estándar
 de Rust.
+
+> **Estado: 0.x.** La API puede cambiar entre versiones menores hasta la 1.0;
+> los cambios se anotan en el [CHANGELOG](CHANGELOG.md). La criptografía es
+> propia y no está auditada por terceros (ver [SECURITY.md](SECURITY.md)).
+
+## Instalación
+
+Desde crates.io:
+
+```bash
+cargo add wsbuilder
+```
+
+O desde el repositorio, en `Cargo.toml`:
+
+```toml
+[dependencies]
+wsbuilder = { git = "https://github.com/jorgelsc-dev/wsbuilder" }
+```
+
+Requiere Rust 1.75 o posterior. La crate no tiene features de Cargo: todos los
+módulos se compilan siempre y no arrastran dependencias. Linux es la
+plataforma de referencia (algunos módulos usan `mmap`, `sendfile` y
+`getifaddrs` de la libc), y el ORM necesita `libsqlite3` instalada en el
+sistema, que se carga con `dlopen` al abrir la primera base.
 
 ## Rendimiento
 
@@ -26,7 +66,7 @@ Medido en una máquina de 4 núcleos, 32 conexiones keep-alive, `GET /api/health
 wsbuilder = { git = "https://github.com/jorgelsc-dev/wsbuilder" }
 ```
 
-```rust
+```rust,no_run
 use wsbuilder::{obj, App, Request, Response};
 
 fn main() -> std::io::Result<()> {
@@ -96,7 +136,7 @@ cargo run --release --example bench -- 127.0.0.1:8765 /api/health 32 5   # carga
 
 ## Proxy inverso (ProxyI)
 
-```rust
+```rust,ignore
 use std::sync::Arc;
 use wsbuilder::proxy::{ProxyI, ProxyTarget};
 
@@ -134,7 +174,7 @@ función `authorize`). Los streams NDJSON aceptan `limit`, `follow=1` e
 
 ## RPC con CBOR
 
-```rust
+```rust,ignore
 use wsbuilder::cbor::Cbor;
 use wsbuilder::{cbor_map, App, Request, RpcClient, RpcError};
 
@@ -156,7 +196,7 @@ depurar con curl. Llamadas secuenciales por una conexión keep-alive
 
 ## DNS y mDNS
 
-```rust
+```rust,ignore
 use wsbuilder::{obj, LocalDNSServer};
 use wsbuilder::mdns::{discover_mdns_services, LocalMDNSServer, ServiceOptions};
 
@@ -225,7 +265,7 @@ escritos sobre `std` (con AES-NI/PCLMULQDQ por `std::arch` cuando la CPU
 los tiene). Un mismo puerto sirve HTTPS con HTTP/1.1, HTTP/2 (ALPN `h2`) y
 WebSocket (`wss://`).
 
-```rust
+```rust,ignore
 let mut app = App::new();
 let tls = app.enable_tls()?;   // CA local desechable + hoja localhost/127.0.0.1
 std::fs::write("ca.pem", tls.ca().unwrap().certificate_pem())?;
@@ -286,7 +326,7 @@ HelloRetryRequest.
 Las **firmas** también pueden ser poscuánticas: ML-DSA-44/65/87 (FIPS 204)
 en certificados X.509 y en el `CertificateVerify` de TLS 1.3.
 
-```rust
+```rust,ignore
 let mut app = App::new();
 app.enable_tls_with(ManagerOptions {
     key_type: KeyType::parse("ml-dsa-65")?, // CA y hoja ML-DSA
@@ -322,7 +362,7 @@ Para la aplicación: sellar datos para una clave pública y firmar tokens. El
 formato es estable, así que lo sellado o firmado con una versión se abre o
 se verifica con las siguientes.
 
-```rust
+```rust,ignore
 use wsbuilder::{pqc, tokens::TokenOptions};
 
 // Sellar un secreto para quien tenga la clave privada (X25519 + ML-KEM-768).
@@ -366,7 +406,7 @@ QUIC, QPACK y HTTP/3 escritos desde cero sobre el TLS 1.3 propio (el mismo
 `ServerHandshake`/`ClientHandshake`, por mensajes). El intercambio de claves
 por defecto es el híbrido poscuántico X25519MLKEM768.
 
-```rust
+```rust,ignore
 use wsbuilder::http3_server::{Http3Options, Http3Server};
 use wsbuilder::http3_client::Http3Client;
 
@@ -404,7 +444,7 @@ WebSocket, siempre con X25519MLKEM768 negociado. Para probarlo a mano:
 
 ## ORM (SQLite)
 
-```rust
+```rust,ignore
 use wsbuilder::model;
 use wsbuilder::orm::{Database, Field, Model};
 
@@ -440,7 +480,7 @@ db.transaction(|db| { /* ... */ Ok::<_, DbError>(()) })?;  // anidables con SAVE
 
 ## IA básica
 
-```rust
+```rust,ignore
 use wsbuilder::ia::{FitOptions, NeuralNetwork, describe_data, HashingTextVectorizer};
 
 let mut net = NeuralNetwork::new(Some(7), 0.3, "mse", "regression", 0.5)?;  // misma semilla = mismos pesos
@@ -472,7 +512,7 @@ let rasgos = HashingTextVectorizer::default().transform("Hola mundo")?;
 
 ## Tokenizadores, pesos y modelo de lenguaje nativo
 
-```rust
+```rust,ignore
 use wsbuilder::bpe::{BPETokenizer, BpeOverrides, ChatOptions};
 use wsbuilder::ia_lm::{ByteLanguageModel, GenerateOptions, LmFitOptions};
 use wsbuilder::weights::open_weights;
@@ -508,7 +548,7 @@ let texto = lm.generate("hola", &GenerateOptions { seed: Some(1), ..GenerateOpti
 
 ## Modelos de lenguaje (LLM)
 
-```rust
+```rust,ignore
 use wsbuilder::graph::{GraphChatOptions, GraphModel, GraphModelOptions};
 use wsbuilder::ia_lm::GenerateOptions;
 use wsbuilder::llm::{install_llm, LanguageModel, LlmRoutes, LoadOptions, ModelStore};
@@ -611,6 +651,14 @@ WantedBy=multi-user.target
 Al recibir `SIGTERM` (`systemctl stop`) el servidor deja de aceptar
 conexiones, espera las que están en curso (`graceful_shutdown_timeout`) y
 termina.
+
+## Proyecto
+
+- [CHANGELOG.md](CHANGELOG.md): cambios de cada versión.
+- [CONTRIBUTING.md](CONTRIBUTING.md): cómo compilar, probar y proponer cambios.
+- [SECURITY.md](SECURITY.md): versiones soportadas y cómo reportar una vulnerabilidad.
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md): código de conducta.
+- Preguntas e ideas: [Discussions](https://github.com/jorgelsc-dev/wsbuilder/discussions).
 
 ## Licencia
 
