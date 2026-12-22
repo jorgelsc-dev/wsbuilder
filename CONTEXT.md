@@ -114,7 +114,8 @@ examples/         hello (API), chat (difusion WS), bench (carga), rpc (servicio/
                   crypto_bench (primitivas)
 .github/workflows ci.yml (fmt, clippy, tests, doc, MSRV 1.75, otros SO, cobertura, publish --dry-run),
                   release.yml (tag vX.Y.Z: binarios musl, attestations, GitHub Release, crates.io),
-                  scorecard.yml (OpenSSF), audit.yml (cargo audit semanal)
+                  scorecard.yml (OpenSSF), audit.yml (cargo audit semanal),
+                  benchmarks.yml (crypto_bench y bench en el job summary; manual y semanal)
 .github/          dependabot.yml, CODEOWNERS, ISSUE_TEMPLATE/, pull_request_template.md
 SECURITY.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, CHANGELOG.md (Keep a Changelog)
 ```
