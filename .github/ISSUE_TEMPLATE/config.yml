@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Preguntas y ayuda
+    url: https://github.com/jorgelsc-dev/wsbuilder/discussions/categories/q-a
+    about: Dudas de uso, configuración o diseño. Pregunta en Discussions (Q&A).
+  - name: Ideas abiertas
+    url: https://github.com/jorgelsc-dev/wsbuilder/discussions/categories/ideas
+    about: Propuestas que todavía hay que debatir antes de convertirlas en un issue.
+  - name: Reportar una vulnerabilidad
+    url: https://github.com/jorgelsc-dev/wsbuilder/security/advisories/new
+    about: Nunca en un issue público. Usa el reporte privado de GitHub (ver SECURITY.md).

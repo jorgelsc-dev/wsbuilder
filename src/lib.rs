@@ -155,3 +155,8 @@ pub use security::{AclRule, Network, SecurityConfig, SecurityDecision, SecurityP
 pub use server::{Server, ServerConfig, StopHandle};
 pub use tasks::{TaskContext, TaskHandle, TaskManager, TaskStatus};
 pub use ws::{AllowedOrigins, Frame, WebSocket, WsError, WsSender};
+
+// Compila los ejemplos de README.md como doctests; no cambia la documentacion.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;

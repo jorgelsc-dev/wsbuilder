@@ -1,0 +1,25 @@
+# Actualizaciones automáticas. La crate no tiene dependencias, pero se vigila
+# cargo por si algún día las tiene (Cargo.lock incluido).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    commit-message:
+      prefix: ci
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    commit-message:
+      prefix: build
+    groups:
+      cargo:
+        patterns: ["*"]

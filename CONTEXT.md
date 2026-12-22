@@ -112,7 +112,11 @@ examples/         hello (API), chat (difusion WS), bench (carga), rpc (servicio/
                   dns (servidor + bench), mdns (publish/discover/resolve), h2bench (carga h2c/h2 TLS),
                   https (servidor TLS con CA local), http3 (h3 + h1/h2 en el mismo puerto, cliente),
                   crypto_bench (primitivas)
-.github/workflows ci.yml (fmt, clippy, tests, doc, MSRV 1.75), protect-main.yml, main-guard.yml
+.github/workflows ci.yml (fmt, clippy, tests, doc, MSRV 1.75, otros SO, cobertura, publish --dry-run),
+                  release.yml (tag vX.Y.Z: binarios musl, attestations, GitHub Release, crates.io),
+                  scorecard.yml (OpenSSF), audit.yml (cargo audit semanal)
+.github/          dependabot.yml, CODEOWNERS, ISSUE_TEMPLATE/, pull_request_template.md
+SECURITY.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, CHANGELOG.md (Keep a Changelog)
 ```
 
 ## Decisiones estables
@@ -204,6 +208,19 @@ examples/         hello (API), chat (difusion WS), bench (carga), rpc (servicio/
   `py_float_repr` desempata al par como el dtoa de David Gay (`{:e}` de Rust no).
 - `ThreadPool` cuenta su capacidad (hilos + cola) con un atomico, no con
   el canal, para no rechazar conexiones por carreras de arranque.
+
+## Repositorio y publicacion
+
+- `main` esta protegida por el ruleset "Proteger main": solo PR con squash,
+  historial lineal y los checks "fmt, clippy y tests" y "MSRV 1.75". Si se
+  renombra un job de `ci.yml`, hay que cambiar el ruleset.
+- Las actions se fijan por SHA completo con la version en un comentario y cada
+  job declara sus `permissions` minimos (la raiz deja `permissions: {}`).
+- Los ejemplos `rust` del README se compilan como doctests
+  (`ReadmeDoctests` en `lib.rs`, solo con `cfg(doctest)`); los fragmentos van
+  como `rust,ignore`.
+- Publicar: actualizar la seccion de CHANGELOG.md y empujar el tag `vX.Y.Z`
+  igual a la version de Cargo.toml; `release.yml` hace el resto.
 
 ## Comandos
 
