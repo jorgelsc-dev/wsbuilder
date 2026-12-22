@@ -43,8 +43,8 @@ cargo test --release
 cargo +1.75 build --all-targets
 ```
 
-La CI además ejecuta la cobertura (`cargo llvm-cov`), `cargo publish --dry-run`
-en Linux, la única plataforma que se comprueba.
+La CI además ejecuta la cobertura (`cargo llvm-cov`) y `cargo publish --dry-run`.
+Todo se comprueba en Linux, la única plataforma soportada por la CI.
 
 ## Estilo
 
