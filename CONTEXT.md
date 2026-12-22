@@ -112,7 +112,7 @@ examples/         hello (API), chat (difusion WS), bench (carga), rpc (servicio/
                   dns (servidor + bench), mdns (publish/discover/resolve), h2bench (carga h2c/h2 TLS),
                   https (servidor TLS con CA local), http3 (h3 + h1/h2 en el mismo puerto, cliente),
                   crypto_bench (primitivas)
-.github/workflows ci.yml (fmt, clippy, tests, doc, MSRV 1.75, otros SO, cobertura, publish --dry-run),
+.github/workflows ci.yml (solo Linux: fmt, clippy, tests, doc, MSRV 1.75, cobertura, publish --dry-run),
                   release.yml (tag vX.Y.Z: binarios musl, attestations, GitHub Release, crates.io),
                   scorecard.yml (OpenSSF), audit.yml (cargo audit semanal),
                   benchmarks.yml (crypto_bench y bench en el job summary; manual y semanal)

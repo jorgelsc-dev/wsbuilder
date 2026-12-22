@@ -44,7 +44,7 @@ cargo +1.75 build --all-targets
 ```
 
 La CI además ejecuta la cobertura (`cargo llvm-cov`), `cargo publish --dry-run`
-y la compilación en macOS.
+en Linux, la única plataforma que se comprueba.
 
 ## Estilo
 
