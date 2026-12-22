@@ -1,0 +1,53 @@
+# Cada semana, la criptografía contra la última versión de los vectores de
+# C2SP/wycheproof (la CI usa un commit fijo). Si aparecen vectores nuevos que
+# fallan, este workflow lo avisa antes de actualizar el commit fijado en
+# ci.yml.
+name: Vectores criptográficos
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths: [.github/workflows/crypto.yml]
+
+permissions: {}
+
+jobs:
+  wycheproof-latest:
+    name: Wycheproof (última versión)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: C2SP/wycheproof
+          path: wycheproof
+          persist-credentials: false
+          sparse-checkout: testvectors_v1
+      - name: Toolchain estable
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Vectores Wycheproof
+        env:
+          WYCHEPROOF_DIR: ${{ github.workspace }}/wycheproof/testvectors_v1
+          WYCHEPROOF_REQUIRED: "1"
+        run: |
+          set -o pipefail
+          cargo test --release --test wycheproof -- --nocapture --test-threads 1 2>&1 | tee "${RUNNER_TEMP}/wycheproof.txt"
+      - name: Resumen
+        if: always()
+        run: |
+          {
+            echo "## Wycheproof en \`$(git -C wycheproof rev-parse --short HEAD)\`"
+            echo
+            echo '```text'
+            grep -E 'casos|FALLO|omitido' "${RUNNER_TEMP}/wycheproof.txt" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

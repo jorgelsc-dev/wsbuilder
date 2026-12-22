@@ -528,12 +528,23 @@ impl MlDsa {
             offset += len;
             s
         };
+        // Los coeficientes de s1 y s2 estan en [-eta, eta]: un valor
+        // empaquetado mayor que 2*eta es una clave malformada.
+        let eta = self.eta;
+        let eta_poly = |data: &[u8]| {
+            if unpack_bits(data, bitlen(2 * eta)).iter().any(|&x| x > 2 * eta) {
+                return Err(DsaError(
+                    "ML-DSA private key has s1/s2 coefficients out of range".into(),
+                ));
+            }
+            Ok(bit_unpack(data, eta, eta))
+        };
         let s1 = (0..self.l)
-            .map(|_| bit_unpack(take(step), self.eta, self.eta))
-            .collect();
+            .map(|_| eta_poly(take(step)))
+            .collect::<Result<Vec<_>, _>>()?;
         let s2 = (0..self.k)
-            .map(|_| bit_unpack(take(step), self.eta, self.eta))
-            .collect();
+            .map(|_| eta_poly(take(step)))
+            .collect::<Result<Vec<_>, _>>()?;
         let half = 1 << (D - 1);
         let t0 = (0..self.k).map(|_| bit_unpack(take(416), half - 1, half)).collect();
         Ok(SecretKey {

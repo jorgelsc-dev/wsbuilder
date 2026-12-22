@@ -30,6 +30,14 @@ cargo run --release -- --port 8765   # app de demostración
 Las pruebas de integración abren sockets TCP/UDP reales en `127.0.0.1` y
 multicast para mDNS; ejecútalas en un entorno que lo permita.
 
+Si tocas la criptografía, pasa también los vectores de
+[Wycheproof](https://github.com/C2SP/wycheproof) (la CI lo hace en cada PR):
+
+```bash
+git clone --depth 1 https://github.com/C2SP/wycheproof /tmp/wycheproof
+WYCHEPROOF_DIR=/tmp/wycheproof/testvectors_v1 cargo test --release --test wycheproof -- --nocapture
+```
+
 ## Checks obligatorios
 
 Un PR solo se fusiona si pasan todos estos checks (la CI los ejecuta y el
