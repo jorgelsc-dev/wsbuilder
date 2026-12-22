@@ -67,10 +67,10 @@ podrán ser reportados a los líderes de la comunidad responsables de hacer
 cumplir este código **a través de GitHub**:
 
 * con la opción **Report content** (en el menú `…` de cualquier comentario,
-  issue, PR o discusión), que lo envía a los mantenedores del repositorio y a
-  GitHub; o
-* contactando con el mantenedor [@jorgelsc-dev](https://github.com/jorgelsc-dev)
-  desde su perfil de GitHub.
+  issue, PR o discusión), que lo envía al equipo de moderación de GitHub; o
+* mencionando al mantenedor [@jorgelsc-dev](https://github.com/jorgelsc-dev)
+  en un issue o una discusión, sin incluir datos privados; el mantenedor te
+  propondrá un canal privado si el caso lo requiere.
 
 No se usan direcciones de correo personales para estos reportes. Todas las
 quejas serán revisadas e investigadas de forma rápida y justa.
