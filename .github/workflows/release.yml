@@ -1,13 +1,14 @@
 # Publicación de una versión: se lanza al empujar un tag vX.Y.Z.
 #
-# 1. Comprueba que el tag coincide con la versión de Cargo.toml y que
-#    CHANGELOG.md tiene su sección.
+# 1. Comprueba que el commit del tag está en main, que el tag coincide con
+#    la versión de Cargo.toml y que CHANGELOG.md tiene su sección.
 # 2. Ejecuta los checks de ci.yml.
 # 3. Compila el ejecutable wsbuilder estático (musl) para Linux x86_64 y
 #    aarch64, con su SHA-256.
 # 4. Genera attestations de procedencia y crea el GitHub Release con las
 #    notas del CHANGELOG.
-# 5. Publica en crates.io: Trusted Publishing (OIDC) o, si existe, el secreto
+# 5. Publica en crates.io desde el environment "crates-io" (solo tags v*):
+#    Trusted Publishing (OIDC) o, si existe, el secreto de environment
 #    CARGO_REGISTRY_TOKEN (necesario para la primera publicación).
 #
 # En un PR que cambia este archivo solo se ejecutan la comprobación de
@@ -39,6 +40,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: El commit del tag está en main
+        if: github.ref_type == 'tag'
+        run: |
+          set -euo pipefail
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
+            echo "::error::El tag apunta a ${GITHUB_SHA}, que no está en main: solo se publica lo que entró por PR."
+            exit 1
+          fi
       - name: Comparar tag, Cargo.toml y CHANGELOG.md
         id: version
         env:

@@ -69,6 +69,10 @@ jobs:
 
   # Linux es la plataforma de referencia (job "fmt, clippy y tests"). Este
   # job compila y prueba en otros sistemas.
+  #
+  # Windows no está en la matriz: la crate usa la libc POSIX sin cfg en
+  # graph_convert.rs (std::os::unix, sendfile y sysconf para precargar GGUF)
+  # y sqlite.rs (dlopen), así que no compila en Windows.
   os:
     name: tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -78,7 +82,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -159,11 +163,12 @@ jobs:
           rustup default stable
       - name: Contenido del paquete
         run: |
-          cargo package --list --locked > package.txt
-          if grep -E '^(tests/data/|\.github/)' package.txt; then
+          list="${RUNNER_TEMP}/package.txt"
+          cargo package --list --locked > "${list}"
+          if grep -E '^(tests/data/|\.github/)' "${list}"; then
             echo "::error::El paquete incluye tests/data o .github"
             exit 1
           fi
-          echo "$(wc -l < package.txt) archivos en el paquete"
+          echo "$(wc -l < "${list}") archivos en el paquete"
       - name: cargo publish --dry-run
         run: cargo publish --dry-run --locked
