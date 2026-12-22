@@ -13,7 +13,9 @@ proponer cambios. Al participar aceptas el
 - Rust estable (`rustup`) y, para comprobar la versión mínima, la toolchain
   1.75 (`rustup toolchain install 1.75`).
 - Linux es la plataforma de referencia: algunos módulos usan la libc del
-  sistema (`mmap`, `sendfile`, `getifaddrs`, `dlopen`).
+  sistema (`mmap`, `sendfile`, `getifaddrs`, `dlopen`). En macOS la crate
+  compila, pero las pruebas bit a bit solo coinciden con la libm de glibc;
+  Windows no está soportado.
 - `libsqlite3` instalada para las pruebas del ORM (se carga con `dlopen`; por
   ejemplo, `libsqlite3-0` en Debian/Ubuntu).
 
@@ -42,7 +44,7 @@ cargo +1.75 build --all-targets
 ```
 
 La CI además ejecuta la cobertura (`cargo llvm-cov`), `cargo publish --dry-run`
-y las pruebas en otros sistemas operativos.
+y la compilación en macOS.
 
 ## Estilo
 
