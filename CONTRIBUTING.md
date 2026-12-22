@@ -69,7 +69,7 @@ herramientas de terceros solo pueden usarse dentro de GitHub Actions.
 
 La MSRV es **1.75** (`rust-version` en `Cargo.toml`). No uses APIs ni sintaxis
 estabilizadas después; el job `MSRV 1.75` lo comprueba. Subir la MSRV es un
-cambio que se anuncia en el CHANGELOG.
+cambio que se indica en el título del PR.
 
 ## Datos de referencia (`tests/data`)
 
@@ -89,10 +89,11 @@ de los modelos. Estos datos no van en el paquete de crates.io (`exclude` de
 1. Haz un fork o una rama desde `main` actualizada: `feat/…`, `fix/…`,
    `docs/…`, `chore/…`, `refactor/…`, `test/…`, `perf/…`.
 2. Un PR, un cambio lógico. Añade pruebas para la ruta de éxito y la de error.
-3. Si el cambio afecta a usuarios, añade una entrada en la sección
-   `[Unreleased]` del [CHANGELOG](CHANGELOG.md).
+3. Si el cambio afecta a usuarios, explícalo en el título y la descripción
+   del PR: las notas de cada versión se generan a partir de esos títulos.
 4. El **título del PR** sigue [Conventional Commits](https://www.conventionalcommits.org/es/v1.0.0/),
-   porque los PR se fusionan por squash y el título pasa a ser el commit:
+   porque los PR se fusionan por squash y el título pasa a ser el commit, y
+   ese título decide la siguiente versión:
 
    ```text
    feat(http2): límite de streams por conexión
@@ -105,6 +106,32 @@ de los modelos. Estos datos no van en el paquete de crates.io (`exclude` de
    cuerpo.
 5. Rellena la plantilla del PR y resuelve todas las conversaciones de la
    revisión.
+
+## Versiones y publicación
+
+La versión no se escribe en el repositorio: la calcula
+`.github/scripts/release_plan.py` a partir del último tag `vX.Y.Z` y de los
+títulos de los PR fusionados desde entonces. Solo cuentan los que cambian lo
+que se distribuye (`src/`, `examples/`, `Cargo.toml`, `Cargo.lock`,
+`README.md`, `LICENSE`):
+
+| Título del PR | Salto en 0.x | Salto desde 1.0 |
+| --- | --- | --- |
+| `fix`, `perf`, `docs`, `refactor`… | parche (0.1.0 → 0.1.1) | parche |
+| `feat` | menor (0.1.0 → 0.2.0) | menor |
+| `tipo!:` o `BREAKING CHANGE` en el cuerpo | menor (0.1.0 → 0.2.0) | mayor |
+
+Se aplica el salto más alto de los cambios acumulados. Para forzar una
+versión (por ejemplo, la 1.0.0), sube `version` en `Cargo.toml`: se usa si es
+mayor que la calculada.
+
+Para publicar, el mantenedor:
+
+1. Lanza Actions → Release → Run workflow sobre `main`. El modo `simular`
+   muestra la versión y las notas. El modo `borrador` ejecuta los checks y
+   crea un borrador del GitHub Release con los binarios.
+2. Revisa el borrador en Releases y pulsa **Publish release**: GitHub crea el
+   tag y el workflow publica esa versión en crates.io.
 
 ## Licencia
 

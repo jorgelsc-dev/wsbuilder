@@ -22,8 +22,10 @@ modelos de lenguaje están escritos desde cero sobre la biblioteca estándar
 de Rust.
 
 > **Estado: 0.x.** La API puede cambiar entre versiones menores hasta la 1.0;
-> los cambios se anotan en el [CHANGELOG](CHANGELOG.md). La criptografía es
-> propia y no está auditada por terceros (ver [SECURITY.md](SECURITY.md)).
+> los cambios se anotan en las
+> [notas de cada versión](https://github.com/jorgelsc-dev/wsbuilder/releases).
+> La criptografía es propia y no está auditada por terceros (ver
+> [SECURITY.md](SECURITY.md)).
 
 ## Instalación
 
@@ -654,7 +656,7 @@ termina.
 
 ## Proyecto
 
-- [CHANGELOG.md](CHANGELOG.md): cambios de cada versión.
+- [Releases](https://github.com/jorgelsc-dev/wsbuilder/releases) y [CHANGELOG.md](CHANGELOG.md): cambios de cada versión.
 - [CONTRIBUTING.md](CONTRIBUTING.md): cómo compilar, probar y proponer cambios.
 - [SECURITY.md](SECURITY.md): versiones soportadas y cómo reportar una vulnerabilidad.
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md): código de conducta.

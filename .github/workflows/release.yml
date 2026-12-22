@@ -1,84 +1,134 @@
-# Publicación de una versión: se lanza al empujar un tag vX.Y.Z.
+# Publicación de una versión:
 #
-# 1. Comprueba que el commit del tag está en main, que el tag coincide con
-#    la versión de Cargo.toml y que CHANGELOG.md tiene su sección.
-# 2. Ejecuta los checks de ci.yml.
-# 3. Compila el ejecutable wsbuilder estático (musl) para Linux x86_64 y
-#    aarch64, con su SHA-256.
-# 4. Genera attestations de procedencia y crea el GitHub Release con las
-#    notas del CHANGELOG.
-# 5. Publica en crates.io desde el environment "crates-io" (solo tags v*):
-#    Trusted Publishing (OIDC) o, si existe, el secreto de environment
-#    CARGO_REGISTRY_TOKEN (necesario para la primera publicación).
+# 1. Actions → Release → Run workflow, sobre main:
+#    - modo "simular" (por defecto): calcula la versión y las notas y compila
+#      los binarios, sin crear nada.
+#    - modo "borrador": además ejecuta los checks de ci.yml y crea un borrador
+#      de GitHub Release vX.Y.Z (binarios musl x86_64/aarch64, SHA-256,
+#      attestations de procedencia y notas). Un borrador no crea el tag.
+# 2. El mantenedor revisa el borrador y pulsa "Publish release": GitHub crea
+#    el tag como administrador, que es el único que puede crear tags v*
+#    (ruleset "Crear tags (solo admin)").
+# 3. El evento release: published publica esa versión en crates.io.
 #
-# En un PR que cambia este archivo solo se ejecutan la comprobación de
-# versión (sin tag) y la compilación de los binarios, como prueba.
+# La versión no se guarda en el repositorio: .github/scripts/release_plan.py
+# la calcula desde el último tag v* y los títulos de los PR fusionados
+# (Conventional Commits), y el workflow la escribe en Cargo.toml solo dentro
+# de los jobs. Ver las reglas en ese script y en CONTRIBUTING.md.
+#
+# crates.io: Trusted Publishing (OIDC) desde el environment "crates-io" o, si
+# existe, su secreto CARGO_REGISTRY_TOKEN (necesario para la primera versión).
+#
+# En un PR que cambia este workflow o el script solo se simula.
 name: Release
 
 on:
-  push:
-    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "simular: solo calcula y compila. borrador: crea el borrador del GitHub Release."
+        type: choice
+        options: [simular, borrador]
+        default: simular
+        required: true
+  release:
+    types: [published]
   pull_request:
     branches: [main]
-    paths: [.github/workflows/release.yml]
+    paths: [.github/workflows/release.yml, .github/scripts/release_plan.py]
 
 permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  version:
-    name: versión del tag
+  plan:
+    name: plan de versión
+    if: github.event_name != 'release'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
     outputs:
-      version: ${{ steps.version.outputs.version }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      release: ${{ steps.plan.outputs.release }}
+      publish: ${{ steps.publish.outputs.publish }}
     steps:
+      - name: Solo desde main
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Release solo se ejecuta sobre main (ref: ${GITHUB_REF})."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: El commit del tag está en main
-        if: github.ref_type == 'tag'
+          fetch-tags: true
+      - name: Calcular versión y notas
+        id: plan
         run: |
           set -euo pipefail
-          if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
-            echo "::error::El tag apunta a ${GITHUB_SHA}, que no está en main: solo se publica lo que entró por PR."
-            exit 1
-          fi
-      - name: Comparar tag, Cargo.toml y CHANGELOG.md
-        id: version
+          python3 -I .github/scripts/release_plan.py plan --notes "${RUNNER_TEMP}/notes.md" \
+            --repo "${GITHUB_REPOSITORY}" | tee -a "$GITHUB_OUTPUT"
+          cp "${RUNNER_TEMP}/notes.md" notes.md
+      - name: ¿Se publica?
+        id: publish
         env:
-          REF_TYPE: ${{ github.ref_type }}
-          TAG: ${{ github.ref_name }}
+          EVENT: ${{ github.event_name }}
+          MODE: ${{ inputs.mode }}
+          RELEASE: ${{ steps.plan.outputs.release }}
         run: |
-          set -euo pipefail
-          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
-          echo "Versión de Cargo.toml: ${version}"
-          if [ "${REF_TYPE}" = "tag" ] && [ "${TAG}" != "v${version}" ]; then
-            echo "::error::El tag ${TAG} no coincide con la versión de Cargo.toml (${version})."
-            exit 1
+          publish=false
+          if [ "${EVENT}" = "workflow_dispatch" ] && [ "${MODE}" = "borrador" ] && [ "${RELEASE}" = "true" ]; then
+            publish=true
           fi
-          if ! grep -q "^## \[${version}\]" CHANGELOG.md; then
-            echo "::error::CHANGELOG.md no tiene la sección ## [${version}]."
-            exit 1
-          fi
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "publish=${publish}" >> "$GITHUB_OUTPUT"
+      - name: Resumen
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          PREVIOUS: ${{ steps.plan.outputs.previous }}
+          RELEASE: ${{ steps.plan.outputs.release }}
+          PUBLISH: ${{ steps.publish.outputs.publish }}
+        run: |
+          {
+            if [ "${RELEASE}" != "true" ]; then
+              echo "## Nada que publicar"
+              echo
+              echo "Ningún PR fusionado desde ${PREVIOUS} cambia lo que se distribuye."
+            elif [ "${PUBLISH}" = "true" ]; then
+              echo "## Borrador de v${VERSION}: revísalo en Releases y pulsa Publish release"
+            else
+              echo "## Simulación: la próxima versión sería v${VERSION}"
+            fi
+            echo
+            echo "Versión anterior: ${PREVIOUS:-ninguna}"
+            echo
+            cat notes.md
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notes
+          path: notes.md
+          retention-days: 7
 
   checks:
     name: checks
-    if: github.ref_type == 'tag'
-    needs: version
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/ci.yml
 
   build:
     name: binario ${{ matrix.target }}
-    needs: version
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     permissions:
@@ -101,6 +151,10 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --target "${TARGET}"
           rustup default stable
+      - name: Fijar la versión
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: python3 -I .github/scripts/release_plan.py set-version "${VERSION}"
       - name: Compilar
         env:
           TARGET: ${{ matrix.target }}
@@ -108,7 +162,7 @@ jobs:
       - name: Empaquetar y SHA-256
         env:
           TARGET: ${{ matrix.target }}
-          VERSION: ${{ needs.version.outputs.version }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
           bin="target/${TARGET}/release/wsbuilder"
@@ -117,10 +171,10 @@ jobs:
             echo "::error::${bin} no es estático."
             exit 1
           fi
-          "${bin}" --help > /dev/null
+          test "$("${bin}" --version)" = "wsbuilder ${VERSION}"
           name="wsbuilder-${VERSION}-${TARGET}"
           mkdir -p "dist/${name}"
-          cp "${bin}" LICENSE README.md CHANGELOG.md "dist/${name}/"
+          cp "${bin}" LICENSE README.md "dist/${name}/"
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           (cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256")
           cat "dist/${name}.tar.gz.sha256" >> "$GITHUB_STEP_SUMMARY"
@@ -133,10 +187,10 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  release:
-    name: GitHub Release
-    if: github.ref_type == 'tag'
-    needs: [version, checks, build]
+  draft:
+    name: borrador del GitHub Release
+    needs: [plan, checks, build]
+    if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -144,42 +198,36 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: dist-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notes
+          path: .
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*.tar.gz
-      - name: Notas desde CHANGELOG.md
-        env:
-          VERSION: ${{ needs.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          awk -v v="${VERSION}" '
-            $0 ~ "^## \\[" v "\\]" { on = 1; next }
-            on && /^## \[/ { exit }
-            on && /^\[[^]]+\]: / { next }
-            on { print }
-          ' CHANGELOG.md > notes.md
-          test -s notes.md
-      - name: Crear el release
+      - name: Crear el borrador
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-          VERSION: ${{ needs.version.outputs.version }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
-          gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --verify-tag \
-            --title "wsbuilder ${VERSION}" --notes-file notes.md dist/*
+          set -euo pipefail
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" > /dev/null 2>&1; then
+            echo "::error::Ya existe un release ${TAG} (quizá un borrador anterior): bórralo o publícalo."
+            exit 1
+          fi
+          url=$(gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --draft --target "${GITHUB_SHA}" \
+            --title "wsbuilder ${VERSION}" --notes-file notes.md dist/*)
+          echo "Borrador: ${url}" >> "$GITHUB_STEP_SUMMARY"
 
   publish:
     name: crates.io
-    if: github.ref_type == 'tag'
-    needs: release
+    if: github.event_name == 'release'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: crates-io
@@ -192,10 +240,30 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Comprobar el tag
+        id: tag
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::El tag ${TAG} no tiene la forma vX.Y.Z."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
+            echo "::error::${TAG} apunta a ${GITHUB_SHA}, que no está en main."
+            exit 1
+          fi
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
       - name: Toolchain estable
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
+      - name: Fijar la versión
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: python3 -I .github/scripts/release_plan.py set-version "${VERSION}"
       - name: Token de Trusted Publishing (OIDC)
         if: env.HAS_TOKEN != 'true'
         id: auth
@@ -203,4 +271,6 @@ jobs:
       - name: cargo publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
-        run: cargo publish --locked
+        # --allow-dirty: Cargo.toml y Cargo.lock llevan la versión del tag,
+        # que no se guarda en el repositorio.
+        run: cargo publish --locked --allow-dirty

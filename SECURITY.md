@@ -11,7 +11,7 @@ correcciones de seguridad.
 | < 0.1 | No |
 
 Las correcciones se publican como una nueva versión de parche (0.1.y) y se
-anuncian en el [CHANGELOG](CHANGELOG.md), en el GitHub Release y, cuando
+anuncian en las [notas de la versión](https://github.com/jorgelsc-dev/wsbuilder/releases) y, cuando
 proceda, en un aviso de seguridad de GitHub (GHSA).
 
 ## Criptografía propia y sin auditar
@@ -89,4 +89,4 @@ Fuera del alcance:
 
 ## Agradecimientos
 
-Si quieres, se te citará en el aviso de seguridad y en el CHANGELOG.
+Si quieres, se te citará en el aviso de seguridad y en las notas de la versión.
