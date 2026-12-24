@@ -25,7 +25,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-DIST_PATHS = ("src/", "examples/", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE")
+DIST_PATHS = ("src/", "examples/", "Cargo.toml", "Cargo.lock", "README.md", "README.en.md", "README.pt.md", "LICENSE")
 TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 SUBJECT_RE = re.compile(r"^(?P<type>[a-z]+)(?:\((?P<scope>[^)]*)\))?(?P<bang>!)?: (?P<desc>.+)$")
 SECTIONS = (

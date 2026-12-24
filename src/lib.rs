@@ -156,7 +156,15 @@ pub use server::{Server, ServerConfig, StopHandle};
 pub use tasks::{TaskContext, TaskHandle, TaskManager, TaskStatus};
 pub use ws::{AllowedOrigins, Frame, WebSocket, WsError, WsSender};
 
-// Compila los ejemplos de README.md como doctests; no cambia la documentacion.
+// Compila los ejemplos de los README (es, en, pt) como doctests; no cambia la documentacion.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 pub struct ReadmeDoctests;
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.en.md")]
+pub struct ReadmeEnDoctests;
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.pt.md")]
+pub struct ReadmePtDoctests;

@@ -225,6 +225,8 @@ SECURITY.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, CHANGELOG.md (Keep a Changelog
 - Los ejemplos `rust` del README se compilan como doctests
   (`ReadmeDoctests` en `lib.rs`, solo con `cfg(doctest)`); los fragmentos van
   como `rust,ignore`.
+- El README esta en tres idiomas: `README.md` (español, el de crates.io y la
+  referencia), `README.en.md` y `README.pt.md`. Un cambio en uno va a los tres.
 - Versiones: no se guardan en el repo. `release_plan.py` calcula la siguiente
   desde el ultimo tag `v*` y los titulos de los PR que tocan lo distribuido
   (fix/otros -> parche, feat -> menor, `!` -> menor en 0.x y mayor desde 1.0;

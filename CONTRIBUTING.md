@@ -99,6 +99,8 @@ de los modelos. Estos datos no van en el paquete de crates.io (`exclude` de
 2. Un PR, un cambio lógico. Añade pruebas para la ruta de éxito y la de error.
 3. Si el cambio afecta a usuarios, explícalo en el título y la descripción
    del PR: las notas de cada versión se generan a partir de esos títulos.
+   Si toca el README, actualiza los tres idiomas (`README.md`,
+   `README.en.md` y `README.pt.md`).
 4. El **título del PR** sigue [Conventional Commits](https://www.conventionalcommits.org/es/v1.0.0/),
    porque los PR se fusionan por squash y el título pasa a ser el commit, y
    ese título decide la siguiente versión:
@@ -121,7 +123,7 @@ La versión no se escribe en el repositorio: la calcula
 `.github/scripts/release_plan.py` a partir del último tag `vX.Y.Z` y de los
 títulos de los PR fusionados desde entonces. Solo cuentan los que cambian lo
 que se distribuye (`src/`, `examples/`, `Cargo.toml`, `Cargo.lock`,
-`README.md`, `LICENSE`):
+los `README*.md`, `LICENSE`):
 
 | Título del PR | Salto en 0.x | Salto desde 1.0 |
 | --- | --- | --- |
