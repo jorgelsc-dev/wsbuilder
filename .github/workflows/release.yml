@@ -174,7 +174,7 @@ jobs:
           test "$("${bin}" --version)" = "wsbuilder ${VERSION}"
           name="wsbuilder-${VERSION}-${TARGET}"
           mkdir -p "dist/${name}"
-          cp "${bin}" LICENSE README.md "dist/${name}/"
+          cp "${bin}" LICENSE README*.md "dist/${name}/"
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           (cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256")
           cat "dist/${name}.tar.gz.sha256" >> "$GITHUB_STEP_SUMMARY"

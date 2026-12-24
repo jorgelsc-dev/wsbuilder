@@ -1,5 +1,7 @@
 # wsbuilder
 
+**Español** · [English](README.en.md) · [Português](README.pt.md)
+
 [![CI](https://github.com/jorgelsc-dev/wsbuilder/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jorgelsc-dev/wsbuilder/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/wsbuilder.svg)](https://crates.io/crates/wsbuilder)
 [![docs.rs](https://img.shields.io/docsrs/wsbuilder)](https://docs.rs/wsbuilder)
