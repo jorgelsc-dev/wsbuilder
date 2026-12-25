@@ -111,6 +111,8 @@ impl WsRoute {
 }
 
 type StartupHook = Box<dyn Fn() + Send + Sync>;
+type BeforeHook = Box<dyn Fn(&Request) -> Option<Response> + Send + Sync>;
+type AfterHook = Box<dyn Fn(&Request, &mut Response) + Send + Sync>;
 
 struct DocsConfig {
     path: String,
@@ -151,6 +153,10 @@ pub struct App {
     pub pq_tokens: Option<Arc<crate::tokens::TokenAuthority>>,
     /// Handler para las peticiones que no coinciden con ninguna ruta.
     fallback: Option<Handler>,
+    /// Filtros de todas las peticiones (`before`).
+    before: Vec<BeforeHook>,
+    /// Retoques de todas las respuestas (`after`).
+    after: Vec<AfterHook>,
     finalized: bool,
 }
 
@@ -186,6 +192,8 @@ impl App {
             tls: None,
             pq_tokens: None,
             fallback: None,
+            before: Vec::new(),
+            after: Vec::new(),
             finalized: false,
         }
     }
@@ -361,6 +369,32 @@ impl App {
         R: IntoResponse,
     {
         self.fallback = Some(Arc::new(move |req: &Request| handler(req).into_response()));
+    }
+
+    /// Filtro de todas las peticiones: `Some(respuesta)` la corta antes de
+    /// llegar a la ruta. Vale para vistas, API, RPC, `fallback`, 404 y la
+    /// apertura de WebSocket, asi que un control de acceso puesto aqui no
+    /// depende de acordarse de cada ruta.
+    ///
+    /// Se evalua como la politica de seguridad: en HTTP/1.1, con las cabeceras
+    /// y antes de leer el cuerpo (`request.body` puede estar vacio). Los
+    /// filtros van en orden de registro; un panic responde 500 y no deja pasar.
+    pub fn before<F>(&mut self, hook: F)
+    where
+        F: Fn(&Request) -> Option<Response> + Send + Sync + 'static,
+    {
+        self.before.push(Box::new(hook));
+    }
+
+    /// Retoca todas las respuestas de `dispatch`, tambien las de `before`, la
+    /// politica de seguridad, los 404 y los errores (cabeceras comunes, por
+    /// ejemplo). No pasan por aqui el handshake de un WebSocket ni los rechazos
+    /// del propio servidor (peticion mal formada, 413, 503).
+    pub fn after<F>(&mut self, hook: F)
+    where
+        F: Fn(&Request, &mut Response) + Send + Sync + 'static,
+    {
+        self.after.push(Box::new(hook));
     }
 
     /// Guardia de acceso registrada en la app: recibe la politica de
@@ -591,8 +625,43 @@ impl App {
         }
     }
 
-    /// Evalua la seguridad con las cabeceras; `Some(respuesta)` si se deniega.
+    /// Evalua la seguridad y los filtros de [`App::before`] con las cabeceras;
+    /// `Some(respuesta)` si se deniega.
     pub fn security_response(&self, request: &Request) -> Option<Response> {
+        let denied = self
+            .policy_response(request)
+            .or_else(|| self.before_response(request))?;
+        Some(self.finish(request, denied))
+    }
+
+    fn before_response(&self, request: &Request) -> Option<Response> {
+        self.before
+            .iter()
+            .find_map(|hook| match catch_unwind(AssertUnwindSafe(|| hook(request))) {
+                Ok(answer) => answer,
+                Err(p) => Some(self.hook_panic("before", request, &*p)),
+            })
+    }
+
+    /// Aplica los retoques de [`App::after`].
+    fn finish(&self, request: &Request, mut response: Response) -> Response {
+        for hook in &self.after {
+            if let Err(p) = catch_unwind(AssertUnwindSafe(|| hook(request, &mut response))) {
+                response = self.hook_panic("after", request, &*p);
+            }
+        }
+        response
+    }
+
+    fn hook_panic(&self, hook: &str, request: &Request, panic: &(dyn std::any::Any + Send)) -> Response {
+        self.logs.error(
+            "http",
+            &format!("{hook} hook error {}: {}", request.path, panic_message(panic)),
+        );
+        Response::text("Internal Server Error").status(500)
+    }
+
+    fn policy_response(&self, request: &Request) -> Option<Response> {
         let security = self.security.as_ref()?;
         let decision = security.evaluate(request);
         if decision.allowed {
@@ -647,6 +716,11 @@ impl App {
                 return denied;
             }
         }
+        let response = self.route_request(request);
+        self.finish(request, response)
+    }
+
+    fn route_request(&self, request: &mut Request) -> Response {
         if request.method == "OPTIONS" && request.path == "*" {
             return Response::new(204).header("Allow", SERVER_METHODS);
         }
@@ -994,6 +1068,38 @@ mod tests {
         assert_eq!(call(&app, "GET", "/api/users/42").body_text(), r#"{"id":42}"#);
         assert_eq!(call(&app, "GET", "/api/users/abc").status, 404);
         assert_eq!(call(&app, "GET", "/api/list").body_text(), "[1,2,3]");
+    }
+
+    #[test]
+    fn before_and_after_cover_every_request() {
+        let mut app = App::new();
+        app.view("/", |_r: &Request| "inicio");
+        app.api("/api/boom", |_r: &Request| -> Json { panic!("explota") });
+        app.before(|r| {
+            assert!(r.path != "/roto", "filtro roto");
+            (r.header("authorization") != Some("clave")).then(|| Response::text("no").status(401))
+        });
+        app.after(|r, resp| {
+            assert!(r.path != "/retoque", "retoque roto");
+            resp.headers.set_default("X-Frame-Options", "DENY");
+        });
+        let app = app.finalize();
+        let get = |path: &str, key: &str| {
+            let mut req = Request::new("GET", path).with_header("Authorization", key);
+            let r = app.dispatch(&mut req, false);
+            (r.status, r.headers.get("x-frame-options").map(str::to_string))
+        };
+        let deny = Some("DENY".to_string());
+        for path in ["/", "/api/boom", "/nada"] {
+            assert_eq!(get(path, "otra"), (401, deny.clone()), "{path}");
+        }
+        assert_eq!(get("/", "clave"), (200, deny.clone()));
+        assert_eq!(get("/api/boom", "clave"), (500, deny.clone()));
+        assert_eq!(get("/nada", "clave"), (404, deny.clone()));
+        // Un filtro que falla no deja pasar.
+        assert_eq!(get("/roto", "clave"), (500, deny));
+        assert_eq!(get("/retoque", "clave"), (500, None));
+        assert!(app.security_response(&Request::new("GET", "/")).is_some());
     }
 
     #[test]

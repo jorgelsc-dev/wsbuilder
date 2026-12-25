@@ -135,6 +135,12 @@ SECURITY.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, CHANGELOG.md (Keep a Changelog
   cuerpo; `dispatch(req, security_checked)` evita contarla dos veces.
 - Un WebSocket libera su hilo del pool y corre en un hilo propio, acotado
   por `max_ws_connections`.
+- `App::before` se evalua dentro de `security_response` (el punto que consultan
+  HTTP/1.1, HTTP/2, HTTP/3 y los WebSocket) y `App::after` al salir de
+  `dispatch` y de `security_response`. Un filtro que falla responde 500: nunca
+  deja pasar.
+- `Connection::set_deadline` usa `sqlite3_progress_handler`; el `Instant` va en
+  un `Box` para que su direccion no cambie al mover la conexion.
 - Los endpoints RPC reciben su `Logger` en `finalize()` (`LoggerSlot`),
   porque se registran antes de `enable_logs`.
 - `HttpClient` es el cliente HTTP saliente comun (RPC y proxy). `https://`
