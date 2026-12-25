@@ -12,10 +12,12 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use crate::json::Json;
 
 const SQLITE_OK: c_int = 0;
+const SQLITE_INTERRUPT: c_int = 9;
 const SQLITE_ROW: c_int = 100;
 const SQLITE_DONE: c_int = 101;
 const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
@@ -73,6 +75,11 @@ impl DbError {
 
     pub fn value(message: impl Into<String>) -> DbError {
         DbError::new(ErrorKind::Value, message)
+    }
+
+    /// `true` si la consulta se corto por [`Connection::set_deadline`].
+    pub fn is_interrupted(&self) -> bool {
+        self.code & 0xff == SQLITE_INTERRUPT
     }
 
     pub fn is_integrity(&self) -> bool {
@@ -301,6 +308,19 @@ impl Rows {
 type Sqlite3 = c_void;
 type Stmt = c_void;
 
+type ProgressCallback = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+/// Instrucciones de SQLite entre dos miradas al reloj con un plazo puesto.
+const DEADLINE_STEPS: c_int = 10_000;
+
+/// Distinto de cero interrumpe la consulta (`SQLITE_INTERRUPT`).
+unsafe extern "C" fn past_deadline(deadline: *mut c_void) -> c_int {
+    // SAFETY: apunta al `Instant` que la conexion guarda mientras el aviso
+    // esta registrado; solo se lee, y desde el hilo que ejecuta la consulta.
+    let deadline = unsafe { *deadline.cast::<Instant>() };
+    c_int::from(Instant::now() >= deadline)
+}
+
 #[allow(non_snake_case)]
 struct Api {
     open_v2: unsafe extern "C" fn(*const c_char, *mut *mut Sqlite3, c_int, *const c_char) -> c_int,
@@ -309,6 +329,7 @@ struct Api {
     extended_errcode: unsafe extern "C" fn(*mut Sqlite3) -> c_int,
     extended_result_codes: unsafe extern "C" fn(*mut Sqlite3, c_int) -> c_int,
     busy_timeout: unsafe extern "C" fn(*mut Sqlite3, c_int) -> c_int,
+    progress_handler: unsafe extern "C" fn(*mut Sqlite3, c_int, Option<ProgressCallback>, *mut c_void),
     prepare_v2: unsafe extern "C" fn(*mut Sqlite3, *const c_char, c_int, *mut *mut Stmt, *mut *const c_char) -> c_int,
     finalize: unsafe extern "C" fn(*mut Stmt) -> c_int,
     reset: unsafe extern "C" fn(*mut Stmt) -> c_int,
@@ -392,6 +413,7 @@ fn load() -> Result<Api, String> {
         extended_errcode: sym!("sqlite3_extended_errcode"),
         extended_result_codes: sym!("sqlite3_extended_result_codes"),
         busy_timeout: sym!("sqlite3_busy_timeout"),
+        progress_handler: sym!("sqlite3_progress_handler"),
         prepare_v2: sym!("sqlite3_prepare_v2"),
         finalize: sym!("sqlite3_finalize"),
         reset: sym!("sqlite3_reset"),
@@ -469,6 +491,8 @@ pub struct Connection {
     db: *mut Sqlite3,
     api: &'static Api,
     cache: HashMap<String, Statement>,
+    /// Plazo de las consultas; en el heap porque SQLite guarda su direccion.
+    deadline: Option<Box<Instant>>,
 }
 
 // SAFETY: la conexion se abre con NOMUTEX y nunca se usa desde dos hilos a la
@@ -508,6 +532,7 @@ impl Connection {
             db,
             api,
             cache: HashMap::new(),
+            deadline: None,
         };
         if rc != SQLITE_OK {
             let err = if db.is_null() {
@@ -548,6 +573,26 @@ impl Connection {
     pub fn busy_timeout(&self, ms: i32) {
         // SAFETY: handle valido.
         unsafe { (self.api.busy_timeout)(self.db, ms) };
+    }
+
+    /// Interrumpe las sentencias que sigan en marcha en `deadline` (`None` lo
+    /// quita). Fallan con un error que cumple [`DbError::is_interrupted`] y la
+    /// conexion sigue sirviendo; una escritura interrumpida se deshace, y si
+    /// iba en una transaccion SQLite puede deshacerla entera.
+    pub fn set_deadline(&mut self, deadline: Option<Instant>) {
+        let mut new = deadline.map(Box::new);
+        let (callback, data) = match &mut new {
+            Some(at) => {
+                let at: *mut Instant = &mut **at;
+                (Some(past_deadline as ProgressCallback), at.cast::<c_void>())
+            }
+            None => (None, std::ptr::null_mut()),
+        };
+        // SAFETY: handle valido; `new` pasa a la conexion y vive hasta el
+        // siguiente registro o hasta cerrarla. El anterior se libera cuando
+        // SQLite ya no lo usa.
+        unsafe { (self.api.progress_handler)(self.db, DEADLINE_STEPS, callback, data) };
+        self.deadline = new;
     }
 
     /// `true` dentro de una transaccion abierta (`BEGIN` sin `COMMIT`).
@@ -899,5 +944,32 @@ mod tests {
         let n = c.execute("SELECT count(*) FROM u", &[]).unwrap();
         assert_eq!(n.first().unwrap().at(0), Some(&Value::Integer(2)));
         assert!(version().unwrap().starts_with('3'));
+    }
+
+    #[test]
+    fn deadline_interrupts_and_connection_survives() {
+        use std::time::Duration;
+        if !available() {
+            eprintln!("libsqlite3 no disponible; se omite");
+            return;
+        }
+        let endless = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) SELECT count(*) FROM n";
+        let mut c = Connection::open(":memory:", OpenFlags::default()).unwrap();
+        let start = Instant::now();
+        c.set_deadline(Some(start + Duration::from_millis(50)));
+        // Se puede mover: el plazo no cambia de direccion.
+        let mut c = std::thread::spawn(move || {
+            let error = c.execute(endless, &[]).unwrap_err();
+            assert!(error.is_interrupted() && !error.is_integrity(), "{error:?}");
+            c
+        })
+        .join()
+        .unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(50));
+        c.set_deadline(Some(Instant::now() + Duration::from_secs(60)));
+        assert_eq!(c.execute("SELECT 1", &[]).unwrap().rows.len(), 1);
+        c.set_deadline(None);
+        assert_eq!(c.execute("SELECT 1", &[]).unwrap().rows.len(), 1);
+        assert!(!c.execute("SELECT nada", &[]).unwrap_err().is_interrupted());
     }
 }
