@@ -21,7 +21,9 @@
 //! matrices cuantizadas en bloques como llama.cpp: la entrada pasa a int8
 //! por bloques y los productos son sumas enteras escaladas. Más rápido y ya
 //! no idéntico a la referencia (≈1e-3 de error relativo), pero los mismos
-//! dobles con cualquier número de hilos.
+//! dobles con cualquier número de hilos y con o sin AVX2: las sumas dentro de
+//! cada bloque son enteras y las de coma flotante tienen un orden fijo. En
+//! este modo la caché KV del grafo guarda `f32` en lugar de `f64`.
 //!
 //! Las matrices guardan los bytes de su fichero (F32, F64, F16, BF16, Q8_0,
 //! Q4_0, Q4_1, Q5_0, Q5_1, Q2_K..Q6_K) o, para un GGUF proyectado en memoria,
@@ -677,6 +679,21 @@ impl OutPtr {
 
 // ------------------------------------------------------------ backend
 
+/// Los elementos de un `&mut [T]` que se reparten los hilos.
+struct ItemPtr<T>(*mut T);
+
+// SAFETY: cada hilo recibe elementos distintos (ver `Accel::for_each`).
+unsafe impl<T: Send> Sync for ItemPtr<T> {}
+
+impl<T> ItemPtr<T> {
+    /// # Safety
+    /// `index` debe estar dentro del slice y no pedirse dos veces.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn get(&self, index: usize) -> &mut T {
+        &mut *self.0.add(index)
+    }
+}
+
 /// Hilos por defecto: las CPU que puede usar el proceso, como mucho 32.
 pub fn default_threads() -> usize {
     std::thread::available_parallelism()
@@ -905,6 +922,26 @@ impl Accel {
         }
     }
 
+    /// `f(i, elemento)` para cada elemento, repartidos entre los hilos. Si `f`
+    /// entra en pánico en cualquiera de ellos, también lo hace esta llamada.
+    pub(crate) fn for_each<T: Send>(&self, items: &mut [T], f: impl Fn(usize, &mut T) + Sync) {
+        let count = items.len();
+        let next = AtomicUsize::new(0);
+        let finished = AtomicUsize::new(0);
+        let target = ItemPtr(items.as_mut_ptr());
+        self.parallel(count, &|| loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= count {
+                break;
+            }
+            // SAFETY: i < count y el contador entrega cada índice una sola vez.
+            f(i, unsafe { target.get(i) });
+            finished.fetch_add(1, Ordering::Relaxed);
+        });
+        // El pool descarta los pánicos de sus hilos: que no pasen por buenos.
+        assert_eq!(finished.into_inner(), count, "a worker thread panicked");
+    }
+
     /// Prepara una matriz de bytes (ver [`Matrix::from_bytes`]).
     pub fn prepare_matrix(&self, rows: usize, cols: usize, dtype: &str, data: Vec<u8>) -> AccelResult<Arc<Matrix>> {
         Matrix::from_bytes(rows, cols, dtype, data).map(Arc::new)
@@ -984,6 +1021,23 @@ impl Accel {
         scale: f64,
         softcap: Option<f64>,
     ) -> AccelResult<Vec<f64>> {
+        self.attend_rows(q, keys, values, heads, kv_heads, head_dim, start, scale, softcap)
+    }
+
+    /// [`attend`](Self::attend) con filas de cualquier precisión.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attend_rows<T: KvValue>(
+        &self,
+        q: &[f64],
+        keys: &[Vec<T>],
+        values: &[Vec<T>],
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        start: usize,
+        scale: f64,
+        softcap: Option<f64>,
+    ) -> AccelResult<Vec<f64>> {
         let length = check_attention(q, keys, values, heads, kv_heads, head_dim, start)?;
         let mut out = self.attention(
             &[q],
@@ -1017,6 +1071,26 @@ impl Accel {
         scale: f64,
         softcap: Option<f64>,
     ) -> AccelResult<Vec<Vec<f64>>> {
+        self.attend_batch_rows(
+            qs, keys, values, heads, kv_heads, head_dim, starts, lengths, scale, softcap,
+        )
+    }
+
+    /// [`attend_batch`](Self::attend_batch) con filas de cualquier precisión.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attend_batch_rows<T: KvValue>(
+        &self,
+        qs: &[&[f64]],
+        keys: &[Vec<T>],
+        values: &[Vec<T>],
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        starts: &[usize],
+        lengths: &[usize],
+        scale: f64,
+        softcap: Option<f64>,
+    ) -> AccelResult<Vec<Vec<f64>>> {
         check_batch(qs.len(), keys, values, head_dim, starts, lengths)?;
         for q in qs {
             check_attention(q, keys, values, heads, kv_heads, head_dim, 0)?;
@@ -1027,11 +1101,11 @@ impl Accel {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn attention(
+    fn attention<T: KvValue>(
         &self,
         qs: &[&[f64]],
-        keys: &[Vec<f64>],
-        values: &[Vec<f64>],
+        keys: &[Vec<T>],
+        values: &[Vec<T>],
         heads: usize,
         kv_heads: usize,
         head_dim: usize,
@@ -1051,7 +1125,7 @@ impl Accel {
         let blocks = items.div_ceil(block_items);
         let next = AtomicUsize::new(0);
         let target = OutPtr(out.as_mut_ptr());
-        let kernel = self.kernel;
+        let (kernel, avx2) = (self.kernel, self.avx2);
         let job = || {
             let mut scores = Vec::with_capacity(longest);
             let mut result = vec![0.0f64; head_dim];
@@ -1066,32 +1140,13 @@ impl Accel {
                         let q = &qs[query][head * head_dim..(head + 1) * head_dim];
                         let (k_rows, v_rows) = (&keys[kv], &values[kv]);
                         let (start, end) = (starts[query], lengths[query]);
-                        match kernel {
-                            Kernel::Native => attend_native(
-                                q,
-                                k_rows,
-                                v_rows,
-                                head_dim,
-                                start,
-                                end,
-                                scale,
-                                softcap,
-                                &mut scores,
-                                &mut result,
-                            ),
-                            Kernel::Reference => attend_reference(
-                                q,
-                                k_rows,
-                                v_rows,
-                                head_dim,
-                                start,
-                                end,
-                                scale,
-                                softcap,
-                                &mut scores,
-                                &mut result,
-                            ),
-                        }
+                        let span = Span {
+                            start,
+                            end,
+                            scale,
+                            softcap,
+                        };
+                        T::attend(kernel, avx2, q, k_rows, v_rows, &span, &mut scores, &mut result);
                         let base = query * width + head * head_dim;
                         for (d, &value) in result.iter().enumerate() {
                             // SAFETY: cada (consulta, cabeza) la escribe un solo bloque.
@@ -1116,6 +1171,19 @@ impl Accel {
         kv_heads: usize,
         head_dim: usize,
     ) -> AccelResult<()> {
+        self.append_rows(keys, values, ks, vs, kv_heads, head_dim)
+    }
+
+    /// [`append_kv`](Self::append_kv) con filas de cualquier precisión.
+    pub(crate) fn append_rows<T: KvValue>(
+        &self,
+        keys: &mut [Vec<T>],
+        values: &mut [Vec<T>],
+        ks: &[&[f64]],
+        vs: &[&[f64]],
+        kv_heads: usize,
+        head_dim: usize,
+    ) -> AccelResult<()> {
         for vector in ks.iter().chain(vs) {
             if vector.len() != kv_heads * head_dim {
                 return value_err(format!(
@@ -1131,7 +1199,11 @@ impl Accel {
         for (rows, vectors) in [(keys, ks), (values, vs)] {
             for vector in vectors {
                 for (head, row) in rows.iter_mut().enumerate() {
-                    row.extend_from_slice(&vector[head * head_dim..(head + 1) * head_dim]);
+                    row.extend(
+                        vector[head * head_dim..(head + 1) * head_dim]
+                            .iter()
+                            .map(|&v| T::from_f64(v)),
+                    );
                 }
             }
         }
@@ -1144,25 +1216,13 @@ impl Accel {
         let (rows, cols) = (matrix.rows, matrix.cols);
         let size = matrix.dtype.block().0;
         let count = xs.len();
-        let mut act = Q8Activations {
-            q: vec![0i8; count * cols],
-            d: vec![0.0; count * (cols / size)],
-            bsum: vec![0i16; count * (cols / 16)],
-        };
-        for (v, x) in xs.iter().enumerate() {
-            quantize_q8(
-                x,
-                size,
-                &mut act.q[v * cols..(v + 1) * cols],
-                &mut act.d[v * (cols / size)..(v + 1) * (cols / size)],
-                &mut act.bsum[v * (cols / 16)..(v + 1) * (cols / 16)],
-            );
-        }
+        let mut acts: Vec<Q8Activations> = xs.iter().map(|_| Q8Activations::default()).collect();
+        self.for_each(&mut acts, |v, act| *act = Q8Activations::new(xs[v], size));
         let block_rows = (self.chunk_macs / (cols * count).max(1)).max(1);
         let blocks = rows.div_ceil(block_rows);
         let next = AtomicUsize::new(0);
         let target = OutPtr(out.as_mut_ptr());
-        let act = &act;
+        let (acts, avx2) = (&acts, self.avx2);
         let job = || {
             let mut unpacked = vec![QBlock::default(); cols / size];
             let mut w = vec![0u8; cols];
@@ -1172,16 +1232,9 @@ impl Accel {
                     break;
                 }
                 for r in block * block_rows..rows.min((block + 1) * block_rows) {
-                    unpack_row_q8(matrix.dtype, matrix.row_data(r), cols, &mut unpacked, &mut w);
-                    for v in 0..count {
-                        let x = &act.q[v * cols..(v + 1) * cols];
-                        let dx = &act.d[v * (cols / size)..(v + 1) * (cols / size)];
-                        let bsum = &act.bsum[v * (cols / 16)..(v + 1) * (cols / 16)];
-                        let value = if size == 256 {
-                            dot_row_k(&unpacked, &w, x, dx, bsum, cols)
-                        } else {
-                            dot_row_32(&unpacked, &w, x, dx, bsum, cols)
-                        };
+                    unpack_row(avx2, matrix.dtype, matrix.row_data(r), cols, &mut unpacked, &mut w);
+                    for (v, act) in acts.iter().enumerate() {
+                        let value = dot_row(avx2, size, &unpacked, &w, act, cols);
                         let value = bias.map_or(value, |b| value + b[r]);
                         // SAFETY: la fila r de cada vector solo la escribe este bloque.
                         unsafe { target.write(v * rows + r, value) };
@@ -1193,10 +1246,10 @@ impl Accel {
     }
 }
 
-fn check_attention(
+fn check_attention<T>(
     q: &[f64],
-    keys: &[Vec<f64>],
-    values: &[Vec<f64>],
+    keys: &[Vec<T>],
+    values: &[Vec<T>],
     heads: usize,
     kv_heads: usize,
     head_dim: usize,
@@ -1232,10 +1285,10 @@ fn check_attention(
     Ok(length)
 }
 
-fn check_batch(
+fn check_batch<T>(
     count: usize,
-    keys: &[Vec<f64>],
-    values: &[Vec<f64>],
+    keys: &[Vec<T>],
+    values: &[Vec<T>],
     head_dim: usize,
     starts: &[usize],
     lengths: &[usize],
@@ -1261,6 +1314,153 @@ fn check_batch(
         }
     }
     Ok(held)
+}
+
+/// Posiciones que mira una consulta y cómo se escalan sus puntuaciones.
+pub(crate) struct Span {
+    start: usize,
+    end: usize,
+    scale: f64,
+    softcap: Option<f64>,
+}
+
+/// Un valor de la caché KV: `f64` (exacto) o `f32` (modo rápido).
+pub(crate) trait KvValue: Copy + Send + Sync {
+    fn from_f64(value: f64) -> Self;
+
+    /// Atención de una cabeza: deja en `result` la mezcla de `values`.
+    #[allow(clippy::too_many_arguments)]
+    fn attend(
+        kernel: Kernel,
+        avx2: bool,
+        q: &[f64],
+        keys: &[Self],
+        values: &[Self],
+        span: &Span,
+        scores: &mut Vec<f64>,
+        result: &mut [f64],
+    );
+}
+
+impl KvValue for f64 {
+    fn from_f64(value: f64) -> f64 {
+        value
+    }
+
+    fn attend(
+        kernel: Kernel,
+        _avx2: bool,
+        q: &[f64],
+        keys: &[f64],
+        values: &[f64],
+        span: &Span,
+        scores: &mut Vec<f64>,
+        result: &mut [f64],
+    ) {
+        let attend = match kernel {
+            Kernel::Native => attend_native,
+            Kernel::Reference => attend_reference,
+        };
+        let head_dim = q.len();
+        attend(
+            q,
+            keys,
+            values,
+            head_dim,
+            span.start,
+            span.end,
+            span.scale,
+            span.softcap,
+            scores,
+            result,
+        );
+    }
+}
+
+impl KvValue for f32 {
+    fn from_f64(value: f64) -> f32 {
+        value as f32
+    }
+
+    fn attend(
+        _kernel: Kernel,
+        avx2: bool,
+        q: &[f64],
+        keys: &[f32],
+        values: &[f32],
+        span: &Span,
+        scores: &mut Vec<f64>,
+        result: &mut [f64],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if avx2 {
+            // SAFETY: la CPU tiene AVX2 (comprobado al crear el backend).
+            return unsafe { attend_f32_avx2(q, keys, values, span, scores, result) };
+        }
+        let _ = avx2;
+        attend_f32_body(q, keys, values, span, scores, result);
+    }
+}
+
+/// Sumas parciales del producto escalar en `f32`.
+const F32_LANES: usize = 16;
+
+#[inline(always)]
+fn dot_f32(a: &[f32], b: &[f32]) -> f64 {
+    let mut acc = [0.0f32; F32_LANES];
+    let (a_chunks, b_chunks) = (a.chunks_exact(F32_LANES), b.chunks_exact(F32_LANES));
+    let (a_tail, b_tail) = (a_chunks.remainder(), b_chunks.remainder());
+    for (ac, bc) in a_chunks.zip(b_chunks) {
+        for k in 0..F32_LANES {
+            acc[k] += ac[k] * bc[k];
+        }
+    }
+    for (x, y) in a_tail.iter().zip(b_tail) {
+        acc[0] += x * y;
+    }
+    acc.iter().map(|&v| v as f64).sum()
+}
+
+/// Atención de una cabeza sobre filas `f32`, con un orden de sumas fijo.
+#[inline(always)]
+fn attend_f32_body(q: &[f64], keys: &[f32], values: &[f32], span: &Span, scores: &mut Vec<f64>, result: &mut [f64]) {
+    let head_dim = q.len();
+    let query: Vec<f32> = q.iter().map(|&v| v as f32).collect();
+    let rows = span.start * head_dim..span.end * head_dim;
+    scores.clear();
+    scores.extend(keys[rows.clone()].chunks_exact(head_dim).map(|key| {
+        let score = dot_f32(&query, key) * span.scale;
+        span.softcap.map_or(score, |cap| (score / cap).tanh() * cap)
+    }));
+    let peak = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut total = 0.0;
+    for score in scores.iter_mut() {
+        *score = (*score - peak).exp();
+        total += *score;
+    }
+    let mut mix = vec![0.0f32; head_dim];
+    for (value, score) in values[rows].chunks_exact(head_dim).zip(scores.iter()) {
+        let weight = (score / total) as f32;
+        for (slot, &v) in mix.iter_mut().zip(value) {
+            *slot += weight * v;
+        }
+    }
+    for (slot, v) in result.iter_mut().zip(mix) {
+        *slot = v as f64;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn attend_f32_avx2(
+    q: &[f64],
+    keys: &[f32],
+    values: &[f32],
+    span: &Span,
+    scores: &mut Vec<f64>,
+    result: &mut [f64],
+) {
+    attend_f32_body(q, keys, values, span, scores, result)
 }
 
 /// Atención nativa de una cabeza: sumas de izquierda a derecha.
@@ -1347,10 +1547,24 @@ fn attend_reference(
 
 // ------------------------------------------------------------ modo rápido int8
 
+/// Un vector de entrada en int8: valores, escala por bloque y suma de cada 16.
+#[derive(Default)]
 struct Q8Activations {
     q: Vec<i8>,
     d: Vec<f64>,
     bsum: Vec<i16>,
+}
+
+impl Q8Activations {
+    fn new(x: &[f64], block: usize) -> Q8Activations {
+        let mut act = Q8Activations {
+            q: vec![0; x.len()],
+            d: vec![0.0; x.len() / block],
+            bsum: vec![0; x.len() / 16],
+        };
+        quantize_q8(x, block, &mut act.q, &mut act.d, &mut act.bsum);
+        act
+    }
 }
 
 fn quantize_q8(x: &[f64], block: usize, q: &mut [i8], d: &mut [f64], bsum: &mut [i16]) {
@@ -1589,6 +1803,151 @@ fn unpack_row_q8(dtype: MatrixDtype, row: &[u8], cols: usize, blocks: &mut [QBlo
     }
 }
 
+/// [`unpack_row_q8`] con la mejor versión para la CPU.
+fn unpack_row(avx2: bool, dtype: MatrixDtype, row: &[u8], cols: usize, blocks: &mut [QBlock], w: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2 {
+        // SAFETY: la CPU tiene AVX2 (comprobado al crear el backend).
+        return unsafe { unpack_row_avx2(dtype, row, cols, blocks, w) };
+    }
+    let _ = avx2;
+    unpack_row_q8(dtype, row, cols, blocks, w);
+}
+
+/// El producto de una fila desempaquetada por `x`, con la mejor versión para la CPU.
+fn dot_row(avx2: bool, size: usize, blocks: &[QBlock], w: &[u8], x: &Q8Activations, cols: usize) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    if avx2 {
+        // SAFETY: la CPU tiene AVX2 (comprobado al crear el backend) y las
+        // funciones comprueban la longitud de los datos.
+        return unsafe {
+            if size == 256 {
+                dot_row_k_avx2(blocks, w, x, cols)
+            } else {
+                dot_row_32_avx2(blocks, w, x, cols)
+            }
+        };
+    }
+    let _ = avx2;
+    if size == 256 {
+        dot_row_k(blocks, w, &x.q, &x.d, &x.bsum, cols)
+    } else {
+        dot_row_32(blocks, w, &x.q, &x.d, &x.bsum, cols)
+    }
+}
+
+/// [`unpack_row_q8`] con los formatos más usados escritos para vectorizarse.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn unpack_row_avx2(dtype: MatrixDtype, row: &[u8], cols: usize, blocks: &mut [QBlock], w: &mut [u8]) {
+    let (size, bytes) = dtype.block();
+    let rows = row
+        .chunks_exact(bytes)
+        .zip(blocks.iter_mut())
+        .zip(w.chunks_exact_mut(size));
+    match dtype {
+        MatrixDtype::Q4_K => {
+            for ((data, block), out) in rows {
+                k_scales(dtype, data, block);
+                for (packed, out) in data[16..].chunks_exact(32).zip(out.chunks_exact_mut(64)) {
+                    let (low, high) = out.split_at_mut(32);
+                    for ((l, h), &byte) in low.iter_mut().zip(high).zip(packed) {
+                        *l = byte & 0x0f;
+                        *h = byte >> 4;
+                    }
+                }
+            }
+        }
+        MatrixDtype::Q8_0 => {
+            for ((data, block), out) in rows {
+                block.m = 0.0;
+                block.d = half_at(data, 0);
+                out.copy_from_slice(&data[2..]);
+            }
+        }
+        _ => unpack_row_q8(dtype, row, cols, blocks, w),
+    }
+}
+
+/// [`dot_row_k`] con AVX2: las mismas sumas enteras, así que los mismos bits.
+///
+/// Los pesos desempaquetados no pasan de 63: `maddubs` no satura.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_row_k_avx2(blocks: &[QBlock], w: &[u8], x: &Q8Activations, cols: usize) -> f64 {
+    use std::arch::x86_64::*;
+    let mut acc = [0.0f64; 4];
+    let vectors = w[..cols].chunks_exact(256).zip(x.q[..cols].chunks_exact(256));
+    let scales = blocks.iter().zip(&x.d).zip(x.bsum.chunks_exact(16));
+    for (b, ((w, q), ((p, &dx), bsum))) in vectors.zip(scales).enumerate() {
+        let mut sum = _mm256_setzero_si256();
+        for s in 0..8 {
+            // SAFETY: `w` y `q` tienen 256 bytes y `32 * s + 32 <= 256`.
+            let weights = _mm256_loadu_si256(w.as_ptr().add(32 * s).cast());
+            let values = _mm256_loadu_si256(q.as_ptr().add(32 * s).cast());
+            let scale = _mm256_set_m128i(_mm_set1_epi16(p.sc[2 * s + 1]), _mm_set1_epi16(p.sc[2 * s]));
+            let pairs = _mm256_maddubs_epi16(weights, values);
+            sum = _mm256_add_epi32(sum, _mm256_madd_epi16(pairs, scale));
+        }
+        // SAFETY: `mn` y `bsum` tienen 16 valores de 16 bits.
+        let mins = _mm256_madd_epi16(
+            _mm256_loadu_si256(p.mn.as_ptr().cast()),
+            _mm256_loadu_si256(bsum.as_ptr().cast()),
+        );
+        let (isum, msum) = (sum_epi32(sum), sum_epi32(mins));
+        acc[b & 3] += if p.fold {
+            (p.d as f64 * dx) * (isum - msum) as f64
+        } else {
+            (p.d as f64 * dx) * isum as f64 - (p.m as f64 * dx) * msum as f64
+        };
+    }
+    (acc[0] + acc[1]) + (acc[2] + acc[3])
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sum_epi32(v: std::arch::x86_64::__m256i) -> i32 {
+    let mut lanes = [0i32; 8];
+    // SAFETY: `lanes` ocupa los 32 bytes que se escriben.
+    std::arch::x86_64::_mm256_storeu_si256(lanes.as_mut_ptr().cast(), v);
+    lanes.iter().sum()
+}
+
+/// [`dot_row_32`] con AVX2: las mismas sumas enteras y las ocho sumas
+/// parciales en el mismo orden, así que los mismos bits.
+///
+/// `|w| <= 128` y `|q| <= 127`: `maddubs` no satura.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_row_32_avx2(blocks: &[QBlock], w: &[u8], x: &Q8Activations, cols: usize) -> f64 {
+    use std::arch::x86_64::*;
+    let (mut low, mut high) = (_mm256_setzero_pd(), _mm256_setzero_pd());
+    let mut mins = 0.0f64;
+    let ones = _mm256_set1_epi16(1);
+    let vectors = w[..cols].chunks_exact(32).zip(x.q[..cols].chunks_exact(32));
+    let scales = blocks.iter().zip(&x.d).zip(x.bsum.chunks_exact(2));
+    for ((w, q), ((p, &dx), bsum)) in vectors.zip(scales) {
+        // SAFETY: `w` y `q` tienen 32 bytes.
+        let weights = _mm256_loadu_si256(w.as_ptr().cast());
+        let values = _mm256_loadu_si256(q.as_ptr().cast());
+        let pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(weights), _mm256_sign_epi8(values, weights));
+        let sums = _mm256_madd_epi16(pairs, ones);
+        let scale = _mm256_set1_pd(p.d as f64 * dx);
+        let first = _mm256_cvtepi32_pd(_mm256_castsi256_si128(sums));
+        let second = _mm256_cvtepi32_pd(_mm256_extracti128_si256::<1>(sums));
+        low = _mm256_add_pd(low, _mm256_mul_pd(scale, first));
+        high = _mm256_add_pd(high, _mm256_mul_pd(scale, second));
+        if p.m != 0.0 {
+            mins += (p.m as f64 * dx) * (bsum[0] as i32 + bsum[1] as i32) as f64;
+        }
+    }
+    let mut acc = [0.0f64; 8];
+    // SAFETY: `acc` tiene sitio para los dos vectores de cuatro `f64`.
+    _mm256_storeu_pd(acc.as_mut_ptr(), low);
+    _mm256_storeu_pd(acc.as_mut_ptr().add(4), high);
+    sum8(&acc) + mins
+}
+
 fn dot_row_32(blocks: &[QBlock], w: &[u8], x: &[i8], dx: &[f64], bsum: &[i16], cols: usize) -> f64 {
     let mut acc = [0.0f64; 8];
     let mut mins = 0.0f64;
@@ -1804,6 +2163,119 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(batch[0], one);
+        }
+    }
+
+    #[test]
+    fn fast_products_do_not_depend_on_avx2() {
+        let mut seed = 11;
+        let (rows, cols) = (9, 512);
+        let backend = |simd: &str| {
+            let options = AccelOptions {
+                threads: Some(2),
+                simd: Some(simd.into()),
+                fast: Some(true),
+                ..AccelOptions::default()
+            };
+            Accel::with_options("native", options).unwrap()
+        };
+        // Dónde está cada escala `f16` del bloque: los demás bytes son libres.
+        for (dtype, scales) in [
+            ("Q8_0", &[0][..]),
+            ("Q4_0", &[0]),
+            ("Q4_1", &[0, 2]),
+            ("Q5_0", &[0]),
+            ("Q5_1", &[0, 2]),
+            ("Q2_K", &[80, 82]),
+            ("Q3_K", &[108]),
+            ("Q4_K", &[0, 2]),
+            ("Q5_K", &[0, 2]),
+            ("Q6_K", &[208]),
+        ] {
+            let (size, bytes) = MatrixDtype::from_name(dtype).unwrap().block();
+            for extreme in [false, true] {
+                let mut data: Vec<u8> = (0..rows * cols / size * bytes)
+                    .map(|_| match extreme {
+                        // Los valores mayores, por si alguna suma satura.
+                        true if dtype == "Q8_0" => 0x80,
+                        true => 0xff,
+                        false => (lcg(&mut seed) * 128.0) as i32 as u8,
+                    })
+                    .collect();
+                for block in data.chunks_exact_mut(bytes) {
+                    for &at in scales {
+                        block[at..at + 2].copy_from_slice(&0x1555u16.to_le_bytes());
+                    }
+                }
+                let matrix = Matrix::from_bytes(rows, cols, dtype, data).unwrap();
+                let x: Vec<f64> = (0..cols).map(|_| if extreme { -1.0 } else { lcg(&mut seed) }).collect();
+                let plain = backend("none").matmul(&matrix, &[&x, &x], None).unwrap();
+                let best = backend("auto").matmul(&matrix, &[&x, &x], None).unwrap();
+                assert!(plain[0].iter().all(|v| v.is_finite()), "{dtype}");
+                assert_eq!(plain, best, "{dtype} extreme={extreme}");
+            }
+        }
+    }
+
+    #[test]
+    fn half_precision_attention_is_close_and_repeatable() {
+        let mut seed = 5;
+        // Una cabeza de 20: 16 sumas parciales y una cola.
+        let (heads, kv_heads, head_dim, positions) = (4, 2, 20, 9);
+        let mut rows = || -> Vec<Vec<f64>> {
+            (0..kv_heads)
+                .map(|_| (0..positions * head_dim).map(|_| lcg(&mut seed)).collect())
+                .collect()
+        };
+        let (keys, values) = (rows(), rows());
+        let half = |rows: &[Vec<f64>]| -> Vec<Vec<f32>> {
+            rows.iter().map(|r| r.iter().map(|&v| v as f32).collect()).collect()
+        };
+        let (keys32, values32) = (half(&keys), half(&values));
+        let q: Vec<f64> = (0..heads * head_dim).map(|_| lcg(&mut seed)).collect();
+        for cap in [None, Some(2.0)] {
+            let exact = Accel::native()
+                .unwrap()
+                .attend(&q, &keys, &values, heads, kv_heads, head_dim, 2, 0.4, cap)
+                .unwrap();
+            let run = |threads: usize, simd: &str| {
+                let options = AccelOptions {
+                    threads: Some(threads),
+                    chunk_macs: Some(1),
+                    simd: Some(simd.into()),
+                    fast: Some(true),
+                };
+                let accel = Accel::with_options("native", options).unwrap();
+                accel
+                    .attend_rows(&q, &keys32, &values32, heads, kv_heads, head_dim, 2, 0.4, cap)
+                    .unwrap()
+            };
+            let got = run(1, "none");
+            assert_eq!(got, run(4, "auto"));
+            for (a, b) in exact.iter().zip(&got) {
+                assert!((a - b).abs() < 1e-5, "{a} {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_panic_in_any_thread_is_not_lost() {
+        let options = AccelOptions {
+            threads: Some(4),
+            ..AccelOptions::default()
+        };
+        let accel = Accel::with_options("native", options).unwrap();
+        let mut items = vec![0usize; 100];
+        accel.for_each(&mut items, |i, item| *item = i + 1);
+        assert!(items.iter().enumerate().all(|(i, &v)| v == i + 1));
+        for bad in [0, 50, 99] {
+            let run = std::panic::AssertUnwindSafe(|| {
+                accel.for_each(&mut items, |i, _| {
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                    assert!(i != bad);
+                })
+            });
+            assert!(std::panic::catch_unwind(run).is_err());
         }
     }
 }
