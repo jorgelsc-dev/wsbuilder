@@ -585,7 +585,9 @@ install_llm(&mut app, Some(repositorio.into()), LlmRoutes::default())?;  // /api
   (`Q4_0`…`Q8_0`, `Q2_K`…`Q6_K`) sem dequantizar, multiplicadas por linhas em
   um pool de threads com uma ordem de somas fixa: o resultado é o mesmo com
   qualquer número de threads e com ou sem AVX2. O modo `fast` (int8, como o
-  llama.cpp) é opcional.
+  llama.cpp; `GraphModelOptions { fast: Some(true), .. }` ou
+  `WSBUILDER_ACCEL_FAST=1`) é opcional: aproxima os produtos, guarda o cache
+  KV em `f32` e é bem mais rápido com AVX2 (`examples/llm_bench.rs` mede isso).
 - **GGUF** (`graph_convert.rs`): um `.gguf` é executado como está, mapeado
   em memória e pré-carregado no cache de páginas, ou é convertido para o formato
   de grafo (F32/F16/BF16, quantizados byte a byte).
@@ -595,7 +597,8 @@ install_llm(&mut app, Some(repositorio.into()), LlmRoutes::default())?;  // /api
   backend nativo, o de grafos ou qualquer servidor OpenAI, e rotas HTTP com
   streaming NDJSON e SSE compatíveis com clientes da OpenAI.
 - **Testes:** `tests/accel.rs` compara os kernels com resultados de
-  referência bit a bit; `tests/llm.rs` cobre o repositório, os downloads
+  referência bit a bit; `tests/graph.rs` executa um modelo minúsculo em lotes e
+  passo a passo; `tests/llm.rs` cobre o repositório, os downloads
   (redirecionamentos, retomada, checksums), os backends e as rotas HTTP.
 
 ## Módulos

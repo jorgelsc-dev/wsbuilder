@@ -852,7 +852,51 @@ fn stacked_matrix(store: &dyn TensorStore, names: &[String], rows: usize, cols: 
 /// `(cos, sin)` de una posición.
 type Angles = Arc<(Vec<f64>, Vec<f64>)>;
 /// Las claves y valores de una atención: un vector por cabeza KV.
-type SlotRows = (Vec<Vec<f64>>, Vec<Vec<f64>>);
+/// Filas de claves y de valores de una atención, una por cabeza KV.
+#[derive(Clone, Debug)]
+enum SlotRows {
+    /// Exactas, para los núcleos `native` y `reference`.
+    F64(Vec<Vec<f64>>, Vec<Vec<f64>>),
+    /// La mitad de memoria, para el modo `fast`.
+    F32(Vec<Vec<f32>>, Vec<Vec<f32>>),
+}
+
+impl SlotRows {
+    fn new(heads: usize, half: bool) -> SlotRows {
+        if half {
+            SlotRows::F32(vec![Vec::new(); heads], vec![Vec::new(); heads])
+        } else {
+            SlotRows::F64(vec![Vec::new(); heads], vec![Vec::new(); heads])
+        }
+    }
+
+    fn heads(&self) -> usize {
+        match self {
+            SlotRows::F64(keys, _) => keys.len(),
+            SlotRows::F32(keys, _) => keys.len(),
+        }
+    }
+
+    /// Recorta cada fila a `length` posiciones de las `held` que tiene.
+    fn trim(&mut self, length: usize, held: usize, width: Option<usize>) {
+        fn cut<T>(rows: &mut [Vec<T>], length: usize, held: usize, width: Option<usize>) {
+            for row in rows {
+                let width = width.unwrap_or(row.len().checked_div(held).unwrap_or(0));
+                row.truncate(length * width);
+            }
+        }
+        match self {
+            SlotRows::F64(keys, values) => {
+                cut(keys, length, held, width);
+                cut(values, length, held, width);
+            }
+            SlotRows::F32(keys, values) => {
+                cut(keys, length, held, width);
+                cut(values, length, held, width);
+            }
+        }
+    }
+}
 
 /// Ángulos de una configuración de RoPE, guardados por posición.
 pub struct Rope {
@@ -1023,7 +1067,8 @@ static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 /// `length` cuenta las posiciones guardadas y `tokens` sus ids. Una llamada
 /// cuyo prompt empieza por los mismos ids reutiliza esas posiciones
 /// ([`common_prefix`](Self::common_prefix), [`truncate`](Self::truncate)).
-/// Una caché es de una secuencia (una conversación).
+/// Una caché es de una secuencia (una conversación). La de un modelo en modo
+/// `fast` guarda `f32`; las demás, `f64`.
 #[derive(Clone, Debug, Default)]
 pub struct GraphCache {
     slots: Vec<SlotRows>,
@@ -1044,10 +1089,7 @@ impl GraphCache {
             }
         }
         Ok(GraphCache {
-            slots: slots
-                .iter()
-                .map(|&heads| (vec![Vec::new(); heads], vec![Vec::new(); heads]))
-                .collect(),
+            slots: slots.iter().map(|&heads| SlotRows::new(heads, false)).collect(),
             head_dims: head_dims.map(<[usize]>::to_vec),
             length: 0,
             tokens: Vec::new(),
@@ -1072,15 +1114,8 @@ impl GraphCache {
     fn trim(&mut self, length: usize, head_dims: Option<&[usize]>) {
         let dims = self.head_dims.clone().or_else(|| head_dims.map(<[usize]>::to_vec));
         let held = self.length;
-        for (index, (keys, values)) in self.slots.iter_mut().enumerate() {
-            for row in keys.iter_mut().chain(values.iter_mut()) {
-                let width = match &dims {
-                    Some(dims) => dims[index],
-                    None if held > 0 => row.len() / held,
-                    None => 0,
-                };
-                row.truncate(length * width);
-            }
+        for (index, rows) in self.slots.iter_mut().enumerate() {
+            rows.trim(length, held, dims.as_ref().map(|dims| dims[index]));
         }
         self.tokens.truncate(length);
         self.length = length;
@@ -1088,7 +1123,7 @@ impl GraphCache {
 
     fn layout(&self) -> (Vec<usize>, Option<&Vec<usize>>) {
         (
-            self.slots.iter().map(|(k, _)| k.len()).collect(),
+            self.slots.iter().map(SlotRows::heads).collect(),
             self.head_dims.as_ref(),
         )
     }
@@ -1268,6 +1303,41 @@ impl Op {
 
     fn run(&self, env: &mut [Vec<f64>], position: usize, ctx: &mut Ctx<'_>) -> GraphResult<()> {
         let accel = ctx.accel;
+        let Op::Attention {
+            q,
+            k,
+            v,
+            out,
+            heads,
+            kv_heads,
+            head_dim,
+            scale,
+            window,
+            softcap,
+            slot,
+        } = self
+        else {
+            return self.run_local(env, position, accel);
+        };
+        let start = window.map_or(0, |w| (position + 1).saturating_sub(w));
+        macro_rules! attend {
+            ($keys:expr, $values:expr) => {{
+                accel.append_rows($keys, $values, &[&env[*k]], &[&env[*v]], *kv_heads, *head_dim)?;
+                accel.attend_rows(
+                    &env[*q], $keys, $values, *heads, *kv_heads, *head_dim, start, *scale, *softcap,
+                )?
+            }};
+        }
+        env[*out] = match &mut ctx.cache.slots[*slot] {
+            SlotRows::F64(keys, values) => attend!(keys, values),
+            SlotRows::F32(keys, values) => attend!(keys, values),
+        };
+        Ok(())
+    }
+
+    /// Las operaciones que no tocan la caché: con entornos distintos se pueden
+    /// ejecutar a la vez.
+    fn run_local(&self, env: &mut [Vec<f64>], position: usize, accel: &Accel) -> GraphResult<()> {
         match self {
             Op::RmsNorm { src, out, weight, eps } => env[*out] = accel::rms_norm(&env[*src], weight, *eps),
             Op::HeadRmsNorm {
@@ -1334,26 +1404,7 @@ impl Op {
                 let angles = rope.angles(position);
                 env[*out] = accel::rope(&env[*src], &angles.0, &angles.1, *head_dim, *half, *interleaved);
             }
-            Op::Attention {
-                q,
-                k,
-                v,
-                out,
-                heads,
-                kv_heads,
-                head_dim,
-                scale,
-                window,
-                softcap,
-                slot,
-            } => {
-                let (keys, values) = &mut ctx.cache.slots[*slot];
-                accel.append_kv(keys, values, &[&env[*k]], &[&env[*v]], *kv_heads, *head_dim)?;
-                let start = window.map_or(0, |w| (position + 1).saturating_sub(w));
-                env[*out] = accel.attend(
-                    &env[*q], keys, values, *heads, *kv_heads, *head_dim, start, *scale, *softcap,
-                )?;
-            }
+            Op::Attention { .. } => return value_err("the attention needs the cache"),
             Op::Moe(moe) => env[moe.out] = moe.run(&env[moe.src], accel)?,
         }
         Ok(())
@@ -1396,19 +1447,26 @@ impl Op {
                 softcap,
                 slot,
             } => {
-                let (keys, values) = &mut ctx.cache.slots[*slot];
                 let ks: Vec<&[f64]> = envs.iter().map(|env| env[*k].as_slice()).collect();
                 let vs: Vec<&[f64]> = envs.iter().map(|env| env[*v].as_slice()).collect();
-                accel.append_kv(keys, values, &ks, &vs, *kv_heads, *head_dim)?;
                 let starts: Vec<usize> = positions
                     .iter()
                     .map(|&p| window.map_or(0, |w| (p + 1).saturating_sub(w)))
                     .collect();
                 let lengths: Vec<usize> = positions.iter().map(|p| p + 1).collect();
                 let qs: Vec<&[f64]> = envs.iter().map(|env| env[*q].as_slice()).collect();
-                let results = accel.attend_batch(
-                    &qs, keys, values, *heads, *kv_heads, *head_dim, &starts, &lengths, *scale, *softcap,
-                )?;
+                macro_rules! attend {
+                    ($keys:expr, $values:expr) => {{
+                        accel.append_rows($keys, $values, &ks, &vs, *kv_heads, *head_dim)?;
+                        accel.attend_batch_rows(
+                            &qs, $keys, $values, *heads, *kv_heads, *head_dim, &starts, &lengths, *scale, *softcap,
+                        )?
+                    }};
+                }
+                let results = match &mut ctx.cache.slots[*slot] {
+                    SlotRows::F64(keys, values) => attend!(keys, values),
+                    SlotRows::F32(keys, values) => attend!(keys, values),
+                };
                 for (env, result) in envs.iter_mut().zip(results) {
                     env[*out] = result;
                 }
@@ -1421,6 +1479,16 @@ impl Op {
         }
         Ok(())
     }
+}
+
+/// Ejecuta `ops`, que no tocan la caché, para cada token de un lote. Cada token
+/// tiene su entorno, así que se reparten entre los hilos con el mismo resultado.
+fn run_group(ops: &[Op], envs: &mut [Vec<Vec<f64>>], positions: &[usize], accel: &Accel) -> GraphResult<()> {
+    let mut items: Vec<_> = envs.iter_mut().map(|env| (env, Ok(()))).collect();
+    accel.for_each(&mut items, |i, (env, result)| {
+        *result = ops.iter().try_for_each(|op| op.run_local(env, positions[i], accel));
+    });
+    items.into_iter().try_for_each(|(_, result)| result)
 }
 
 impl Moe {
@@ -2743,7 +2811,8 @@ pub struct GraphModelOptions {
     pub backend: Option<Arc<Accel>>,
     /// `false` no fusiona las operaciones `linear` consecutivas.
     pub no_fuse: bool,
-    /// Modo int8 (`None` sigue a `$WSBUILDER_ACCEL_FAST`).
+    /// Modo int8, aproximado y más rápido, con la caché KV en `f32` (`None`
+    /// sigue a `$WSBUILDER_ACCEL_FAST`).
     pub fast: Option<bool>,
 }
 
@@ -3130,6 +3199,13 @@ impl GraphModel {
     /// Una [`GraphCache`] vacía para una secuencia de este modelo.
     pub fn new_cache(&self) -> GraphCache {
         let mut cache = GraphCache::new(&self.attention_heads, Some(&self.attention_dims)).expect("one dim per slot");
+        if self.accel.fast() {
+            cache.slots = self
+                .attention_heads
+                .iter()
+                .map(|&heads| SlotRows::new(heads, true))
+                .collect();
+        }
         cache.owner = Some(self.owner);
         cache
     }
@@ -3261,13 +3337,16 @@ impl GraphModel {
                 };
                 for ops in &compiled.blocks {
                     let mut envs: Vec<Vec<Vec<f64>>> = xs.into_iter().map(|x| GraphModel::env(&compiled, x)).collect();
-                    for op in ops {
+                    let mut rest = ops.as_slice();
+                    while let Some((op, tail)) = rest.split_first() {
                         if op.batched() {
                             op.run_batch(&mut envs, &positions, &mut ctx)?;
+                            rest = tail;
                         } else {
-                            for (env, &position) in envs.iter_mut().zip(&positions) {
-                                op.run(env, position, &mut ctx)?;
-                            }
+                            let count = rest.iter().take_while(|op| !op.batched()).count();
+                            let (group, tail) = rest.split_at(count);
+                            run_group(group, &mut envs, &positions, accel)?;
+                            rest = tail;
                         }
                     }
                     xs = envs.into_iter().map(|mut env| std::mem::take(&mut env[0])).collect();

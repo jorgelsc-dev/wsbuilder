@@ -75,8 +75,10 @@ src/bpe.rs        BPETokenizer (tokenizer.json, GGUF gpt2), pre-tokenizadores a 
 src/spm.rs        SentencePieceTokenizer (GGUF llama), orden de fusion de llama.cpp
 src/ia_lm.rs      ByteLanguageModel, sample_token, NativeBackend, submit_lm_training_task
 src/accel.rs      Matrix (F32/F64/F16/BF16/ggml por partes, mmap), Accel (Native/Reference, pool de hilos,
-                  fast int8), kernels con orden de sumas fijo (mismos bits con cualquier numero de hilos)
-src/graph.rs      read_graph_spec, GraphTokenizer, TensorStore, compilador de ops (fusiones), GraphCache,
+                  fast int8 con AVX2), kernels con orden de sumas fijo (mismos bits con cualquier numero
+                  de hilos y con o sin AVX2)
+src/graph.rs      read_graph_spec, GraphTokenizer, TensorStore, compilador de ops (fusiones), GraphCache
+                  (f64; f32 en modo fast),
                   plantillas de chat, GraphModel (prefill por lotes, stream), GraphStream, GraphBackend
 src/graph_convert.rs ARCHITECTURES, build_graph desde metadatos GGUF, convert_to_graph, GGUFWeights
                   (mmap + precarga con sendfile), open_gguf, graph_tensors
@@ -104,6 +106,7 @@ tests/bpe.rs      pre-tokenizadores, encode/decode, errores y chat contra tests/
 tests/spm.rs      SentencePiece contra tests/data/spm
 tests/ia_lm.rs    pesos, generacion y NDJSON bit a bit contra tests/data/ia_lm
 tests/accel.rs    kernels nativo, fast y de referencia bit a bit contra tests/data/accel
+tests/graph.rs    modelo diminuto en memoria: prefill por lotes = paso a paso, fast ~ exacto, cache
 tests/llm.rs      hub HTTP local (descargas, redirecciones, Range), almacen, backend OpenAI falso, rutas
 tests/pqc.rs      ML-KEM y ML-DSA contra vectores ACVP del NIST (tests/data/; MLKEM_ACVP y
                   MLDSA_ACVP=juego completo) y claves/tokens/sellos guardados (pqc_vectors.txt)
@@ -114,7 +117,7 @@ tests/data/       datos de referencia de las pruebas (no van en el paquete de cr
 examples/         hello (API), chat (difusion WS), bench (carga), rpc (servicio/cliente), proxy (edge),
                   dns (servidor + bench), mdns (publish/discover/resolve), h2bench (carga h2c/h2 TLS),
                   https (servidor TLS con CA local), http3 (h3 + h1/h2 en el mismo puerto, cliente),
-                  crypto_bench (primitivas)
+                  crypto_bench (primitivas), llm_bench (tokens/s de un GGUF)
 .github/workflows ci.yml (solo Linux: fmt, clippy, tests, doc, MSRV 1.75, Wycheproof, cobertura,
                   publish --dry-run), crypto.yml (Wycheproof en su ultima version, semanal),
                   release.yml (boton manual: version por Conventional Commits, borrador de release
