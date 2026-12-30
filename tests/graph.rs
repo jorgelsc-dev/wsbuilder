@@ -1,6 +1,7 @@
 //! El motor de grafos con un modelo diminuto en memoria: el prefill por lotes
-//! da lo mismo que un paso por token, y el modo `fast` (int8 y caché `f32`) no
-//! depende de los hilos ni de AVX2 y se parece al exacto.
+//! da lo mismo que un paso por token, y el modo `fast` (int8 y caché `f16`) no
+//! depende de los hilos ni de AVX2 y se parece al exacto. Una caché guardada en
+//! un fichero sigue donde estaba.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,7 +14,11 @@ const HIDDEN: usize = 64;
 const VOCAB: usize = 48;
 
 /// Matrices Q8_0 y vectores a uno, según el nombre.
-struct Tiny;
+#[derive(Default)]
+struct Tiny {
+    /// El fichero de pesos que dice tener.
+    file: Option<PathBuf>,
+}
 
 fn shape(name: &str) -> Vec<usize> {
     match name.rsplit('.').next().unwrap() {
@@ -90,7 +95,7 @@ impl TensorStore for Tiny {
         0
     }
     fn file_path(&self) -> Option<PathBuf> {
-        None
+        self.file.clone()
     }
     fn close(&self) {}
 }
@@ -117,6 +122,10 @@ const SPEC: &str = r#"{"format": "wsbuilder-graph", "version": 1, "weights": "w"
  {"op": "linear", "in": ["x"], "out": "logits", "weight": "head"}]}}}"#;
 
 fn model(name: &str, fast: bool, threads: usize, simd: &str) -> GraphModel {
+    model_from(Tiny::default(), name, fast, threads, simd)
+}
+
+fn model_from(store: Tiny, name: &str, fast: bool, threads: usize, simd: &str) -> GraphModel {
     let options = AccelOptions {
         threads: Some(threads),
         chunk_macs: Some(256),
@@ -127,7 +136,7 @@ fn model(name: &str, fast: bool, threads: usize, simd: &str) -> GraphModel {
         backend: Some(Arc::new(Accel::with_options(name, options).unwrap())),
         ..GraphModelOptions::default()
     };
-    GraphModel::new(Json::parse(SPEC).unwrap(), Box::new(Tiny), None, None, &options).unwrap()
+    GraphModel::new(Json::parse(SPEC).unwrap(), Box::new(store), None, None, &options).unwrap()
 }
 
 /// Los logits tras `ids`, con prefill por lotes o paso a paso.
@@ -207,4 +216,63 @@ fn a_cache_made_by_hand_works_in_both_modes() {
         assert_eq!(cache.length, 10);
         assert!(model.forward(VOCAB as u32, 10, &mut cache).is_err());
     }
+}
+
+#[test]
+fn a_saved_cache_continues_where_it_was() {
+    let dir = std::env::temp_dir().join(format!("wsbuilder-kv-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (weights, saved) = (dir.join("weights"), dir.join("cache.kv"));
+    std::fs::write(&weights, "uno").unwrap();
+    let load = |fast: bool| {
+        let store = Tiny {
+            file: Some(weights.clone()),
+        };
+        model_from(store, "native", fast, 2, "auto")
+    };
+    let ids = ids(41);
+    for fast in [false, true] {
+        let first = load(fast);
+        let mut cache = first.new_cache();
+        first.prefill(&ids[..40], &mut cache).unwrap();
+        first.save_cache(&cache, &saved).unwrap();
+        let expected = first.forward(ids[40], 40, &mut cache).unwrap();
+
+        // Otro proceso: el modelo se vuelve a cargar.
+        let second = load(fast);
+        let mut cache = second.load_cache(&saved).unwrap();
+        assert_eq!((cache.length, &cache.tokens[..]), (40, &ids[..40]));
+        assert_eq!(
+            second.forward(ids[40], 40, &mut cache).unwrap(),
+            expected,
+            "fast={fast}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&saved).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    let whole = std::fs::read(&saved).unwrap();
+    let model = load(true);
+    let error = |model: &GraphModel| model.load_cache(&saved).unwrap_err().to_string();
+    for cut in [0, 20, 60, whole.len() - 1] {
+        std::fs::write(&saved, &whole[..cut]).unwrap();
+        assert!(error(&model).contains(if cut < 56 { "not a saved cache" } else { "incomplete" }));
+    }
+    // Unas posiciones absurdas no reservan memoria.
+    let mut huge = whole.clone();
+    huge[48..56].copy_from_slice(&u64::MAX.to_le_bytes());
+    std::fs::write(&saved, &huge).unwrap();
+    assert!(error(&model).contains("max_context"));
+    // Otros pesos en el mismo sitio.
+    std::fs::write(&saved, &whole).unwrap();
+    assert!(model.load_cache(&saved).is_ok());
+    std::fs::write(&weights, "otros pesos").unwrap();
+    assert!(error(&load(true)).contains("another model"));
+    // Un modelo que no está en un fichero.
+    let memory = self::model("native", true, 1, "auto");
+    assert!(memory.save_cache(&memory.new_cache(), &saved).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
 }

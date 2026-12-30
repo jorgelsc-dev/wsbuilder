@@ -78,7 +78,7 @@ src/accel.rs      Matrix (F32/F64/F16/BF16/ggml por partes, mmap), Accel (Native
                   fast int8 con AVX2), kernels con orden de sumas fijo (mismos bits con cualquier numero
                   de hilos y con o sin AVX2)
 src/graph.rs      read_graph_spec, GraphTokenizer, TensorStore, compilador de ops (fusiones), GraphCache
-                  (f64; f32 en modo fast),
+                  (f64; f16 en modo fast; se guarda en un fichero: graph/saved.rs),
                   plantillas de chat, GraphModel (prefill por lotes, stream), GraphStream, GraphBackend
 src/graph_convert.rs ARCHITECTURES, build_graph desde metadatos GGUF, convert_to_graph, GGUFWeights
                   (mmap + precarga con sendfile), open_gguf, graph_tensors
