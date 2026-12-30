@@ -1218,26 +1218,30 @@ impl Accel {
         let count = xs.len();
         let mut acts: Vec<Q8Activations> = xs.iter().map(|_| Q8Activations::default()).collect();
         self.for_each(&mut acts, |v, act| *act = Q8Activations::new(xs[v], size));
-        let block_rows = (self.chunk_macs / (cols * count).max(1)).max(1);
+        // Grupos enteros de TILE filas: comparten cada lectura de la entrada.
+        let block_rows = (self.chunk_macs / (cols * count).max(1)).max(1).next_multiple_of(TILE);
         let blocks = rows.div_ceil(block_rows);
         let next = AtomicUsize::new(0);
         let target = OutPtr(out.as_mut_ptr());
         let (acts, avx2) = (&acts, self.avx2);
         let job = || {
-            let mut unpacked = vec![QBlock::default(); cols / size];
-            let mut w = vec![0u8; cols];
+            let mut tile = Tile::new(matrix);
             loop {
                 let block = next.fetch_add(1, Ordering::Relaxed);
                 if block >= blocks {
                     break;
                 }
-                for r in block * block_rows..rows.min((block + 1) * block_rows) {
-                    unpack_row(avx2, matrix.dtype, matrix.row_data(r), cols, &mut unpacked, &mut w);
+                let end = rows.min((block + 1) * block_rows);
+                for first in (block * block_rows..end).step_by(TILE) {
+                    let held = TILE.min(end - first);
+                    tile.unpack(avx2, first, held);
                     for (v, act) in acts.iter().enumerate() {
-                        let value = dot_row(avx2, size, &unpacked, &w, act, cols);
-                        let value = bias.map_or(value, |b| value + b[r]);
-                        // SAFETY: la fila r de cada vector solo la escribe este bloque.
-                        unsafe { target.write(v * rows + r, value) };
+                        let values = tile.dot(avx2, act);
+                        for (r, value) in (first..first + held).zip(values) {
+                            let value = bias.map_or(value, |b| value + b[r]);
+                            // SAFETY: la fila r de cada vector solo la escribe este bloque.
+                            unsafe { target.write(v * rows + r, value) };
+                        }
                     }
                 }
             }
@@ -1615,16 +1619,11 @@ fn read_u32(data: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]])
 }
 
-fn unpack_32(dtype: MatrixDtype, data: &[u8], w: &mut [u8], p: &mut QBlock) {
-    p.m = 0.0;
-    p.d = half_at(data, 0);
+/// Los pesos de un bloque de 32 (Q4_0, Q4_1, Q5_0 o Q5_1).
+#[inline(always)]
+fn unpack_32(dtype: MatrixDtype, data: &[u8], w: &mut [u8]) {
     let mut put = |k: usize, value: i32| w[k] = value as i8 as u8;
     match dtype {
-        MatrixDtype::Q8_0 => {
-            for k in 0..32 {
-                put(k, data[2 + k] as i8 as i32);
-            }
-        }
         MatrixDtype::Q4_0 => {
             for k in 0..16 {
                 put(k, (data[2 + k] & 0x0f) as i32 - 8);
@@ -1632,7 +1631,6 @@ fn unpack_32(dtype: MatrixDtype, data: &[u8], w: &mut [u8], p: &mut QBlock) {
             }
         }
         MatrixDtype::Q4_1 => {
-            p.m = half_at(data, 2);
             for k in 0..16 {
                 put(k, (data[4 + k] & 0x0f) as i32);
                 put(k + 16, (data[4 + k] >> 4) as i32);
@@ -1649,7 +1647,6 @@ fn unpack_32(dtype: MatrixDtype, data: &[u8], w: &mut [u8], p: &mut QBlock) {
             }
         }
         _ => {
-            p.m = half_at(data, 2);
             let qh = read_u32(data, 4);
             for k in 0..16 {
                 put(k, ((data[8 + k] & 0x0f) as u32 | (((qh >> k) << 4) & 0x10)) as i32);
@@ -1790,61 +1787,294 @@ fn k_quants(dtype: MatrixDtype, data: &[u8], w: &mut [u8]) {
     }
 }
 
-fn unpack_row_q8(dtype: MatrixDtype, row: &[u8], cols: usize, blocks: &mut [QBlock], w: &mut [u8]) {
-    let (size, bytes) = dtype.block();
-    for b in 0..cols / size {
-        let data = &row[bytes * b..bytes * (b + 1)];
-        if size == 32 {
-            unpack_32(dtype, data, &mut w[32 * b..32 * (b + 1)], &mut blocks[b]);
-        } else {
-            k_scales(dtype, data, &mut blocks[b]);
-            k_quants(dtype, data, &mut w[256 * b..256 * (b + 1)]);
-        }
+fn unpack_row_k(dtype: MatrixDtype, row: &[u8], blocks: &mut [QBlock], w: &mut [u8]) {
+    let rows = row
+        .chunks_exact(dtype.block().1)
+        .zip(blocks)
+        .zip(w.chunks_exact_mut(256));
+    for ((data, block), out) in rows {
+        k_scales(dtype, data, block);
+        k_quants(dtype, data, out);
     }
 }
 
-/// [`unpack_row_q8`] con la mejor versión para la CPU.
-fn unpack_row(avx2: bool, dtype: MatrixDtype, row: &[u8], cols: usize, blocks: &mut [QBlock], w: &mut [u8]) {
+#[inline(always)]
+fn unpack_row_32(dtype: MatrixDtype, row: &[u8], w: &mut [u8]) {
+    for (data, out) in row.chunks_exact(dtype.block().1).zip(w.chunks_exact_mut(32)) {
+        unpack_32(dtype, data, out);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn unpack_row_32_avx2(dtype: MatrixDtype, row: &[u8], w: &mut [u8]) {
+    unpack_row_32(dtype, row, w)
+}
+
+/// Filas que se desempaquetan y multiplican juntas en el modo rápido.
+const TILE: usize = 4;
+
+/// [`TILE`] filas de una matriz con sus pesos en int8, listas para multiplicar.
+struct Tile<'a> {
+    matrix: &'a Matrix,
+    /// Bloques por fila.
+    count: usize,
+    first: usize,
+    held: usize,
+    /// Escalas de los bloques de 256, una fila tras otra.
+    blocks: Vec<QBlock>,
+    /// Pesos, una fila tras otra. Los de Q8_0 se leen de la matriz.
+    w: Vec<u8>,
+    /// `d` y `m` de cada bloque, en `f64` y juntos los de las [`TILE`] filas.
+    d: Vec<[f64; TILE]>,
+    m: Vec<[f64; TILE]>,
+}
+
+impl<'a> Tile<'a> {
+    fn new(matrix: &'a Matrix) -> Tile<'a> {
+        let (size, _) = matrix.dtype.block();
+        let count = matrix.cols / size;
+        let copied = matrix.dtype != MatrixDtype::Q8_0;
+        Tile {
+            matrix,
+            count,
+            first: 0,
+            held: 0,
+            blocks: vec![QBlock::default(); if size == 256 { TILE * count } else { 0 }],
+            w: vec![0; if copied { TILE * matrix.cols } else { 0 }],
+            d: vec![[0.0; TILE]; count],
+            m: vec![[0.0; TILE]; count],
+        }
+    }
+
+    /// Prepara `held` filas desde `first`.
+    fn unpack(&mut self, avx2: bool, first: usize, held: usize) {
+        (self.first, self.held) = (first, held);
+        let (dtype, cols, count) = (self.matrix.dtype, self.matrix.cols, self.count);
+        let (size, bytes) = dtype.block();
+        for r in 0..held {
+            let row = self.matrix.row_data(first + r);
+            if size == 256 {
+                let blocks = &mut self.blocks[r * count..(r + 1) * count];
+                unpack_row(avx2, dtype, row, blocks, &mut self.w[r * cols..(r + 1) * cols]);
+                for (b, block) in blocks.iter().enumerate() {
+                    (self.d[b][r], self.m[b][r]) = (block.d as f64, block.m as f64);
+                }
+                continue;
+            }
+            let minimum = matches!(dtype, MatrixDtype::Q4_1 | MatrixDtype::Q5_1);
+            for (b, data) in row.chunks_exact(bytes).enumerate() {
+                self.d[b][r] = half_at(data, 0) as f64;
+                self.m[b][r] = if minimum { half_at(data, 2) as f64 } else { 0.0 };
+            }
+            if dtype != MatrixDtype::Q8_0 {
+                unpack_row(avx2, dtype, row, &mut [], &mut self.w[r * cols..(r + 1) * cols]);
+            }
+        }
+    }
+
+    /// Los pesos de una fila y cuántos bytes separan el principio de dos bloques.
+    fn weights(&self, r: usize) -> (&[u8], usize) {
+        let (cols, dtype) = (self.matrix.cols, self.matrix.dtype);
+        let (size, bytes) = dtype.block();
+        if dtype == MatrixDtype::Q8_0 {
+            (&self.matrix.row_data(self.first + r)[2..], bytes)
+        } else {
+            (&self.w[r * cols..(r + 1) * cols], size)
+        }
+    }
+
+    /// El producto de cada fila por `x`: solo valen los `held` primeros.
+    fn dot(&self, avx2: bool, x: &Q8Activations) -> [f64; TILE] {
+        let large = self.matrix.dtype.block().0 == 256;
+        #[cfg(target_arch = "x86_64")]
+        if avx2 {
+            // SAFETY: la CPU tiene AVX2 (comprobado al crear el backend) y las
+            // funciones comprueban la longitud de los datos.
+            return unsafe {
+                if large {
+                    dot_tile_k_avx2(self, x)
+                } else {
+                    dot_tile_32_avx2(self, x)
+                }
+            };
+        }
+        let _ = avx2;
+        let mut out = [0.0; TILE];
+        for (r, slot) in out.iter_mut().enumerate().take(self.held) {
+            *slot = if large {
+                dot_row_k(self, r, x)
+            } else {
+                dot_row_32(self, r, x)
+            };
+        }
+        out
+    }
+}
+
+/// Desempaqueta una fila con la mejor versión para la CPU. `blocks` recibe las
+/// escalas de los bloques de 256; los de 32 no lo usan.
+fn unpack_row(avx2: bool, dtype: MatrixDtype, row: &[u8], blocks: &mut [QBlock], w: &mut [u8]) {
+    let large = dtype.block().0 == 256;
     #[cfg(target_arch = "x86_64")]
     if avx2 {
         // SAFETY: la CPU tiene AVX2 (comprobado al crear el backend).
-        return unsafe { unpack_row_avx2(dtype, row, cols, blocks, w) };
-    }
-    let _ = avx2;
-    unpack_row_q8(dtype, row, cols, blocks, w);
-}
-
-/// El producto de una fila desempaquetada por `x`, con la mejor versión para la CPU.
-fn dot_row(avx2: bool, size: usize, blocks: &[QBlock], w: &[u8], x: &Q8Activations, cols: usize) -> f64 {
-    #[cfg(target_arch = "x86_64")]
-    if avx2 {
-        // SAFETY: la CPU tiene AVX2 (comprobado al crear el backend) y las
-        // funciones comprueban la longitud de los datos.
         return unsafe {
-            if size == 256 {
-                dot_row_k_avx2(blocks, w, x, cols)
+            if large {
+                unpack_row_k_avx2(dtype, row, blocks, w)
             } else {
-                dot_row_32_avx2(blocks, w, x, cols)
+                unpack_row_32_avx2(dtype, row, w)
             }
         };
     }
     let _ = avx2;
-    if size == 256 {
-        dot_row_k(blocks, w, &x.q, &x.d, &x.bsum, cols)
+    if large {
+        unpack_row_k(dtype, row, blocks, w);
     } else {
-        dot_row_32(blocks, w, &x.q, &x.d, &x.bsum, cols)
+        unpack_row_32(dtype, row, w);
     }
 }
 
-/// [`unpack_row_q8`] con los formatos más usados escritos para vectorizarse.
+/// [`dot_row_k`] de [`TILE`] filas a la vez con AVX2: cada trozo de la entrada
+/// se lee una vez para todas. Las mismas sumas enteras y el mismo orden en las
+/// de coma flotante, así que los mismos bits.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn unpack_row_avx2(dtype: MatrixDtype, row: &[u8], cols: usize, blocks: &mut [QBlock], w: &mut [u8]) {
-    let (size, bytes) = dtype.block();
+unsafe fn dot_tile_k_avx2(tile: &Tile<'_>, x: &Q8Activations) -> [f64; TILE] {
+    use std::arch::x86_64::*;
+    let (cols, count, held) = (tile.matrix.cols, tile.count, tile.held);
+    assert!(
+        cols == 256 * count
+            && (1..=TILE).contains(&held)
+            && tile.w.len() == TILE * cols
+            && tile.blocks.len() == TILE * count
+    );
+    assert!(x.q.len() == cols && x.d.len() == count && x.bsum.len() == 16 * count);
+    // Las filas que faltan repiten la última: su resultado no se usa.
+    let rows: [usize; TILE] = std::array::from_fn(|r| r.min(held - 1));
+    let fold = tile.blocks.first().is_some_and(|p| p.fold);
+    // Del par de escalas (a, b): ocho `a` y ocho `b`.
+    let spread = _mm256_broadcastsi128_si256(_mm_set1_epi16(0x0100));
+    let spread = _mm256_add_epi8(spread, _mm256_set_m128i(_mm_set1_epi8(2), _mm_setzero_si128()));
+    let mut acc = [_mm256_setzero_pd(); 4];
+    for b in 0..count {
+        let mut sums = [_mm256_setzero_si256(); TILE];
+        for s in 0..8 {
+            let at = 256 * b + 32 * s;
+            // SAFETY: `at + 32 <= cols`, y cada fila ocupa `cols` bytes de `w`.
+            let values = _mm256_loadu_si256(x.q.as_ptr().add(at).cast());
+            for (r, sum) in rows.into_iter().zip(&mut sums) {
+                let weights = _mm256_loadu_si256(tile.w.as_ptr().add(r * cols + at).cast());
+                // SAFETY: `r * count + b` está en `blocks` y `sc` tiene 16 valores.
+                let pair = tile.blocks.as_ptr().add(r * count + b);
+                let pair = (*pair).sc.as_ptr().add(2 * s).cast::<i32>().read_unaligned();
+                let scale = _mm256_shuffle_epi8(_mm256_set1_epi32(pair), spread);
+                let pairs = _mm256_maddubs_epi16(weights, values);
+                *sum = _mm256_add_epi32(*sum, _mm256_madd_epi16(pairs, scale));
+            }
+        }
+        // SAFETY: `bsum` y `mn` tienen 16 valores de 16 bits por bloque.
+        let bsum = _mm256_loadu_si256(x.bsum.as_ptr().add(16 * b).cast());
+        let mut mins = [_mm256_setzero_si256(); TILE];
+        for (r, min) in rows.into_iter().zip(&mut mins) {
+            let mn = _mm256_loadu_si256(tile.blocks[r * count + b].mn.as_ptr().cast());
+            *min = _mm256_madd_epi16(mn, bsum);
+        }
+        let (isum, msum) = (sum_rows(sums), sum_rows(mins));
+        let dx = _mm256_set1_pd(x.d[b]);
+        // SAFETY: `d` y `m` guardan cuatro `f64` por bloque.
+        let d = _mm256_mul_pd(_mm256_loadu_pd(tile.d[b].as_ptr()), dx);
+        let value = if fold {
+            _mm256_mul_pd(d, _mm256_cvtepi32_pd(_mm_sub_epi32(isum, msum)))
+        } else {
+            let m = _mm256_mul_pd(_mm256_loadu_pd(tile.m[b].as_ptr()), dx);
+            _mm256_sub_pd(
+                _mm256_mul_pd(d, _mm256_cvtepi32_pd(isum)),
+                _mm256_mul_pd(m, _mm256_cvtepi32_pd(msum)),
+            )
+        };
+        acc[b & 3] = _mm256_add_pd(acc[b & 3], value);
+    }
+    let total = _mm256_add_pd(_mm256_add_pd(acc[0], acc[1]), _mm256_add_pd(acc[2], acc[3]));
+    let mut out = [0.0; TILE];
+    // SAFETY: `out` tiene sitio para cuatro `f64`.
+    _mm256_storeu_pd(out.as_mut_ptr(), total);
+    out
+}
+
+/// La suma de los ocho `i32` de cada vector.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sum_rows(v: [std::arch::x86_64::__m256i; TILE]) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    let sums = _mm256_hadd_epi32(_mm256_hadd_epi32(v[0], v[1]), _mm256_hadd_epi32(v[2], v[3]));
+    _mm_add_epi32(_mm256_castsi256_si128(sums), _mm256_extracti128_si256::<1>(sums))
+}
+
+/// [`dot_row_32`] de [`TILE`] filas a la vez con AVX2: las mismas sumas enteras
+/// y las ocho sumas parciales en el mismo orden, así que los mismos bits.
+///
+/// `|w| <= 128` y `|q| <= 127`: `maddubs` no satura.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_tile_32_avx2(tile: &Tile<'_>, x: &Q8Activations) -> [f64; TILE] {
+    use std::arch::x86_64::*;
+    let (count, held) = (tile.count, tile.held);
+    assert!(x.q.len() == 32 * count && x.d.len() == count && x.bsum.len() == 2 * count);
+    assert!((1..=TILE).contains(&held) && tile.d.len() == count && tile.m.len() == count);
+    // Las filas que faltan repiten la última: su resultado no se usa.
+    let rows: [(&[u8], usize); TILE] = std::array::from_fn(|r| tile.weights(r.min(held - 1)));
+    for (w, stride) in rows {
+        assert!(count == 0 || w.len() >= stride * (count - 1) + 32);
+    }
+    let ones = _mm256_set1_epi16(1);
+    let mut acc = [(_mm256_setzero_pd(), _mm256_setzero_pd()); TILE];
+    let mut mins = _mm256_setzero_pd();
+    for b in 0..count {
+        // SAFETY: `q` tiene 32 bytes por bloque; `d` y `m`, cuatro `f64`.
+        let values = _mm256_loadu_si256(x.q.as_ptr().add(32 * b).cast());
+        let dx = _mm256_set1_pd(x.d[b]);
+        let mut scales = [0.0f64; TILE];
+        _mm256_storeu_pd(
+            scales.as_mut_ptr(),
+            _mm256_mul_pd(_mm256_loadu_pd(tile.d[b].as_ptr()), dx),
+        );
+        for ((&(w, stride), scale), (low, high)) in rows.iter().zip(&scales).zip(&mut acc) {
+            // SAFETY: `w` llega hasta el final del último bloque (comprobado arriba).
+            let weights = _mm256_loadu_si256(w.as_ptr().add(stride * b).cast());
+            let pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(weights), _mm256_sign_epi8(values, weights));
+            let sums = _mm256_madd_epi16(pairs, ones);
+            let scale = _mm256_broadcast_sd(scale);
+            let first = _mm256_cvtepi32_pd(_mm256_castsi256_si128(sums));
+            let second = _mm256_cvtepi32_pd(_mm256_extracti128_si256::<1>(sums));
+            *low = _mm256_add_pd(*low, _mm256_mul_pd(scale, first));
+            *high = _mm256_add_pd(*high, _mm256_mul_pd(scale, second));
+        }
+        let bsum = (x.bsum[2 * b] as i32 + x.bsum[2 * b + 1] as i32) as f64;
+        let m = _mm256_mul_pd(_mm256_loadu_pd(tile.m[b].as_ptr()), dx);
+        mins = _mm256_add_pd(mins, _mm256_mul_pd(m, _mm256_set1_pd(bsum)));
+    }
+    let mut out = [0.0f64; TILE];
+    // SAFETY: `out` y cada mitad de `lanes` tienen sitio para cuatro `f64`.
+    _mm256_storeu_pd(out.as_mut_ptr(), mins);
+    for (slot, (low, high)) in out.iter_mut().zip(acc) {
+        let mut lanes = [0.0f64; 8];
+        _mm256_storeu_pd(lanes.as_mut_ptr(), low);
+        _mm256_storeu_pd(lanes.as_mut_ptr().add(4), high);
+        *slot += sum8(&lanes);
+    }
+    out
+}
+
+/// [`unpack_row_k`] con los formatos más usados escritos para vectorizarse.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn unpack_row_k_avx2(dtype: MatrixDtype, row: &[u8], blocks: &mut [QBlock], w: &mut [u8]) {
+    let bytes = dtype.block().1;
     let rows = row
         .chunks_exact(bytes)
         .zip(blocks.iter_mut())
-        .zip(w.chunks_exact_mut(size));
+        .zip(w.chunks_exact_mut(256));
     match dtype {
         MatrixDtype::Q4_K => {
             for ((data, block), out) in rows {
@@ -1858,135 +2088,84 @@ unsafe fn unpack_row_avx2(dtype: MatrixDtype, row: &[u8], cols: usize, blocks: &
                 }
             }
         }
-        MatrixDtype::Q8_0 => {
+        MatrixDtype::Q6_K => {
+            use std::arch::x86_64::*;
+            let (nibble, two) = (_mm256_set1_epi8(0x0f), _mm256_set1_epi8(0x30));
             for ((data, block), out) in rows {
-                block.m = 0.0;
-                block.d = half_at(data, 0);
-                out.copy_from_slice(&data[2..]);
+                k_scales(dtype, data, block);
+                for (half, out) in out.chunks_exact_mut(128).enumerate() {
+                    // SAFETY: el bloque tiene 128 bytes de nibbles y 64 de bits
+                    // altos, y `out`, 128 bytes: 64 y 32 por mitad, y 4 x 32.
+                    let low = _mm256_loadu_si256(data.as_ptr().add(64 * half).cast());
+                    let next = _mm256_loadu_si256(data.as_ptr().add(64 * half + 32).cast());
+                    let high = _mm256_loadu_si256(data.as_ptr().add(128 + 32 * half).cast());
+                    let values = [
+                        (low, _mm256_slli_epi16::<4>(high)),
+                        (next, _mm256_slli_epi16::<2>(high)),
+                        (_mm256_srli_epi16::<4>(low), high),
+                        (_mm256_srli_epi16::<4>(next), _mm256_srli_epi16::<2>(high)),
+                    ];
+                    for (k, (nibbles, bits)) in values.into_iter().enumerate() {
+                        let value = _mm256_or_si256(_mm256_and_si256(nibbles, nibble), _mm256_and_si256(bits, two));
+                        _mm256_storeu_si256(out.as_mut_ptr().add(32 * k).cast(), value);
+                    }
+                }
             }
         }
-        _ => unpack_row_q8(dtype, row, cols, blocks, w),
-    }
-}
-
-/// [`dot_row_k`] con AVX2: las mismas sumas enteras, así que los mismos bits.
-///
-/// Los pesos desempaquetados no pasan de 63: `maddubs` no satura.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn dot_row_k_avx2(blocks: &[QBlock], w: &[u8], x: &Q8Activations, cols: usize) -> f64 {
-    use std::arch::x86_64::*;
-    let mut acc = [0.0f64; 4];
-    let vectors = w[..cols].chunks_exact(256).zip(x.q[..cols].chunks_exact(256));
-    let scales = blocks.iter().zip(&x.d).zip(x.bsum.chunks_exact(16));
-    for (b, ((w, q), ((p, &dx), bsum))) in vectors.zip(scales).enumerate() {
-        let mut sum = _mm256_setzero_si256();
-        for s in 0..8 {
-            // SAFETY: `w` y `q` tienen 256 bytes y `32 * s + 32 <= 256`.
-            let weights = _mm256_loadu_si256(w.as_ptr().add(32 * s).cast());
-            let values = _mm256_loadu_si256(q.as_ptr().add(32 * s).cast());
-            let scale = _mm256_set_m128i(_mm_set1_epi16(p.sc[2 * s + 1]), _mm_set1_epi16(p.sc[2 * s]));
-            let pairs = _mm256_maddubs_epi16(weights, values);
-            sum = _mm256_add_epi32(sum, _mm256_madd_epi16(pairs, scale));
-        }
-        // SAFETY: `mn` y `bsum` tienen 16 valores de 16 bits.
-        let mins = _mm256_madd_epi16(
-            _mm256_loadu_si256(p.mn.as_ptr().cast()),
-            _mm256_loadu_si256(bsum.as_ptr().cast()),
-        );
-        let (isum, msum) = (sum_epi32(sum), sum_epi32(mins));
-        acc[b & 3] += if p.fold {
-            (p.d as f64 * dx) * (isum - msum) as f64
-        } else {
-            (p.d as f64 * dx) * isum as f64 - (p.m as f64 * dx) * msum as f64
-        };
-    }
-    (acc[0] + acc[1]) + (acc[2] + acc[3])
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn sum_epi32(v: std::arch::x86_64::__m256i) -> i32 {
-    let mut lanes = [0i32; 8];
-    // SAFETY: `lanes` ocupa los 32 bytes que se escriben.
-    std::arch::x86_64::_mm256_storeu_si256(lanes.as_mut_ptr().cast(), v);
-    lanes.iter().sum()
-}
-
-/// [`dot_row_32`] con AVX2: las mismas sumas enteras y las ocho sumas
-/// parciales en el mismo orden, así que los mismos bits.
-///
-/// `|w| <= 128` y `|q| <= 127`: `maddubs` no satura.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn dot_row_32_avx2(blocks: &[QBlock], w: &[u8], x: &Q8Activations, cols: usize) -> f64 {
-    use std::arch::x86_64::*;
-    let (mut low, mut high) = (_mm256_setzero_pd(), _mm256_setzero_pd());
-    let mut mins = 0.0f64;
-    let ones = _mm256_set1_epi16(1);
-    let vectors = w[..cols].chunks_exact(32).zip(x.q[..cols].chunks_exact(32));
-    let scales = blocks.iter().zip(&x.d).zip(x.bsum.chunks_exact(2));
-    for ((w, q), ((p, &dx), bsum)) in vectors.zip(scales) {
-        // SAFETY: `w` y `q` tienen 32 bytes.
-        let weights = _mm256_loadu_si256(w.as_ptr().cast());
-        let values = _mm256_loadu_si256(q.as_ptr().cast());
-        let pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(weights), _mm256_sign_epi8(values, weights));
-        let sums = _mm256_madd_epi16(pairs, ones);
-        let scale = _mm256_set1_pd(p.d as f64 * dx);
-        let first = _mm256_cvtepi32_pd(_mm256_castsi256_si128(sums));
-        let second = _mm256_cvtepi32_pd(_mm256_extracti128_si256::<1>(sums));
-        low = _mm256_add_pd(low, _mm256_mul_pd(scale, first));
-        high = _mm256_add_pd(high, _mm256_mul_pd(scale, second));
-        if p.m != 0.0 {
-            mins += (p.m as f64 * dx) * (bsum[0] as i32 + bsum[1] as i32) as f64;
-        }
-    }
-    let mut acc = [0.0f64; 8];
-    // SAFETY: `acc` tiene sitio para los dos vectores de cuatro `f64`.
-    _mm256_storeu_pd(acc.as_mut_ptr(), low);
-    _mm256_storeu_pd(acc.as_mut_ptr().add(4), high);
-    sum8(&acc) + mins
-}
-
-fn dot_row_32(blocks: &[QBlock], w: &[u8], x: &[i8], dx: &[f64], bsum: &[i16], cols: usize) -> f64 {
-    let mut acc = [0.0f64; 8];
-    let mut mins = 0.0f64;
-    for b in 0..cols / 32 {
-        let dwx = blocks[b].d as f64 * dx[b];
-        for (l, slot) in acc.iter_mut().enumerate() {
-            let mut sum = 0i32;
-            for t in 0..4 {
-                let k = 32 * b + 4 * l + t;
-                sum += (w[k] as i8 as i32) * (x[k] as i32);
+        MatrixDtype::Q5_K => {
+            for ((data, block), out) in rows {
+                k_scales(dtype, data, block);
+                let (high, packed) = data[16..].split_at(32);
+                for (n, (packed, out)) in packed.chunks_exact(32).zip(out.chunks_exact_mut(64)).enumerate() {
+                    let (first, second) = out.split_at_mut(32);
+                    for (((a, b), &byte), &bits) in first.iter_mut().zip(second).zip(packed).zip(high) {
+                        let bits = bits >> (2 * n);
+                        *a = (byte & 0x0f) | ((bits & 1) << 4);
+                        *b = (byte >> 4) | ((bits & 2) << 3);
+                    }
+                }
             }
+        }
+        _ => unpack_row_k(dtype, row, blocks, w),
+    }
+}
+
+/// El producto de la fila `r` por `x`, con bloques de 32.
+fn dot_row_32(tile: &Tile<'_>, r: usize, x: &Q8Activations) -> f64 {
+    let (w, stride) = tile.weights(r);
+    let mut acc = [0.0f64; 8];
+    let mut mins = 0.0f64;
+    let vectors = w.chunks(stride).zip(x.q.chunks_exact(32)).zip(x.bsum.chunks_exact(2));
+    for (b, ((w, q), bsum)) in vectors.enumerate() {
+        let dwx = tile.d[b][r] * x.d[b];
+        for ((slot, w), q) in acc.iter_mut().zip(w.chunks_exact(4)).zip(q.chunks_exact(4)) {
+            let sum: i32 = w.iter().zip(q).map(|(&w, &q)| (w as i8 as i32) * (q as i32)).sum();
             *slot += dwx * sum as f64;
         }
-        if blocks[b].m != 0.0 {
-            mins += (blocks[b].m as f64 * dx[b]) * (bsum[2 * b] as i32 + bsum[2 * b + 1] as i32) as f64;
-        }
+        mins += (tile.m[b][r] * x.d[b]) * (bsum[0] as i32 + bsum[1] as i32) as f64;
     }
-    sum8(&acc) + mins
+    mins + sum8(&acc)
 }
 
-fn dot_row_k(blocks: &[QBlock], w: &[u8], x: &[i8], dx: &[f64], bsum: &[i16], cols: usize) -> f64 {
+/// El producto de la fila `r` por `x`, con bloques de 256.
+fn dot_row_k(tile: &Tile<'_>, r: usize, x: &Q8Activations) -> f64 {
+    let w = tile.weights(r).0;
+    let blocks = &tile.blocks[r * tile.count..(r + 1) * tile.count];
     let mut acc = [0.0f64; 4];
-    for b in 0..cols / 256 {
-        let p = &blocks[b];
+    for (b, p) in blocks.iter().enumerate() {
         let (mut isum, mut msum) = (0i32, 0i32);
         for s in 0..16 {
-            let mut sum = 0i32;
-            for e in 0..16 {
-                let k = 256 * b + 16 * s + e;
-                sum += w[k] as i32 * x[k] as i32;
-            }
+            let at = 256 * b + 16 * s;
+            let sum: i32 = (at..at + 16).map(|k| w[k] as i32 * x.q[k] as i32).sum();
             isum += p.sc[s] as i32 * sum;
-            msum += p.mn[s] as i32 * bsum[16 * b + s] as i32;
+            msum += p.mn[s] as i32 * x.bsum[16 * b + s] as i32;
         }
-        if p.fold {
-            acc[b & 3] += (p.d as f64 * dx[b]) * (isum - msum) as f64;
+        let (d, m) = (tile.d[b][r] * x.d[b], tile.m[b][r] * x.d[b]);
+        acc[b & 3] += if p.fold {
+            d * (isum - msum) as f64
         } else {
-            acc[b & 3] += (p.d as f64 * dx[b]) * isum as f64 - (p.m as f64 * dx[b]) * msum as f64;
-        }
+            d * isum as f64 - m * msum as f64
+        };
     }
     (acc[0] + acc[1]) + (acc[2] + acc[3])
 }
