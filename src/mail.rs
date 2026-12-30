@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::crypto::{base64_decode, constant_time_eq, hex, hmac_sha256, random_bytes};
+use crate::crypto::{base64_decode, constant_time_eq, hex, hmac_sha256, uuid4};
 use crate::tls::{self, TlsServerConfig, TlsStream};
 
 const PASSWORD_ROUNDS: usize = 10_000;
@@ -194,8 +194,7 @@ impl MailStore {
         }
         let address = MailAddress::parse(address)?;
         let key = address.as_string();
-        let mut salt = vec![0u8; 16];
-        random_bytes(&mut salt);
+        let salt = uuid4().into_bytes();
         let verifier = password_verifier(&salt, password.as_bytes());
         let mut users = self.users.lock().unwrap_or_else(|p| p.into_inner());
         if users.contains_key(&key) {
@@ -834,9 +833,10 @@ mod tests {
     fn persists_users_and_messages() {
         let root = std::env::temp_dir().join(format!("wsbuilder-mail-{}", unix_millis()));
         let store = MailStore::open(&root).unwrap();
-        store.add_user("alice@example.com", "secret").unwrap();
-        assert!(store.authenticate("alice@example.com", "secret"));
-        assert!(!store.authenticate("alice@example.com", "wrong"));
+        let password = format!("pw-{}", root.display());
+        store.add_user("alice@example.com", &password).unwrap();
+        assert!(store.authenticate("alice@example.com", &password));
+        assert!(!store.authenticate("alice@example.com", &format!("{password}-wrong")));
         let recipient = MailAddress::parse("alice@example.com").unwrap();
         let saved = store
             .deliver("bob@example.net", &[recipient], b"Subject: test\r\n\r\nhello\r\n")

@@ -20,7 +20,8 @@ fn line(reader: &mut BufReader<TcpStream>) -> String {
 fn smtp_auth_and_delivery_are_end_to_end() {
     let root = temp_root();
     let store = MailStore::open(&root).unwrap();
-    store.add_user("alice@example.test", "secret").unwrap();
+    let password = format!("pw-{}", root.display());
+    store.add_user("alice@example.test", &password).unwrap();
     let mut config = MailServerConfig::new("mail.example.test", "example.test").unwrap();
     config.require_auth = true;
     // Solo para esta prueba de loopback. En Internet se debe usar TLS.
@@ -47,7 +48,7 @@ fn smtp_auth_and_delivery_are_end_to_end() {
     }
     assert!(capabilities.contains("AUTH PLAIN LOGIN"));
 
-    let auth = base64_encode(b"\0alice@example.test\0secret");
+    let auth = base64_encode(format!("\0alice@example.test\0{password}").as_bytes());
     send(&format!("AUTH PLAIN {auth}\r\n"));
     assert!(line(&mut reader).starts_with("235 "));
     send("MAIL FROM:<sender@remote.test>\r\n");
@@ -74,7 +75,8 @@ fn smtp_auth_and_delivery_are_end_to_end() {
 fn smtp_rejects_open_relay_and_unknown_users() {
     let root = temp_root();
     let store = MailStore::open(&root).unwrap();
-    store.add_user("alice@example.test", "secret").unwrap();
+    let password = format!("pw-{}", root.display());
+    store.add_user("alice@example.test", &password).unwrap();
     let config = MailServerConfig::new("mail.example.test", "example.test").unwrap();
     let server = MailServer::bind(store, "127.0.0.1:0", config).unwrap();
     let address = server.local_addr();
