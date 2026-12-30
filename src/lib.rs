@@ -38,6 +38,7 @@
 //! | [`cache`] | `MemoryCache`, `ViewCache` |
 //! | [`tasks`] | `TaskManager` |
 //! | [`logs`] | `Logger` NDJSON |
+//! | [`mail`] | servidor SMTP, AUTH, STARTTLS y buzones persistentes |
 //! | [`json`] | `Json`, parser y serializador |
 //! | [`dns`] | `LocalDNSServer` UDP autoritativo + upstreams |
 //! | [`mdns`] | mDNS/DNS-SD: publicar, resolver, descubrir |
@@ -100,6 +101,7 @@ pub mod ia_text;
 pub mod json;
 pub mod llm;
 pub mod logs;
+pub mod mail;
 pub mod mdns;
 pub mod metrics;
 pub mod mldsa;
@@ -146,6 +148,7 @@ pub use dns::{DnsError, LocalDNSServer};
 pub use http::{Body, CookieOptions, Headers, IntoResponse, Param, Request, Response, SameSite};
 pub use json::Json;
 pub use logs::{Level, Logger};
+pub use mail::{MailAddress, MailError, MailServer, MailServerConfig, MailStore, StoredMessage};
 pub use mdns::{discover_mdns_services, LocalMDNSServer, MDNSService, MdnsError, ServiceOptions};
 pub use metrics::AppMetrics;
 pub use proxy::{Balance, ProxyI, ProxyRule, ProxyTarget};
