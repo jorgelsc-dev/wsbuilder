@@ -39,12 +39,13 @@
 //! ([`crate::graph_convert::open_gguf`]): las matrices se multiplican desde
 //! el fichero proyectado en memoria, sin copia.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
 mod saved;
 
@@ -93,6 +94,9 @@ pub const DEFAULT_MAX_CONTEXT: usize = 4096;
 pub const MAX_EXPERTS: i64 = 1024;
 /// Tokens del prompt calculados juntos (cada matriz se lee una vez por lote).
 pub const PREFILL_BATCH: usize = 32;
+/// Tokens que se proponen de una vez al escribir, si no se indica otra cosa
+/// ([`GraphModelOptions::lookup`]).
+pub const DEFAULT_LOOKUP: usize = 8;
 /// Operaciones de la versión 1 del grafo.
 pub const GRAPH_OPS: &[&str] = &[
     "rms_norm",
@@ -133,6 +137,13 @@ pub const DEEPSEEK_EOS: &str = "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>"
 
 const GENERATION_KEYS: &[&str] = &["max_tokens", "temperature", "top_k", "top_p", "repeat_penalty"];
 const REPEAT_WINDOW: usize = 64;
+/// Ids finales que deben haber salido antes para proponer lo que los siguió:
+/// primero se buscan los grupos largos, que aciertan más.
+const LOOKUP_GRAMS: [usize; 2] = [3, 2];
+/// Tokens que se escriben sin proponer, como mucho, tras fallar varias veces.
+const LOOKUP_MAX_PAUSE: usize = 32;
+/// La menor parte del tiempo que se puede pedir con [`GraphModelOptions::duty`].
+const MIN_DUTY: f64 = 0.05;
 const MAX_SPEC_BYTES: u64 = 16 * 1024 * 1024;
 const COMMON_KEYS: &[&str] = &["op", "in", "out", "layers"];
 const SPEC_KEYS: &[&str] = &[
@@ -1494,6 +1505,24 @@ fn run_group(ops: &[Op], envs: &mut [Vec<Vec<f64>>], positions: &[usize], accel:
     items.into_iter().try_for_each(|(_, result)| result)
 }
 
+/// Ejecuta `ops` para un lote de tokens: las que se reparten por filas, una vez
+/// para todos, y las demás, cada token en un hilo.
+fn run_ops(ops: &[Op], envs: &mut [Vec<Vec<f64>>], positions: &[usize], ctx: &mut Ctx<'_>) -> GraphResult<()> {
+    let mut rest = ops;
+    while let Some((op, tail)) = rest.split_first() {
+        if op.batched() {
+            op.run_batch(envs, positions, ctx)?;
+            rest = tail;
+        } else {
+            let count = rest.iter().take_while(|op| !op.batched()).count();
+            let (group, tail) = rest.split_at(count);
+            run_group(group, envs, positions, ctx.accel)?;
+            rest = tail;
+        }
+    }
+    Ok(())
+}
+
 impl Moe {
     fn expert_out(&self, matrices: &[Arc<Matrix>; 3], x: &[f64], accel: &Accel) -> GraphResult<Vec<f64>> {
         let gate = accel.matvec(&matrices[0], x, None)?;
@@ -2817,6 +2846,17 @@ pub struct GraphModelOptions {
     /// Modo int8, aproximado y más rápido, con la caché KV en `f16` (`None`
     /// sigue a `$WSBUILDER_ACCEL_FAST`).
     pub fast: Option<bool>,
+    /// Tokens como mucho que se proponen de una vez al escribir, copiados de lo
+    /// que siguió antes a las mismas palabras (por defecto [`DEFAULT_LOOKUP`];
+    /// 0 lo apaga). El modelo los comprueba en un lote: el texto es el mismo y
+    /// se escribe antes si repite partes del prompt.
+    pub lookup: Option<usize>,
+    /// Parte del tiempo que se calcula, de 0,05 a 1 (por defecto, sin pausas):
+    /// menos calor y una respuesta más lenta. El sistema suele bajar además la
+    /// frecuencia de una CPU que descansa, así que tarda más de lo que dice la
+    /// proporción: en un portátil, 0,7 deja la mitad de velocidad y 0,5, la sexta
+    /// parte.
+    pub duty: Option<f64>,
 }
 
 /// Las operaciones compiladas (las libera [`GraphModel::close`]).
@@ -2869,6 +2909,9 @@ pub struct GraphModel {
     stop_ids: HashSet<u32>,
     blocked_ids: Vec<usize>,
     owner: u64,
+    lookup: usize,
+    /// Segundos de pausa por segundo de cálculo.
+    rest: f64,
 }
 
 impl fmt::Debug for GraphModel {
@@ -3044,6 +3087,11 @@ impl GraphModel {
             }
             None => Arc::new(accel::create_backend(options.accel.as_deref(), None, options.fast)?),
         };
+        let rest = match options.duty {
+            None => 0.0,
+            Some(duty) if (MIN_DUTY..=1.0).contains(&duty) => 1.0 / duty - 1.0,
+            Some(_) => return value_err(format!("duty must be from {MIN_DUTY} to 1")),
+        };
         let config = match spec.get("config") {
             Some(config @ Json::Object(_)) => config.clone(),
             _ => Json::Object(Vec::new()),
@@ -3081,6 +3129,8 @@ impl GraphModel {
             stop_ids: HashSet::new(),
             blocked_ids: Vec::new(),
             owner: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
+            lookup: options.lookup.unwrap_or(DEFAULT_LOOKUP),
+            rest,
         };
         let graph = model.spec.get("graph").cloned().unwrap_or(Json::Null);
         model.compile(&graph, !options.no_fuse)?;
@@ -3291,11 +3341,13 @@ impl GraphModel {
         let result = (|| {
             let mut ctx = Ctx { accel, cache };
             for ops in &compiled.blocks {
+                let started = Instant::now();
                 let mut env = GraphModel::env(&compiled, x);
                 for op in ops {
                     op.run(&mut env, position, &mut ctx)?;
                 }
                 x = std::mem::take(&mut env[0]);
+                self.pause(started);
             }
             ctx.cache.length += 1;
             ctx.cache.tokens.push(token_id);
@@ -3314,60 +3366,122 @@ impl GraphModel {
         result
     }
 
+    /// Descansa lo que toca por el trabajo hecho desde `started`.
+    fn pause(&self, started: Instant) {
+        if self.rest > 0.0 {
+            std::thread::sleep(started.elapsed().mul_f64(self.rest));
+        }
+    }
+
     /// Pasa `token_ids` tras los tokens de `cache`, sin logits: lo mismo que
     /// un paso por token, bit a bit, de [`PREFILL_BATCH`] en
     /// [`PREFILL_BATCH`] (las operaciones `linear` y `attention` corren una
     /// vez por lote).
     pub fn prefill(&self, token_ids: &[u32], cache: &mut GraphCache) -> GraphResult<()> {
-        let compiled = self.live()?;
+        self.prefill_with(token_ids, cache, |_, _| true).map(drop)
+    }
+
+    /// [`prefill`](Self::prefill) que se puede seguir y cancelar.
+    ///
+    /// Llama a `progress(leídos, total)` antes de cada bloque del modelo, varias
+    /// veces por lote, y al terminar. Si devuelve `false`, para y da `false`: la caché
+    /// conserva los lotes completos.
+    pub fn prefill_with(
+        &self,
+        token_ids: &[u32],
+        cache: &mut GraphCache,
+        mut progress: impl FnMut(usize, usize) -> bool,
+    ) -> GraphResult<bool> {
+        self.check_batch(token_ids, cache)?;
+        let mut read = 0;
+        for chunk in token_ids.chunks(PREFILL_BATCH.max(1)) {
+            if self
+                .pass(chunk, cache, false, &mut || progress(read, token_ids.len()))?
+                .is_none()
+            {
+                return Ok(false);
+            }
+            read += chunk.len();
+        }
+        Ok(progress(read, token_ids.len()))
+    }
+
+    /// Pasa `token_ids` y da los logits que siguen a cada uno: los mismos, bit
+    /// a bit, que [`forward`](Self::forward) token a token.
+    pub fn forward_batch(&self, token_ids: &[u32], cache: &mut GraphCache) -> GraphResult<Vec<Vec<f64>>> {
+        self.check_batch(token_ids, cache)?;
+        let start = cache.length;
+        let mut logits = Vec::with_capacity(token_ids.len());
+        for chunk in token_ids.chunks(PREFILL_BATCH.max(1)) {
+            match self.pass(chunk, cache, true, &mut || true) {
+                Ok(part) => logits.extend(part.unwrap_or_default()),
+                Err(error) => {
+                    cache.trim(start, Some(&self.attention_dims));
+                    return Err(error);
+                }
+            }
+        }
+        Ok(logits)
+    }
+
+    fn check_batch(&self, token_ids: &[u32], cache: &GraphCache) -> GraphResult<()> {
         if cache.length + token_ids.len() > self.max_context {
             return value_err(format!(
                 "the sequence exceeds max_context ({} tokens)",
                 self.max_context
             ));
         }
-        for &token_id in token_ids {
-            self.check_token(token_id)?;
-        }
+        token_ids.iter().try_for_each(|&token_id| self.check_token(token_id))
+    }
+
+    /// Un lote: los logits de cada token (vacíos sin `want_logits`), o `None`
+    /// si `go` devuelve `false` antes de algún bloque. Entonces, o si falla, la
+    /// caché queda como estaba.
+    fn pass(
+        &self,
+        chunk: &[u32],
+        cache: &mut GraphCache,
+        want_logits: bool,
+        go: &mut dyn FnMut() -> bool,
+    ) -> GraphResult<Option<Vec<Vec<f64>>>> {
+        let compiled = self.live()?;
         let accel = self.accel.as_ref();
-        for chunk in token_ids.chunks(PREFILL_BATCH.max(1)) {
-            let start = cache.length;
-            let positions: Vec<usize> = (start..start + chunk.len()).collect();
-            let result = (|| {
-                let mut xs = chunk
-                    .iter()
-                    .map(|&id| self.embedding(id, &compiled))
-                    .collect::<GraphResult<Vec<_>>>()?;
-                let mut ctx = Ctx {
-                    accel,
-                    cache: &mut *cache,
-                };
-                for ops in &compiled.blocks {
-                    let mut envs: Vec<Vec<Vec<f64>>> = xs.into_iter().map(|x| GraphModel::env(&compiled, x)).collect();
-                    let mut rest = ops.as_slice();
-                    while let Some((op, tail)) = rest.split_first() {
-                        if op.batched() {
-                            op.run_batch(&mut envs, &positions, &mut ctx)?;
-                            rest = tail;
-                        } else {
-                            let count = rest.iter().take_while(|op| !op.batched()).count();
-                            let (group, tail) = rest.split_at(count);
-                            run_group(group, &mut envs, &positions, accel)?;
-                            rest = tail;
-                        }
-                    }
-                    xs = envs.into_iter().map(|mut env| std::mem::take(&mut env[0])).collect();
+        let start = cache.length;
+        let positions: Vec<usize> = (start..start + chunk.len()).collect();
+        let result = (|| {
+            let mut xs = chunk
+                .iter()
+                .map(|&id| self.embedding(id, &compiled))
+                .collect::<GraphResult<Vec<_>>>()?;
+            let mut ctx = Ctx {
+                accel,
+                cache: &mut *cache,
+            };
+            for ops in &compiled.blocks {
+                if !go() {
+                    return Ok(None);
                 }
-                Ok(())
-            })();
-            if let Err(error) = result {
-                cache.trim(start, Some(&self.attention_dims));
-                return Err(error);
+                let started = Instant::now();
+                let mut envs: Vec<_> = xs.into_iter().map(|x| GraphModel::env(&compiled, x)).collect();
+                run_ops(ops, &mut envs, &positions, &mut ctx)?;
+                xs = envs.into_iter().map(|mut env| std::mem::take(&mut env[0])).collect();
+                self.pause(started);
             }
+            if !want_logits {
+                return Ok(Some(Vec::new()));
+            }
+            let mut envs: Vec<_> = xs.into_iter().map(|x| GraphModel::env(&compiled, x)).collect();
+            run_ops(&compiled.head, &mut envs, &positions, &mut ctx)?;
+            let logits = envs.iter_mut().map(|env| std::mem::take(&mut env[compiled.logits]));
+            Ok(Some(logits.collect()))
+        })();
+        if matches!(result, Ok(Some(_))) {
             cache.length += chunk.len();
             cache.tokens.extend_from_slice(chunk);
+        } else {
+            cache.trim(start, Some(&self.attention_dims));
         }
-        Ok(())
+        result
     }
 
     /// Los logits del token que sigue a `token_id` en `position`
@@ -3585,12 +3699,82 @@ pub struct GraphStream<'c, M: Deref<Target = GraphModel>> {
     pending: String,
     started: bool,
     done: bool,
-    /// `"stop"` o `"length"`.
+    /// `"stop"`, `"length"` o `"cancelled"` ([`read_prompt`](Self::read_prompt)).
     pub finish_reason: &'static str,
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     /// Posiciones del prompt reutilizadas de la caché.
     pub cached_tokens: usize,
+    /// Tokens propuestos por repetición y cuántos eligió el modelo.
+    pub proposed_tokens: usize,
+    pub accepted_tokens: usize,
+    lookup: Lookup,
+    /// Propuestas ya calculadas: el token y los logits que lo siguen.
+    ready: VecDeque<(u32, Vec<f64>)>,
+    /// Tamaño y aciertos de la última propuesta.
+    lookup_size: usize,
+    lookup_hits: usize,
+}
+
+/// Propone los tokens que siguieron antes a los últimos escritos.
+struct Lookup {
+    /// Tokens como mucho por propuesta; 0 no propone.
+    max: usize,
+    size: usize,
+    /// Tokens que faltan para volver a proponer y los de la próxima pausa.
+    wait: usize,
+    pause: usize,
+}
+
+impl Lookup {
+    fn new(max: usize) -> Lookup {
+        let max = max.min(PREFILL_BATCH - 1);
+        Lookup {
+            max,
+            size: max.min(4),
+            wait: 0,
+            pause: 1,
+        }
+    }
+
+    /// Hasta `limit` tokens que pueden seguir a `tokens`.
+    fn propose(&mut self, tokens: &[u32], limit: usize) -> Vec<u32> {
+        let size = self.size.min(limit);
+        if size == 0 {
+            return Vec::new();
+        }
+        if self.wait > 0 {
+            self.wait -= 1;
+            return Vec::new();
+        }
+        for gram in LOOKUP_GRAMS {
+            let Some(split) = tokens.len().checked_sub(gram) else {
+                continue;
+            };
+            let (before, last) = (&tokens[..tokens.len() - 1], &tokens[split..]);
+            if let Some(at) = before.windows(gram).rposition(|group| group == last) {
+                return tokens[at + gram..].iter().take(size).copied().collect();
+            }
+        }
+        Vec::new()
+    }
+
+    /// Ajusta la próxima propuesta a los aciertos de esta.
+    fn learn(&mut self, proposed: usize, accepted: usize) {
+        if accepted == 0 {
+            self.wait = self.pause;
+            self.pause = (2 * self.pause).min(LOOKUP_MAX_PAUSE);
+            self.size = 2.min(self.max);
+        } else {
+            self.pause = 1;
+            self.size = if accepted == proposed {
+                2 * proposed
+            } else {
+                accepted + 1
+            }
+            .min(self.max);
+        }
+    }
 }
 
 impl<'c, M: Deref<Target = GraphModel>> GraphStream<'c, M> {
@@ -3636,6 +3820,7 @@ impl<'c, M: Deref<Target = GraphModel>> GraphStream<'c, M> {
             None => PyRandom::new(None),
         };
         let decoder = model.tokenizer.as_ref().map(|_| Utf8StreamDecoder::new());
+        let lookup = Lookup::new(model.lookup);
         Ok(GraphStream {
             prompt_tokens: prompt_ids.len(),
             tokens: prompt_ids.clone(),
@@ -3657,7 +3842,39 @@ impl<'c, M: Deref<Target = GraphModel>> GraphStream<'c, M> {
             finish_reason: "length",
             completion_tokens: 0,
             cached_tokens: 0,
+            proposed_tokens: 0,
+            accepted_tokens: 0,
+            lookup,
+            ready: VecDeque::new(),
+            lookup_size: 0,
+            lookup_hits: 0,
         })
+    }
+
+    /// Lee ya el prompt, en lugar de al pedir el primer trozo, llamando a
+    /// `progress(leídos, total)` como [`GraphModel::prefill_with`] (sin contar
+    /// las posiciones reutilizadas).
+    ///
+    /// Si `progress` devuelve `false`, da `false` y la generación termina con
+    /// `finish_reason` `"cancelled"`; la caché conserva lo leído. Una vez
+    /// empezada la generación no hace nada.
+    pub fn read_prompt(&mut self, progress: impl FnMut(usize, usize) -> bool) -> GraphResult<bool> {
+        if self.started || self.done {
+            return Ok(!self.done);
+        }
+        self.started = true;
+        if self.remaining == 0 {
+            self.done = true;
+            return Ok(true);
+        }
+        let read = self.start(progress);
+        if !matches!(read, Ok(true)) {
+            self.done = true;
+        }
+        if let Ok(false) = read {
+            self.finish_reason = "cancelled";
+        }
+        read
     }
 
     /// Los ids del prompt y de la respuesta hasta ahora.
@@ -3674,7 +3891,8 @@ impl<'c, M: Deref<Target = GraphModel>> GraphStream<'c, M> {
         Ok(text)
     }
 
-    fn start(&mut self) -> GraphResult<()> {
+    /// Lee el prompt; `false` si se canceló.
+    fn start(&mut self, progress: impl FnMut(usize, usize) -> bool) -> GraphResult<bool> {
         let model = &*self.model;
         let owned = matches!(self.cache, CacheSlot::Owned(_));
         let cache = self.cache.get();
@@ -3686,7 +3904,46 @@ impl<'c, M: Deref<Target = GraphModel>> GraphStream<'c, M> {
         cache.truncate(reused)?;
         self.cached_tokens = reused;
         let end = self.prompt_ids.len() - 1;
-        model.prefill(&self.prompt_ids[reused..end], cache)
+        model.prefill_with(&self.prompt_ids[reused..end], cache, progress)
+    }
+
+    /// Los logits que siguen al último token: los ya calculados, si era el
+    /// propuesto, o los de un paso, con las propuestas que haya para después.
+    fn logits(&mut self) -> GraphResult<Vec<f64>> {
+        let last = *self.tokens.last().expect("the prompt has tokens");
+        if let Some((token, logits)) = self.ready.pop_front() {
+            if token == last {
+                self.accepted_tokens += 1;
+                self.lookup_hits += 1;
+                return Ok(logits);
+            }
+            self.settle()?;
+        }
+        if self.lookup_size > 0 {
+            self.lookup.learn(self.lookup_size, self.lookup_hits);
+            (self.lookup_size, self.lookup_hits) = (0, 0);
+        }
+        // `remaining` son los tokens que aún se pueden pedir después de este.
+        let limit = self.remaining.min(self.model.max_context - self.tokens.len());
+        let draft = self.lookup.propose(&self.tokens, limit);
+        let cache = self.cache.get();
+        if draft.is_empty() {
+            let position = cache.length;
+            return Ok(self.model.step(last, position, cache, true)?.unwrap_or_default());
+        }
+        (self.lookup_size, self.proposed_tokens) = (draft.len(), self.proposed_tokens + draft.len());
+        let batch: Vec<u32> = std::iter::once(last).chain(draft.iter().copied()).collect();
+        let mut logits = self.model.forward_batch(&batch, cache)?.into_iter();
+        let first = logits.next().unwrap_or_default();
+        self.ready = draft.into_iter().zip(logits).collect();
+        Ok(first)
+    }
+
+    /// Quita de la caché las propuestas que no se usaron.
+    fn settle(&mut self) -> GraphResult<()> {
+        self.ready.clear();
+        let cache = self.cache.get();
+        cache.truncate(cache.common_prefix(&self.tokens))
     }
 
     fn sample(&mut self, mut logits: Vec<f64>) -> u32 {
@@ -3727,13 +3984,9 @@ impl<'c, M: Deref<Target = GraphModel>> GraphStream<'c, M> {
         if self.done {
             return Ok(None);
         }
-        if !self.started {
-            self.started = true;
-            if self.remaining == 0 {
-                self.done = true;
-                return Ok(None);
-            }
-            self.start()?;
+        self.read_prompt(|_, _| true)?;
+        if self.done {
+            return Ok(None);
         }
         while self.remaining > 0 {
             self.remaining -= 1;
@@ -3741,10 +3994,7 @@ impl<'c, M: Deref<Target = GraphModel>> GraphStream<'c, M> {
                 self.remaining = 0;
                 break;
             }
-            let last = *self.tokens.last().expect("the prompt has tokens");
-            let cache = self.cache.get();
-            let position = cache.length;
-            let logits = self.model.step(last, position, cache, true)?.unwrap_or_default();
+            let logits = self.logits()?;
             let token = self.sample(logits);
             if self.model.stop_ids.contains(&token) {
                 self.finish_reason = "stop";
@@ -3768,6 +4018,7 @@ impl<'c, M: Deref<Target = GraphModel>> GraphStream<'c, M> {
                 if let Some(cut) = cut {
                     self.finish_reason = "stop";
                     self.done = true;
+                    self.settle()?;
                     let piece = self.pending[..cut].to_string();
                     self.pending.clear();
                     return Ok((!piece.is_empty()).then_some(piece));
@@ -3788,6 +4039,7 @@ impl<'c, M: Deref<Target = GraphModel>> GraphStream<'c, M> {
             }
         }
         self.done = true;
+        self.settle()?;
         if let Some(decoder) = self.decoder.as_mut() {
             self.pending.push_str(&decoder.flush());
         }

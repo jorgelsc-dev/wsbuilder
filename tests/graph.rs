@@ -1,13 +1,14 @@
 //! El motor de grafos con un modelo diminuto en memoria: el prefill por lotes
 //! da lo mismo que un paso por token, y el modo `fast` (int8 y caché `f16`) no
 //! depende de los hilos ni de AVX2 y se parece al exacto. Una caché guardada en
-//! un fichero sigue donde estaba.
+//! un fichero sigue donde estaba, y proponer tokens no cambia lo que se escribe.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use wsbuilder::accel::{Accel, AccelOptions, MatrixPart};
 use wsbuilder::graph::{GraphCache, GraphModel, GraphModelOptions, GraphResult, MatrixSource, TensorInfo, TensorStore};
+use wsbuilder::ia_lm::GenerateOptions;
 use wsbuilder::json::Json;
 
 const HIDDEN: usize = 64;
@@ -126,15 +127,26 @@ fn model(name: &str, fast: bool, threads: usize, simd: &str) -> GraphModel {
 }
 
 fn model_from(store: Tiny, name: &str, fast: bool, threads: usize, simd: &str) -> GraphModel {
-    let options = AccelOptions {
+    model_with(store, name, fast, threads, simd, GraphModelOptions::default())
+}
+
+fn model_with(
+    store: Tiny,
+    name: &str,
+    fast: bool,
+    threads: usize,
+    simd: &str,
+    options: GraphModelOptions,
+) -> GraphModel {
+    let accel = AccelOptions {
         threads: Some(threads),
         chunk_macs: Some(256),
         simd: Some(simd.into()),
         fast: Some(fast),
     };
     let options = GraphModelOptions {
-        backend: Some(Arc::new(Accel::with_options(name, options).unwrap())),
-        ..GraphModelOptions::default()
+        backend: Some(Arc::new(Accel::with_options(name, accel).unwrap())),
+        ..options
     };
     GraphModel::new(Json::parse(SPEC).unwrap(), Box::new(store), None, None, &options).unwrap()
 }
@@ -275,4 +287,143 @@ fn a_saved_cache_continues_where_it_was() {
     let memory = self::model("native", true, 1, "auto");
     assert!(memory.save_cache(&memory.new_cache(), &saved).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_batch_gives_the_logits_of_every_step() {
+    let ids = ids(45);
+    for (name, fast) in [("native", false), ("native", true), ("reference", false)] {
+        let model = model(name, fast, 4, "auto");
+        let (mut steps, mut batch) = (model.new_cache(), model.new_cache());
+        let expected: Vec<Vec<f64>> = (0..45).map(|i| model.forward(ids[i], i, &mut steps).unwrap()).collect();
+        assert_eq!(
+            model.forward_batch(&ids, &mut batch).unwrap(),
+            expected,
+            "{name} fast={fast}"
+        );
+        assert_eq!((batch.length, &batch.tokens), (45, &ids));
+        // Un id que no existe o demasiados tokens: la caché no cambia.
+        assert!(model.forward_batch(&[1, VOCAB as u32], &mut batch).is_err());
+        assert!(model.forward_batch(&[1; 212], &mut batch).is_err());
+        assert_eq!(batch.length, 45);
+    }
+}
+
+#[test]
+fn proposing_tokens_does_not_change_the_text() {
+    // Con frases repetidas en el prompt hay de dónde copiar.
+    let prompt: Vec<u32> = ids(12).into_iter().cycle().take(36).collect();
+    let mut accepted = 0;
+    for fast in [false, true] {
+        let load = |lookup: usize| {
+            let options = GraphModelOptions {
+                lookup: Some(lookup),
+                ..GraphModelOptions::default()
+            };
+            model_with(Tiny::default(), "native", fast, 2, "auto", options)
+        };
+        let (plain, eager) = (load(0), load(8));
+        for (temperature, repeat_penalty) in [(0.0, 1.0), (0.0, 1.1), (0.05, 1.0), (0.8, 1.0)] {
+            for max_tokens in [1, 7, 90, 400] {
+                let options = GenerateOptions {
+                    max_tokens: Some(max_tokens),
+                    temperature: Some(temperature),
+                    repeat_penalty: Some(repeat_penalty),
+                    seed: Some(3),
+                    ..GenerateOptions::default()
+                };
+                let run = |model: &GraphModel| {
+                    let mut cache = model.new_cache();
+                    let mut stream = GraphModel::stream_ids(model, prompt.clone(), Some(&mut cache), &options).unwrap();
+                    stream.text().unwrap();
+                    let counts = (stream.proposed_tokens, stream.accepted_tokens);
+                    let result = (stream.tokens().to_vec(), stream.finish_reason, stream.completion_tokens);
+                    // Las propuestas sin usar no se quedan en la caché.
+                    assert_eq!(cache.common_prefix(&result.0), cache.length);
+                    assert!(cache.length + 1 >= result.0.len());
+                    (result, counts)
+                };
+                let (expected, none) = run(&plain);
+                let (got, counts) = run(&eager);
+                assert_eq!(none, (0, 0));
+                assert_eq!(
+                    got, expected,
+                    "fast={fast} temperature={temperature} max_tokens={max_tokens}"
+                );
+                assert!(counts.1 <= counts.0);
+                accepted += counts.1;
+            }
+        }
+    }
+    assert!(accepted > 0);
+}
+
+#[test]
+fn reading_the_prompt_can_be_followed_and_cancelled() {
+    let model = model("native", true, 2, "auto");
+    let ids = ids(100);
+    let mut cache = model.new_cache();
+    let mut seen = Vec::new();
+    let done = model.prefill_with(&ids[..70], &mut cache, |read, total| {
+        seen.push((read, total));
+        true
+    });
+    assert!(done.unwrap());
+    assert_eq!(
+        (cache.length, seen.first(), seen.last()),
+        (70, Some(&(0, 70)), Some(&(70, 70)))
+    );
+
+    // Cancelar a mitad de un lote conserva los anteriores.
+    let mut calls = 0;
+    let mut cache = model.new_cache();
+    let mut stream =
+        GraphModel::stream_ids(&model, ids.clone(), Some(&mut cache), &GenerateOptions::default()).unwrap();
+    let read = stream.read_prompt(|read, _| {
+        calls += usize::from(read == 64);
+        calls < 2
+    });
+    assert!(!read.unwrap());
+    assert_eq!(stream.text().unwrap(), "");
+    assert_eq!((stream.finish_reason, stream.completion_tokens), ("cancelled", 0));
+    assert_eq!((cache.length, &cache.tokens[..]), (64, &ids[..64]));
+    // Sin tokens que escribir, la caché no se toca.
+    let nothing = GenerateOptions {
+        max_tokens: Some(0),
+        ..GenerateOptions::default()
+    };
+    let mut stream = GraphModel::stream_ids(&model, vec![1, 2], Some(&mut cache), &nothing).unwrap();
+    assert_eq!(stream.text().unwrap(), "");
+    assert_eq!(cache.length, 64);
+    // Lo leído sirve para seguir.
+    model.prefill(&ids[64..99], &mut cache).unwrap();
+    assert_eq!(
+        model.forward(ids[99], 99, &mut cache).unwrap(),
+        logits(&model, &ids, true).0
+    );
+}
+
+#[test]
+fn resting_does_not_change_the_results() {
+    let load = |duty: f64| {
+        let options = GraphModelOptions {
+            duty: Some(duty),
+            ..GraphModelOptions::default()
+        };
+        GraphModel::new(
+            Json::parse(SPEC).unwrap(),
+            Box::new(Tiny::default()),
+            None,
+            None,
+            &options,
+        )
+    };
+    let ids = ids(40);
+    assert_eq!(
+        logits(&load(0.5).unwrap(), &ids, true).0,
+        logits(&load(1.0).unwrap(), &ids, true).0
+    );
+    for duty in [0.0, -1.0, 1.5, f64::NAN] {
+        assert!(load(duty).is_err());
+    }
 }
