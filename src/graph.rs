@@ -45,7 +45,7 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 mod saved;
 
@@ -144,6 +144,10 @@ const LOOKUP_GRAMS: [usize; 2] = [3, 2];
 const LOOKUP_MAX_PAUSE: usize = 32;
 /// La menor parte del tiempo que se puede pedir con [`GraphModelOptions::duty`].
 const MIN_DUTY: f64 = 0.05;
+/// Trabajo entre dos pausas. Con tramos de pocos milisegundos la CPU no llega a
+/// subir de frecuencia y calcula bastante más despacio; con medio segundo, se
+/// calienta casi como sin pausas.
+const WORK_SPELL: Duration = Duration::from_millis(100);
 const MAX_SPEC_BYTES: u64 = 16 * 1024 * 1024;
 const COMMON_KEYS: &[&str] = &["op", "in", "out", "layers"];
 const SPEC_KEYS: &[&str] = &[
@@ -2912,6 +2916,8 @@ pub struct GraphModel {
     lookup: usize,
     /// Segundos de pausa por segundo de cálculo.
     rest: f64,
+    /// Nanosegundos de cálculo desde la última pausa.
+    worked: AtomicU64,
 }
 
 impl fmt::Debug for GraphModel {
@@ -3131,6 +3137,7 @@ impl GraphModel {
             owner: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
             lookup: options.lookup.unwrap_or(DEFAULT_LOOKUP),
             rest,
+            worked: AtomicU64::new(0),
         };
         let graph = model.spec.get("graph").cloned().unwrap_or(Json::Null);
         model.compile(&graph, !options.no_fuse)?;
@@ -3366,10 +3373,17 @@ impl GraphModel {
         result
     }
 
-    /// Descansa lo que toca por el trabajo hecho desde `started`.
+    /// Descansa lo que toca por el trabajo hecho desde `started`, cuando se
+    /// juntan [`WORK_SPELL`] de trabajo.
     fn pause(&self, started: Instant) {
-        if self.rest > 0.0 {
-            std::thread::sleep(started.elapsed().mul_f64(self.rest));
+        if self.rest <= 0.0 {
+            return;
+        }
+        let spell = started.elapsed().as_nanos() as u64;
+        let worked = self.worked.fetch_add(spell, Ordering::Relaxed) + spell;
+        if u128::from(worked) >= WORK_SPELL.as_nanos() {
+            self.worked.store(0, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_nanos(worked).mul_f64(self.rest));
         }
     }
 
