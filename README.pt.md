@@ -587,7 +587,7 @@ install_llm(&mut app, Some(repositorio.into()), LlmRoutes::default())?;  // /api
   qualquer número de threads e com ou sem AVX2. O modo `fast` (int8, como o
   llama.cpp; `GraphModelOptions { fast: Some(true), .. }` ou
   `WSBUILDER_ACCEL_FAST=1`) é opcional: aproxima os produtos, guarda o cache
-  KV em `f32` e é bem mais rápido com AVX2 (`examples/llm_bench.rs` mede isso).
+  KV em `f16` e é bem mais rápido com AVX2 (`examples/llm_bench.rs` mede isso).
 - **GGUF** (`graph_convert.rs`): um `.gguf` é executado como está, mapeado
   em memória e pré-carregado no cache de páginas, ou é convertido para o formato
   de grafo (F32/F16/BF16, quantizados byte a byte).

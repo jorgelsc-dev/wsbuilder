@@ -46,7 +46,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use crate::accel::{self, Accel, AccelError, Matrix, MatrixPart};
+mod saved;
+
+use crate::accel::{self, Accel, AccelError, Half, Matrix, MatrixPart};
 use crate::bpe::{BPETokenizer, BpeOverrides, ChatOptions, EncodeOptions, TokenizerError, Utf8StreamDecoder};
 use crate::ia::py_sum;
 use crate::ia_lm::{sample_token, Completion, GenerateOptions, SampleOptions, Usage};
@@ -857,14 +859,14 @@ type Angles = Arc<(Vec<f64>, Vec<f64>)>;
 enum SlotRows {
     /// Exactas, para los núcleos `native` y `reference`.
     F64(Vec<Vec<f64>>, Vec<Vec<f64>>),
-    /// La mitad de memoria, para el modo `fast`.
-    F32(Vec<Vec<f32>>, Vec<Vec<f32>>),
+    /// La cuarta parte de memoria, para el modo `fast`.
+    F16(Vec<Vec<Half>>, Vec<Vec<Half>>),
 }
 
 impl SlotRows {
     fn new(heads: usize, half: bool) -> SlotRows {
         if half {
-            SlotRows::F32(vec![Vec::new(); heads], vec![Vec::new(); heads])
+            SlotRows::F16(vec![Vec::new(); heads], vec![Vec::new(); heads])
         } else {
             SlotRows::F64(vec![Vec::new(); heads], vec![Vec::new(); heads])
         }
@@ -873,7 +875,7 @@ impl SlotRows {
     fn heads(&self) -> usize {
         match self {
             SlotRows::F64(keys, _) => keys.len(),
-            SlotRows::F32(keys, _) => keys.len(),
+            SlotRows::F16(keys, _) => keys.len(),
         }
     }
 
@@ -890,7 +892,7 @@ impl SlotRows {
                 cut(keys, length, held, width);
                 cut(values, length, held, width);
             }
-            SlotRows::F32(keys, values) => {
+            SlotRows::F16(keys, values) => {
                 cut(keys, length, held, width);
                 cut(values, length, held, width);
             }
@@ -1068,7 +1070,8 @@ static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 /// cuyo prompt empieza por los mismos ids reutiliza esas posiciones
 /// ([`common_prefix`](Self::common_prefix), [`truncate`](Self::truncate)).
 /// Una caché es de una secuencia (una conversación). La de un modelo en modo
-/// `fast` guarda `f32`; las demás, `f64`.
+/// `fast` guarda `f16`; las demás, `f64`. Se puede guardar en un fichero:
+/// [`GraphModel::save_cache`].
 #[derive(Clone, Debug, Default)]
 pub struct GraphCache {
     slots: Vec<SlotRows>,
@@ -1330,7 +1333,7 @@ impl Op {
         }
         env[*out] = match &mut ctx.cache.slots[*slot] {
             SlotRows::F64(keys, values) => attend!(keys, values),
-            SlotRows::F32(keys, values) => attend!(keys, values),
+            SlotRows::F16(keys, values) => attend!(keys, values),
         };
         Ok(())
     }
@@ -1465,7 +1468,7 @@ impl Op {
                 }
                 let results = match &mut ctx.cache.slots[*slot] {
                     SlotRows::F64(keys, values) => attend!(keys, values),
-                    SlotRows::F32(keys, values) => attend!(keys, values),
+                    SlotRows::F16(keys, values) => attend!(keys, values),
                 };
                 for (env, result) in envs.iter_mut().zip(results) {
                     env[*out] = result;
@@ -2811,7 +2814,7 @@ pub struct GraphModelOptions {
     pub backend: Option<Arc<Accel>>,
     /// `false` no fusiona las operaciones `linear` consecutivas.
     pub no_fuse: bool,
-    /// Modo int8, aproximado y más rápido, con la caché KV en `f32` (`None`
+    /// Modo int8, aproximado y más rápido, con la caché KV en `f16` (`None`
     /// sigue a `$WSBUILDER_ACCEL_FAST`).
     pub fast: Option<bool>,
 }
@@ -3198,8 +3201,12 @@ impl GraphModel {
 
     /// Una [`GraphCache`] vacía para una secuencia de este modelo.
     pub fn new_cache(&self) -> GraphCache {
+        self.cache_with(self.accel.fast())
+    }
+
+    fn cache_with(&self, half: bool) -> GraphCache {
         let mut cache = GraphCache::new(&self.attention_heads, Some(&self.attention_dims)).expect("one dim per slot");
-        if self.accel.fast() {
+        if half {
             cache.slots = self
                 .attention_heads
                 .iter()

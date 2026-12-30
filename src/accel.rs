@@ -23,7 +23,7 @@
 //! no idéntico a la referencia (≈1e-3 de error relativo), pero los mismos
 //! dobles con cualquier número de hilos y con o sin AVX2: las sumas dentro de
 //! cada bloque son enteras y las de coma flotante tienen un orden fijo. En
-//! este modo la caché KV del grafo guarda `f32` en lugar de `f64`.
+//! este modo la caché KV del grafo guarda `f16` en lugar de `f64`.
 //!
 //! Las matrices guardan los bytes de su fichero (F32, F64, F16, BF16, Q8_0,
 //! Q4_0, Q4_1, Q5_0, Q5_1, Q2_K..Q6_K) o, para un GGUF proyectado en memoria,
@@ -52,6 +52,8 @@ pub const ENV_FAST: &str = "WSBUILDER_ACCEL_FAST";
 pub const SIMD_LEVELS: &[&str] = &["auto", "avx2", "none"];
 /// Multiplicaciones por bloque de trabajo del pool.
 pub const NATIVE_CHUNK_MACS: usize = 1 << 14;
+/// Posiciones que crece de una vez cada fila de la caché KV.
+const KV_GROWTH: usize = 256;
 /// Hilos como mucho por defecto.
 pub const MAX_THREADS: usize = 32;
 /// Operaciones elemento a elemento del motor.
@@ -472,7 +474,7 @@ fn avx2_available() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         static AVX2: OnceLock<bool> = OnceLock::new();
-        *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+        *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c"))
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -1199,6 +1201,10 @@ impl Accel {
         for (rows, vectors) in [(keys, ks), (values, vs)] {
             for vector in vectors {
                 for (head, row) in rows.iter_mut().enumerate() {
+                    if row.capacity() - row.len() < head_dim {
+                        // De tramo en tramo: duplicar reservaría memoria de más.
+                        row.reserve_exact(KV_GROWTH * head_dim);
+                    }
                     row.extend(
                         vector[head * head_dim..(head + 1) * head_dim]
                             .iter()
@@ -1328,7 +1334,7 @@ pub(crate) struct Span {
     softcap: Option<f64>,
 }
 
-/// Un valor de la caché KV: `f64` (exacto) o `f32` (modo rápido).
+/// Un valor de la caché KV: `f64` (exacto) o [`Half`] (modo rápido).
 pub(crate) trait KvValue: Copy + Send + Sync {
     fn from_f64(value: f64) -> Self;
 
@@ -1381,90 +1387,129 @@ impl KvValue for f64 {
     }
 }
 
-impl KvValue for f32 {
-    fn from_f64(value: f64) -> f32 {
-        value as f32
+/// Un `f16`: la caché del modo rápido.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub(crate) struct Half(pub(crate) u16);
+
+impl Half {
+    fn get(self) -> f32 {
+        f16_table()[self.0 as usize]
+    }
+}
+
+impl KvValue for Half {
+    /// Fuera del rango de `f16`, el valor mayor con su signo.
+    fn from_f64(value: f64) -> Half {
+        let largest = if value < 0.0 { 0xfbff } else { 0x7bff };
+        Half(weights::f64_to_f16_bits(value).unwrap_or(largest))
     }
 
     fn attend(
         _kernel: Kernel,
         avx2: bool,
         q: &[f64],
-        keys: &[f32],
-        values: &[f32],
+        keys: &[Half],
+        values: &[Half],
         span: &Span,
         scores: &mut Vec<f64>,
         result: &mut [f64],
     ) {
-        #[cfg(target_arch = "x86_64")]
-        if avx2 {
-            // SAFETY: la CPU tiene AVX2 (comprobado al crear el backend).
-            return unsafe { attend_f32_avx2(q, keys, values, span, scores, result) };
+        let head_dim = q.len();
+        let query: Vec<f32> = q.iter().map(|&v| v as f32).collect();
+        let rows = span.start * head_dim..span.end * head_dim;
+        scores.clear();
+        scores.extend(keys[rows.clone()].chunks_exact(head_dim).map(|key| {
+            let score = dot_half(avx2, &query, key) * span.scale;
+            span.softcap.map_or(score, |cap| (score / cap).tanh() * cap)
+        }));
+        let peak = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let mut total = 0.0;
+        for score in scores.iter_mut() {
+            *score = (*score - peak).exp();
+            total += *score;
         }
-        let _ = avx2;
-        attend_f32_body(q, keys, values, span, scores, result);
+        let mut mix = vec![0.0f32; head_dim];
+        for (value, score) in values[rows].chunks_exact(head_dim).zip(scores.iter()) {
+            add_half(avx2, &mut mix, (score / total) as f32, value);
+        }
+        for (slot, v) in result.iter_mut().zip(mix) {
+            *slot = v as f64;
+        }
     }
 }
 
 /// Sumas parciales del producto escalar en `f32`.
 const F32_LANES: usize = 16;
 
-#[inline(always)]
-fn dot_f32(a: &[f32], b: &[f32]) -> f64 {
+/// Producto escalar en `f32`, con un orden de sumas fijo.
+fn dot_half(avx2: bool, a: &[f32], b: &[Half]) -> f64 {
     let mut acc = [0.0f32; F32_LANES];
-    let (a_chunks, b_chunks) = (a.chunks_exact(F32_LANES), b.chunks_exact(F32_LANES));
-    let (a_tail, b_tail) = (a_chunks.remainder(), b_chunks.remainder());
-    for (ac, bc) in a_chunks.zip(b_chunks) {
-        for k in 0..F32_LANES {
-            acc[k] += ac[k] * bc[k];
+    let full = a.len().min(b.len()) / F32_LANES * F32_LANES;
+    let ((a, a_tail), (b, b_tail)) = (a.split_at(full), b.split_at(full));
+    #[cfg(target_arch = "x86_64")]
+    if avx2 {
+        // SAFETY: la CPU tiene AVX2 y F16C (comprobado al crear el backend).
+        unsafe { dot_half_avx2(&mut acc, a, b) };
+    }
+    if !avx2 {
+        for (a, b) in a.chunks_exact(F32_LANES).zip(b.chunks_exact(F32_LANES)) {
+            for ((slot, x), y) in acc.iter_mut().zip(a).zip(b) {
+                *slot += x * y.get();
+            }
         }
     }
     for (x, y) in a_tail.iter().zip(b_tail) {
-        acc[0] += x * y;
+        acc[0] += x * y.get();
     }
     acc.iter().map(|&v| v as f64).sum()
 }
 
-/// Atención de una cabeza sobre filas `f32`, con un orden de sumas fijo.
-#[inline(always)]
-fn attend_f32_body(q: &[f64], keys: &[f32], values: &[f32], span: &Span, scores: &mut Vec<f64>, result: &mut [f64]) {
-    let head_dim = q.len();
-    let query: Vec<f32> = q.iter().map(|&v| v as f32).collect();
-    let rows = span.start * head_dim..span.end * head_dim;
-    scores.clear();
-    scores.extend(keys[rows.clone()].chunks_exact(head_dim).map(|key| {
-        let score = dot_f32(&query, key) * span.scale;
-        span.softcap.map_or(score, |cap| (score / cap).tanh() * cap)
-    }));
-    let peak = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let mut total = 0.0;
-    for score in scores.iter_mut() {
-        *score = (*score - peak).exp();
-        total += *score;
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn dot_half_avx2(acc: &mut [f32; F32_LANES], a: &[f32], b: &[Half]) {
+    use std::arch::x86_64::*;
+    let (mut low, mut high) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+    for (a, b) in a.chunks_exact(F32_LANES).zip(b.chunks_exact(F32_LANES)) {
+        // SAFETY: 16 valores en cada trozo; `Half` es un `u16`.
+        let first = _mm256_cvtph_ps(_mm_loadu_si128(b.as_ptr().cast()));
+        let second = _mm256_cvtph_ps(_mm_loadu_si128(b.as_ptr().add(8).cast()));
+        low = _mm256_add_ps(low, _mm256_mul_ps(_mm256_loadu_ps(a.as_ptr()), first));
+        high = _mm256_add_ps(high, _mm256_mul_ps(_mm256_loadu_ps(a.as_ptr().add(8)), second));
     }
-    let mut mix = vec![0.0f32; head_dim];
-    for (value, score) in values[rows].chunks_exact(head_dim).zip(scores.iter()) {
-        let weight = (score / total) as f32;
-        for (slot, &v) in mix.iter_mut().zip(value) {
-            *slot += weight * v;
-        }
+    // SAFETY: `acc` tiene sitio para los dos vectores de ocho `f32`.
+    _mm256_storeu_ps(acc.as_mut_ptr(), low);
+    _mm256_storeu_ps(acc.as_mut_ptr().add(8), high);
+}
+
+/// `mix += weight * value`.
+fn add_half(avx2: bool, mix: &mut [f32], weight: f32, value: &[Half]) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2 {
+        // SAFETY: la CPU tiene AVX2 y F16C (comprobado al crear el backend).
+        return unsafe { add_half_avx2(mix, weight, value) };
     }
-    for (slot, v) in result.iter_mut().zip(mix) {
-        *slot = v as f64;
+    let _ = avx2;
+    for (slot, v) in mix.iter_mut().zip(value) {
+        *slot += weight * v.get();
     }
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn attend_f32_avx2(
-    q: &[f64],
-    keys: &[f32],
-    values: &[f32],
-    span: &Span,
-    scores: &mut Vec<f64>,
-    result: &mut [f64],
-) {
-    attend_f32_body(q, keys, values, span, scores, result)
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn add_half_avx2(mix: &mut [f32], weight: f32, value: &[Half]) {
+    use std::arch::x86_64::*;
+    let scale = _mm256_set1_ps(weight);
+    let (mut slots, mut values) = (mix.chunks_exact_mut(8), value.chunks_exact(8));
+    for (slot, v) in slots.by_ref().zip(values.by_ref()) {
+        // SAFETY: ocho valores en cada trozo; `Half` es un `u16`.
+        let v = _mm256_cvtph_ps(_mm_loadu_si128(v.as_ptr().cast()));
+        let sum = _mm256_add_ps(_mm256_loadu_ps(slot.as_ptr()), _mm256_mul_ps(scale, v));
+        _mm256_storeu_ps(slot.as_mut_ptr(), sum);
+    }
+    for (slot, v) in slots.into_remainder().iter_mut().zip(values.remainder()) {
+        *slot += weight * v.get();
+    }
 }
 
 /// Atención nativa de una cabeza: sumas de izquierda a derecha.
@@ -2407,10 +2452,12 @@ mod tests {
                 .collect()
         };
         let (keys, values) = (rows(), rows());
-        let half = |rows: &[Vec<f64>]| -> Vec<Vec<f32>> {
-            rows.iter().map(|r| r.iter().map(|&v| v as f32).collect()).collect()
+        let half = |rows: &[Vec<f64>]| -> Vec<Vec<Half>> {
+            rows.iter()
+                .map(|r| r.iter().map(|&v| Half::from_f64(v)).collect())
+                .collect()
         };
-        let (keys32, values32) = (half(&keys), half(&values));
+        let (keys16, values16) = (half(&keys), half(&values));
         let q: Vec<f64> = (0..heads * head_dim).map(|_| lcg(&mut seed)).collect();
         for cap in [None, Some(2.0)] {
             let exact = Accel::native()
@@ -2426,14 +2473,34 @@ mod tests {
                 };
                 let accel = Accel::with_options("native", options).unwrap();
                 accel
-                    .attend_rows(&q, &keys32, &values32, heads, kv_heads, head_dim, 2, 0.4, cap)
+                    .attend_rows(&q, &keys16, &values16, heads, kv_heads, head_dim, 2, 0.4, cap)
                     .unwrap()
             };
             let got = run(1, "none");
             assert_eq!(got, run(4, "auto"));
             for (a, b) in exact.iter().zip(&got) {
-                assert!((a - b).abs() < 1e-5, "{a} {b}");
+                assert!((a - b).abs() < 1e-3, "{a} {b}");
             }
+        }
+    }
+
+    #[test]
+    fn half_values_saturate_and_convert_like_the_cpu() {
+        assert_eq!(Half::from_f64(1e9).get(), 65504.0);
+        assert_eq!(Half::from_f64(-1e9).get(), -65504.0);
+        assert!(Half::from_f64(f64::NAN).get().is_nan());
+        // Todos los `f16` finitos: la tabla y F16C dan los mismos bits.
+        let finite: Vec<Half> = (0..=u16::MAX).filter(|v| v & 0x7c00 != 0x7c00).map(Half).collect();
+        for values in finite.chunks(16) {
+            let ones = vec![1.0f32; values.len()];
+            let (mut plain, mut best) = (vec![0.0f32; values.len()], vec![0.0f32; values.len()]);
+            add_half(false, &mut plain, 1.0, values);
+            add_half(avx2_available(), &mut best, 1.0, values);
+            assert_eq!(plain, best);
+            assert_eq!(
+                dot_half(false, &ones, values),
+                dot_half(avx2_available(), &ones, values)
+            );
         }
     }
 
