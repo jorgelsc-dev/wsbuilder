@@ -79,7 +79,8 @@ src/accel.rs      Matrix (F32/F64/F16/BF16/ggml por partes, mmap), Accel (Native
                   de hilos y con o sin AVX2)
 src/graph.rs      read_graph_spec, GraphTokenizer, TensorStore, compilador de ops (fusiones), GraphCache
                   (f64; f16 en modo fast; se guarda en un fichero: graph/saved.rs),
-                  plantillas de chat, GraphModel (prefill por lotes, stream), GraphStream, GraphBackend
+                  plantillas de chat, GraphModel (prefill por lotes y cancelable, forward_batch, duty),
+                  GraphStream (propone tokens repetidos: Lookup, mismo texto), GraphBackend
 src/graph_convert.rs ARCHITECTURES, build_graph desde metadatos GGUF, convert_to_graph, GGUFWeights
                   (mmap + precarga con sendfile), open_gguf, graph_tensors
 src/models.rs     import_weights, import_gguf, import_model, Model (save atomico, graph, chat, import_weights)

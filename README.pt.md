@@ -588,6 +588,12 @@ install_llm(&mut app, Some(repositorio.into()), LlmRoutes::default())?;  // /api
   llama.cpp; `GraphModelOptions { fast: Some(true), .. }` ou
   `WSBUILDER_ACCEL_FAST=1`) é opcional: aproxima os produtos, guarda o cache
   KV em `f16` e é bem mais rápido com AVX2 (`examples/llm_bench.rs` mede isso).
+- **Prompts longos e calor** (`graph.rs`): `GraphStream::read_prompt` acompanha a
+  leitura do prompt e pode cancelá-la; `GraphModel::save_cache` e `load_cache`
+  guardam em um arquivo o que já foi lido. Ao escrever, os tokens que repetem
+  partes do texto são verificados em lotes, sem mudar o resultado
+  (`GraphModelOptions::lookup`), e `GraphModelOptions::duty` intercala pausas
+  para que o equipamento esquente menos.
 - **GGUF** (`graph_convert.rs`): um `.gguf` é executado como está, mapeado
   em memória e pré-carregado no cache de páginas, ou é convertido para o formato
   de grafo (F32/F16/BF16, quantizados byte a byte).

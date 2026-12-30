@@ -585,6 +585,12 @@ install_llm(&mut app, Some(almacen.into()), LlmRoutes::default())?;  // /api/llm
   `WSBUILDER_ACCEL_FAST=1`) es opcional: aproxima los productos, guarda la
   caché KV en `f16` y es bastante más rápido con AVX2
   (`examples/llm_bench.rs` lo mide).
+- **Prompts largos y calor** (`graph.rs`): `GraphStream::read_prompt` sigue la
+  lectura del prompt y puede cancelarla; `GraphModel::save_cache` y
+  `load_cache` guardan en un fichero lo ya leído. Al escribir, los tokens que
+  repiten partes del texto se comprueban por lotes, sin cambiar el resultado
+  (`GraphModelOptions::lookup`), y `GraphModelOptions::duty` intercala pausas
+  para que el equipo se caliente menos.
 - **GGUF** (`graph_convert.rs`): un `.gguf` se ejecuta tal cual, proyectado
   en memoria y precargado en la caché de páginas, o se convierte al formato
   de grafo (F32/F16/BF16, cuantizados byte a byte).
