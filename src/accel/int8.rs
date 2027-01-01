@@ -18,6 +18,7 @@
 //! Con AVX2 o más y varios vectores, los productos van por [`super::panel`].
 
 use super::{half_to_f32, read_u16, MatrixDtype, Simd};
+use std::mem::MaybeUninit;
 
 // ------------------------------------------------------------ entrada
 
@@ -48,6 +49,9 @@ pub(super) struct Q8Activations {
     pub(super) times: Vec<i16>,
     /// Los grupos con segunda parte, en orden.
     pub(super) spikes: Vec<u32>,
+    /// Los enteros enteros, `times * q + low`, de los bloques de `mixed`. Solo para
+    /// [`Portable`]: así no los calcula en cada fila.
+    pub(super) whole: Vec<i16>,
     /// Los bloques de 256 con valores atípicos.
     pub(super) mixed: Vec<bool>,
     pub(super) d: Vec<f64>,
@@ -62,6 +66,7 @@ impl Q8Activations {
             q: vec![0; x.len()],
             low: vec![0; x.len()],
             times: vec![1; if block == GROUP { 0 } else { x.len() / 16 }],
+            whole: Vec::new(),
             spikes: Vec::new(),
             mixed: vec![false; if block == GROUP { 0 } else { x.len() / block }],
             d: vec![0.0; x.len() / block],
@@ -73,8 +78,15 @@ impl Q8Activations {
             unsafe { quantize_avx2(x, block, &mut act) };
             return act;
         }
-        let _ = simd;
         quantize(x, block, &mut act);
+        if simd == Simd::None && act.mixed.contains(&true) {
+            act.whole = vec![0; x.len()];
+            for (b, _) in act.mixed.iter().enumerate().filter(|(_, &mixed)| mixed) {
+                for k in b * block..(b + 1) * block {
+                    act.whole[k] = act.times[k / 16] * i16::from(act.q[k]) + i16::from(act.low[k]);
+                }
+            }
+        }
         act
     }
 }
@@ -357,7 +369,6 @@ fn k_group((low, high): (Field, Field), data: &[u8], out: &mut [u8; 32]) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn k_quants<const BITS: usize>(data: &[u8], w: &mut [u8]) {
     each_group!(S => {
@@ -516,6 +527,8 @@ struct Low<'a> {
     q: *const i8,
     /// Las escalas de los pesos.
     scales: &'a [i16; 16],
+    /// Los valores del bloque en [`Q8Activations::whole`], si los hay.
+    whole: Option<&'a [i16; 256]>,
 }
 
 trait Int8 {
@@ -695,6 +708,7 @@ impl Row<'_> {
                     let low = Low {
                         q: x.low.as_ptr().add(256 * b),
                         scales: &scales.sc,
+                        whole: x.whole.get(256 * b..256 * (b + 1)).map(|v| v.try_into().unwrap()),
                     };
                     I::mixed::<BITS>(data.as_ptr(), q, x.times[16 * b..16 * b + 16].try_into().unwrap(), low)
                 } else {
@@ -823,6 +837,9 @@ unsafe fn add_run<I: Int8, const BITS: usize, const MIN: bool>(
     }
 }
 
+/// Los bytes de un bloque de 256 por bits de los pesos.
+const LARGE_BYTES: [usize; 7] = [0, 0, 84, 110, 144, 176, 210];
+
 /// Las sumas en Rust, para cualquier CPU.
 struct Portable;
 
@@ -839,15 +856,62 @@ fn products(w: &[u8; 32], q: &[i8; 32]) -> [i32; 2] {
     [sum(low), sum(high)]
 }
 
-/// [`Int8::mixed`] en dos pasadas. Aparte, para que el compilador vectorice cada una.
+/// Los pesos de un bloque de 256. Aparte de las sumas: juntas, el compilador no
+/// vectoriza los formatos que tienen los pesos en dos partes.
+///
+/// # Safety
+/// `data` debe ser un bloque entero.
+#[inline(never)]
+unsafe fn weights_portable<const BITS: usize>(data: *const u8, w: &mut MaybeUninit<[[u8; 32]; 8]>) -> &[[u8; 32]; 8] {
+    // SAFETY: lo garantiza quien llama.
+    let data = std::slice::from_raw_parts(data, LARGE_BYTES[BITS]);
+    let out = w.as_mut_ptr().cast::<[u8; 32]>();
+    each_group!(S => {
+        let mut group = [0; 32];
+        k_group(k_fields(BITS, S), data, &mut group);
+        // SAFETY: `S < 8`.
+        out.add(S).write(group);
+    });
+    // SAFETY: se han escrito los ocho grupos.
+    w.assume_init_ref()
+}
+
+/// [`Int8::large`] con los pesos guardados. Van de 0 a 63, y extenderlos con ceros es
+/// más rápido que con el signo, como en [`products`].
 ///
 /// # Safety
 /// Como en [`Int8::large`].
 #[inline(never)]
-unsafe fn mixed_portable<const BITS: usize>(data: *const u8, q: *const i8, times: &[i16; 16], low: Low<'_>) -> i32 {
-    let mut scales = [0; 16];
-    Portable::multiply(low.scales, times, &mut scales);
-    Portable::large::<BITS>(data, q, &scales, None) + Portable::large::<BITS>(data, low.q, low.scales, None)
+unsafe fn plain_portable<const BITS: usize>(data: *const u8, q: *const i8, scales: &[i16; 16]) -> i32 {
+    let (mut total, mut w) = (0, MaybeUninit::uninit());
+    for (s, w) in weights_portable::<BITS>(data, &mut w).iter().enumerate() {
+        // SAFETY: `s < 8`, y `q` tiene 256 valores.
+        let q = &*q.add(32 * s).cast::<[i8; 32]>();
+        let mut all = [0i16; 32];
+        for ((slot, &w), &q) in all.iter_mut().zip(w).zip(q) {
+            *slot = w as i16 * q as i16;
+        }
+        let (first, second) = all.split_at(16);
+        let sum = |half: &[i16]| half.iter().map(|&v| v as i32).sum::<i32>();
+        total += scales[2 * s] as i32 * sum(first) + scales[2 * s + 1] as i32 * sum(second);
+    }
+    total
+}
+
+/// [`Int8::mixed`] con los enteros enteros, que no pasan de 1020.
+///
+/// # Safety
+/// `data` debe ser un bloque entero.
+#[inline(never)]
+unsafe fn whole_portable<const BITS: usize>(data: *const u8, values: &[i16; 256], scales: &[i16; 16]) -> i32 {
+    let (mut total, mut w) = (0, MaybeUninit::uninit());
+    for (s, w) in weights_portable::<BITS>(data, &mut w).iter().enumerate() {
+        // SAFETY: `s < 8`.
+        let values = &*values.as_ptr().add(32 * s).cast::<[i16; 32]>();
+        let sum = |at: usize| (at..at + 16).map(|k| w[k] as i32 * values[k] as i32).sum::<i32>();
+        total += scales[2 * s] as i32 * sum(0) + scales[2 * s + 1] as i32 * sum(16);
+    }
+    total
 }
 
 impl Int8 for Portable {
@@ -859,8 +923,9 @@ impl Int8 for Portable {
     }
 
     #[inline(always)]
-    unsafe fn mixed<const BITS: usize>(data: *const u8, q: *const i8, times: &[i16; 16], low: Low<'_>) -> i32 {
-        mixed_portable::<BITS>(data, q, times, low)
+    unsafe fn mixed<const BITS: usize>(data: *const u8, _: *const i8, _: &[i16; 16], low: Low<'_>) -> i32 {
+        // `Q8Activations::new` los guarda si no hay SIMD.
+        whole_portable::<BITS>(data, low.whole.unwrap(), low.scales)
     }
 
     #[inline(always)]
@@ -887,12 +952,16 @@ impl Int8 for Portable {
 
     #[inline(always)]
     unsafe fn large<const BITS: usize>(data: *const u8, q: *const i8, scales: &[i16; 16], _: Option<Low<'_>>) -> i32 {
+        if BITS != 4 && BITS != 5 {
+            return plain_portable::<BITS>(data, q, scales);
+        }
+        // Los pesos salen con pocas operaciones: se suman sin guardarlos.
         // SAFETY: quien llama da un bloque entero.
-        let data = std::slice::from_raw_parts(data, [0, 0, 84, 110, 144, 176, 210][BITS]);
+        let data = std::slice::from_raw_parts(data, LARGE_BYTES[BITS]);
         let (mut total, mut w) = (0, [0u8; 32]);
         each_group!(S => {
             k_group(k_fields(BITS, S), data, &mut w);
-            // SAFETY: `q` y `low` tienen 256 valores.
+            // SAFETY: `q` tiene 256 valores.
             let [first, second] = products(&w, &*q.add(32 * S).cast::<[i8; 32]>());
             total += scales[2 * S] as i32 * first + scales[2 * S + 1] as i32 * second;
         });
