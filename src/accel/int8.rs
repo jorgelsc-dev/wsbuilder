@@ -18,6 +18,7 @@
 //! Con AVX2 o más y varios vectores, los productos van por [`super::panel`].
 
 use super::{half_to_f32, read_u16, MatrixDtype, Simd};
+use crate::weights::IQ4_VALUES;
 use std::mem::MaybeUninit;
 
 // ------------------------------------------------------------ entrada
@@ -261,12 +262,14 @@ unsafe fn k_scales<I: Int8, const BITS: usize>(data: &[u8], p: &mut QBlock) {
         0x0101_0101_0101_0101 * byte as u64
     }
     (p.d, p.m, p.fold) = match BITS {
+        TABLE => (read_u16(data, 0), read_u16(data, 0), true),
         2 => (read_u16(data, 80), read_u16(data, 82), false),
         3 => (read_u16(data, 108), read_u16(data, 108), true),
         4 | 5 => (read_u16(data, 0), read_u16(data, 2), false),
         _ => (read_u16(data, 208), read_u16(data, 208), true),
     };
     match BITS {
+        TABLE => I::twice::<32>(table_scales(read_u32(data, 4), read_u16(data, 2)), &mut p.sc),
         2 => {
             // Cuatro bits para la escala y cuatro para el mínimo.
             let (a, b) = (read_u64(data, 0), read_u64(data, 8));
@@ -297,14 +300,50 @@ unsafe fn k_scales<I: Int8, const BITS: usize>(data: &[u8], p: &mut QBlock) {
                 let high = (nibbles & 0x0f0f_0f0f) | ((low >> 6) & 0x0303_0303) << 4;
                 (low & 0x3f3f_3f3f) as u64 | (high as u64) << 32
             };
-            I::twice(join(a, c), &mut p.sc);
-            I::twice(join(b, c >> 4), &mut p.mn);
+            I::twice::<0>(join(a, c), &mut p.sc);
+            I::twice::<0>(join(b, c >> 4), &mut p.mn);
         }
         _ => {
             let scales = [read_u64(data, 192), read_u64(data, 200)];
             I::widen::<0>(scales, &mut p.sc);
             I::widen::<5>(scales, &mut p.mn);
         }
+    }
+}
+
+/// En lugar de los bits por peso, IQ4_NL e IQ4_XS: los cuatro bits de un peso son su
+/// lugar en [`IQ4_VALUES`]. Los pesos tienen signo, y no hay mínimos.
+pub(super) const TABLE: usize = 0;
+
+/// Las ocho escalas de un bloque de IQ4_XS, en un byte cada una y sin restarles 32, con
+/// los cuatro bits bajos de todas en `low` y los dos altos en `high`.
+#[inline(always)]
+fn table_scales(low: u32, high: u16) -> u64 {
+    let (mut low, mut high) = (u64::from(low), u64::from(high));
+    for (shift, nibbles, pairs) in [
+        (16, 0x0000_ffff_0000_ffff, 0x0000_00ff_0000_00ff),
+        (8, 0x00ff_00ff_00ff_00ff, 0x000f_000f_000f_000f),
+        (4, 0x0f0f_0f0f_0f0f_0f0f, 0x0303_0303_0303_0303),
+    ] {
+        low = (low | low << shift) & nibbles;
+        high = (high | high << (shift + shift / 2)) & pairs;
+    }
+    low | high << 4
+}
+
+/// Dónde están los 32 pesos `s` de un bloque de IQ4_XS: 16 bytes, los cuatro bits bajos
+/// de los 16 primeros y los altos de los demás.
+pub(super) const fn table_at(s: usize) -> usize {
+    8 + 16 * s
+}
+
+/// Los 32 pesos de 16 bytes de IQ4_NL o IQ4_XS.
+#[inline(always)]
+fn table_weights(data: &[u8; 16], out: &mut [u8; 32]) {
+    let (low, high) = out.split_at_mut(16);
+    for ((low, high), &byte) in low.iter_mut().zip(high).zip(data) {
+        *low = IQ4_VALUES[(byte & 0x0f) as usize] as u8;
+        *high = IQ4_VALUES[(byte >> 4) as usize] as u8;
     }
 }
 
@@ -343,7 +382,7 @@ pub(super) const fn k_fields(bits: usize, s: usize) -> (Field, Field) {
 
 /// `true` si cada escala vale para 32 pesos seguidos y no para 16.
 pub(super) const fn wide(bits: usize) -> bool {
-    bits == 4 || bits == 5
+    bits == 4 || bits == 5 || bits == TABLE
 }
 
 /// Ejecuta `$body` ocho veces con la constante `$s` de 0 a 7. Con los
@@ -383,6 +422,9 @@ fn small_weights<const BITS: usize, const MIN: bool>(data: &[u8], out: &mut [u8;
     let data = &data[if MIN { 4 } else { 2 }..];
     if BITS == 8 {
         return out.copy_from_slice(&data[..32]);
+    }
+    if BITS == TABLE {
+        return table_weights(data[..16].try_into().unwrap(), out);
     }
     let bias = small_bias::<BITS, MIN>() as u8;
     let (low, high) = out.split_at_mut(16);
@@ -425,6 +467,7 @@ fn unpack_small_body(dtype: MatrixDtype, row: &[u8], w: &mut [u8]) {
         MatrixDtype::Q4_1 => blocks::<4, true>(row, bytes, w),
         MatrixDtype::Q5_0 => blocks::<5, false>(row, bytes, w),
         MatrixDtype::Q5_1 => blocks::<5, true>(row, bytes, w),
+        MatrixDtype::IQ4_NL => blocks::<TABLE, false>(row, bytes, w),
         _ => blocks::<8, false>(row, bytes, w),
     }
 }
@@ -432,6 +475,15 @@ fn unpack_small_body(dtype: MatrixDtype, row: &[u8], w: &mut [u8]) {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn unpack_small_avx2(dtype: MatrixDtype, row: &[u8], w: &mut [u8]) {
+    if dtype == MatrixDtype::IQ4_NL {
+        // El compilador no usa la tabla en un registro.
+        for (data, out) in row.chunks_exact(18).zip(w.chunks_exact_mut(32)) {
+            // SAFETY: 16 bytes de pesos tras la escala, y 32 pesos.
+            let value = x86::Avx2::table(data.as_ptr().add(2));
+            std::arch::x86_64::_mm256_storeu_si256(out.as_mut_ptr().cast(), value);
+        }
+        return;
+    }
     unpack_small_body(dtype, row, w)
 }
 
@@ -576,11 +628,11 @@ trait Int8 {
     /// La CPU debe tener las instrucciones del nivel.
     unsafe fn widen<const LEFT: i32>(bytes: [u64; 2], out: &mut [i16; 16]);
 
-    /// Cada byte (sin signo) de `bytes`, dos veces.
+    /// Cada byte (sin signo) de `bytes` menos `LESS`, dos veces.
     ///
     /// # Safety
     /// La CPU debe tener las instrucciones del nivel.
-    unsafe fn twice(bytes: u64, out: &mut [i16; 16]);
+    unsafe fn twice<const LESS: i16>(bytes: u64, out: &mut [i16; 16]);
 
     /// Sumas parciales de `peso * q` del bloque `b` de 32 (ver [`small_weights`]).
     /// Puede usar los pesos sin restarles [`small_bias`]: entonces lo hace
@@ -597,7 +649,7 @@ const RUN: usize = 4;
 
 /// Bytes de un bloque de 32.
 const fn small_bytes<const BITS: usize, const MIN: bool>() -> usize {
-    4 * BITS + if MIN { 4 } else { 2 }
+    4 * if BITS == TABLE { 4 } else { BITS } + if MIN { 4 } else { 2 }
 }
 
 /// Una fila de una matriz.
@@ -633,10 +685,12 @@ impl Row<'_> {
             MatrixDtype::Q4_K => self.large::<I, 4>(x),
             MatrixDtype::Q5_K => self.large::<I, 5>(x),
             MatrixDtype::Q6_K => self.large::<I, 6>(x),
+            MatrixDtype::IQ4_XS => self.large::<I, TABLE>(x),
             MatrixDtype::Q4_0 => self.small::<I, 4, false>(x),
             MatrixDtype::Q4_1 => self.small::<I, 4, true>(x),
             MatrixDtype::Q5_0 => self.small::<I, 5, false>(x),
             MatrixDtype::Q5_1 => self.small::<I, 5, true>(x),
+            MatrixDtype::IQ4_NL => self.small::<I, TABLE, false>(x),
             _ => self.small::<I, 8, false>(x),
         }
     }
@@ -673,7 +727,9 @@ impl Row<'_> {
                 } else {
                     I::large::<BITS>(data.as_ptr(), q, &scales.sc, None)
                 };
-                minimums[k] = I::minimums(&scales.mn, x.bsum[16 * b..16 * b + 16].try_into().unwrap());
+                if BITS != TABLE {
+                    minimums[k] = I::minimums(&scales.mn, x.bsum[16 * b..16 * b + 16].try_into().unwrap());
+                }
                 (d[k], m[k], fold) = (scales.d, scales.m, scales.fold);
             }
             let (products, minimums) = (I::totals(products), I::totals(minimums));
@@ -797,7 +853,7 @@ unsafe fn add_run<I: Int8, const BITS: usize, const MIN: bool>(
 }
 
 /// Los bytes de un bloque de 256 por bits de los pesos.
-const LARGE_BYTES: [usize; 7] = [0, 0, 84, 110, 144, 176, 210];
+const LARGE_BYTES: [usize; 7] = [136, 0, 84, 110, 144, 176, 210];
 
 /// Las sumas en Rust, para cualquier CPU.
 struct Portable;
@@ -827,7 +883,11 @@ unsafe fn weights_portable<const BITS: usize>(data: *const u8, w: &mut MaybeUnin
     let out = w.as_mut_ptr().cast::<[u8; 32]>();
     each_group!(S => {
         let mut group = [0; 32];
-        k_group(k_fields(BITS, S), data, &mut group);
+        if BITS == TABLE {
+            table_weights(data[table_at(S)..][..16].try_into().unwrap(), &mut group);
+        } else {
+            k_group(k_fields(BITS, S), data, &mut group);
+        }
         // SAFETY: `S < 8`.
         out.add(S).write(group);
     });
@@ -867,7 +927,8 @@ unsafe fn whole_portable<const BITS: usize>(data: *const u8, values: &[i16; 256]
     for (s, w) in weights_portable::<BITS>(data, &mut w).iter().enumerate() {
         // SAFETY: `s < 8`.
         let values = &*values.as_ptr().add(32 * s).cast::<[i16; 32]>();
-        let sum = |at: usize| (at..at + 16).map(|k| w[k] as i32 * values[k] as i32).sum::<i32>();
+        let weight = |k: usize| if BITS == TABLE { w[k] as i8 as i32 } else { w[k] as i32 };
+        let sum = |at: usize| (at..at + 16).map(|k| weight(k) * values[k] as i32).sum::<i32>();
         total += scales[2 * s] as i32 * sum(0) + scales[2 * s + 1] as i32 * sum(16);
     }
     total
@@ -904,14 +965,14 @@ impl Int8 for Portable {
     }
 
     #[inline(always)]
-    unsafe fn twice(bytes: u64, out: &mut [i16; 16]) {
+    unsafe fn twice<const LESS: i16>(bytes: u64, out: &mut [i16; 16]) {
         let bytes = bytes.to_le_bytes();
-        *out = std::array::from_fn(|k| bytes[k / 2] as i16);
+        *out = std::array::from_fn(|k| bytes[k / 2] as i16 - LESS);
     }
 
     #[inline(always)]
     unsafe fn large<const BITS: usize>(data: *const u8, q: *const i8, scales: &[i16; 16], _: Option<Low<'_>>) -> i32 {
-        if BITS != 4 && BITS != 5 {
+        if !wide(BITS) {
             return plain_portable::<BITS>(data, q, scales);
         }
         // Los pesos salen con pocas operaciones: se suman sin guardarlos.
@@ -919,7 +980,11 @@ impl Int8 for Portable {
         let data = std::slice::from_raw_parts(data, LARGE_BYTES[BITS]);
         let (mut total, mut w) = (0, [0u8; 32]);
         each_group!(S => {
-            k_group(k_fields(BITS, S), data, &mut w);
+            if BITS == TABLE {
+                table_weights(data[table_at(S)..][..16].try_into().unwrap(), &mut w);
+            } else {
+                k_group(k_fields(BITS, S), data, &mut w);
+            }
             // SAFETY: `q` tiene 256 valores.
             let [first, second] = products(&w, &*q.add(32 * S).cast::<[i8; 32]>());
             total += scales[2 * S] as i32 * first + scales[2 * S + 1] as i32 * second;
@@ -989,6 +1054,16 @@ mod x86 {
     pub(super) struct Avx2;
 
     impl Avx2 {
+        /// Los 32 pesos de 16 bytes de IQ4_NL o IQ4_XS.
+        #[inline(always)]
+        pub(super) unsafe fn table(data: *const u8) -> __m256i {
+            // SAFETY: 16 bytes cada uno.
+            let values = _mm256_broadcastsi128_si256(_mm_loadu_si128(IQ4_VALUES.as_ptr().cast()));
+            let packed = _mm_loadu_si128(data.cast());
+            let places = _mm256_set_m128i(_mm_srli_epi16::<4>(packed), packed);
+            _mm256_shuffle_epi8(values, _mm256_and_si256(places, _mm256_set1_epi8(15)))
+        }
+
         weights!(
             _mm256_loadu_si256,
             _mm256_set1_epi8,
@@ -1058,12 +1133,15 @@ mod x86 {
         }
 
         #[inline(always)]
-        unsafe fn twice(bytes: u64, out: &mut [i16; 16]) {
+        unsafe fn twice<const LESS: i16>(bytes: u64, out: &mut [i16; 16]) {
             let both = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(bytes as i64));
             // SAFETY: `out` tiene 32 bytes.
             _mm256_storeu_si256(
                 out.as_mut_ptr().cast(),
-                _mm256_or_si256(both, _mm256_slli_epi32::<16>(both)),
+                _mm256_sub_epi16(
+                    _mm256_or_si256(both, _mm256_slli_epi32::<16>(both)),
+                    _mm256_set1_epi16(LESS),
+                ),
             );
         }
 
@@ -1123,14 +1201,21 @@ mod x86 {
             let spread = _mm256_add_epi8(spread, _mm256_set_m128i(_mm_set1_epi8(2), _mm_setzero_si128()));
             let mut sum = _mm256_setzero_si256();
             each_group!(S => {
-                let w = Self::weights(k_fields(BITS, S), data, 0);
+                let w = if BITS == TABLE {
+                    Self::table(data.add(table_at(S)))
+                } else {
+                    Self::weights(k_fields(BITS, S), data, 0)
+                };
+                let size = if BITS == TABLE { _mm256_abs_epi8(w) } else { w };
                 macro_rules! add {
                     ($q:expr, $scales:expr) => {{
                     // SAFETY: `$q` tiene 256 valores y `$scales`, 16.
                     let values = _mm256_loadu_si256($q.add(32 * S).cast());
                     let scale = _mm256_set1_epi32($scales.as_ptr().add(2 * S).cast::<i32>().read_unaligned());
                     let scale = if wide(BITS) { scale } else { _mm256_shuffle_epi8(scale, spread) };
-                    sum = _mm256_add_epi32(sum, _mm256_madd_epi16(_mm256_maddubs_epi16(w, values), scale));
+                    // El signo de los pesos, a los valores.
+                    let values = if BITS == TABLE { _mm256_sign_epi8(values, w) } else { values };
+                    sum = _mm256_add_epi32(sum, _mm256_madd_epi16(_mm256_maddubs_epi16(size, values), scale));
                     }};
                 }
                 add!(q, scales);
@@ -1147,8 +1232,12 @@ mod x86 {
             // SAFETY: el bloque `b` está en `data`, y sus valores, en `q`.
             let data = data.add(b * small_bytes::<BITS, MIN>() + from);
             let x = _mm256_loadu_si256(q.add(32 * b).cast());
-            if BITS == 8 {
-                let w = _mm256_loadu_si256(data.cast());
+            if BITS == 8 || BITS == TABLE {
+                let w = if BITS == 8 {
+                    _mm256_loadu_si256(data.cast())
+                } else {
+                    Self::table(data)
+                };
                 let pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(x, w));
                 return _mm256_madd_epi16(pairs, ones);
             }
@@ -1180,6 +1269,19 @@ mod x86 {
     struct Sse4;
 
     impl Sse4 {
+        /// Los 32 pesos de 16 bytes de IQ4_NL o IQ4_XS.
+        #[inline(always)]
+        unsafe fn table(data: *const u8) -> (__m128i, __m128i) {
+            // SAFETY: 16 bytes cada uno.
+            let values = _mm_loadu_si128(IQ4_VALUES.as_ptr().cast());
+            let (packed, nibble) = (_mm_loadu_si128(data.cast()), _mm_set1_epi8(15));
+            let (low, high) = (packed, _mm_srli_epi16::<4>(packed));
+            (
+                _mm_shuffle_epi8(values, _mm_and_si128(low, nibble)),
+                _mm_shuffle_epi8(values, _mm_and_si128(high, nibble)),
+            )
+        }
+
         weights!(
             _mm_loadu_si128,
             _mm_set1_epi8,
@@ -1220,12 +1322,13 @@ mod x86 {
         }
 
         #[inline(always)]
-        unsafe fn twice(bytes: u64, out: &mut [i16; 16]) {
+        unsafe fn twice<const LESS: i16>(bytes: u64, out: &mut [i16; 16]) {
             let (out, v) = (
                 out.as_mut_ptr().cast::<__m128i>(),
                 _mm_cvtepu8_epi16(_mm_cvtsi64_si128(bytes as i64)),
             );
             // SAFETY: `out` tiene dos registros.
+            let v = _mm_sub_epi16(v, _mm_set1_epi16(LESS));
             _mm_storeu_si128(out, _mm_unpacklo_epi16(v, v));
             _mm_storeu_si128(out.add(1), _mm_unpackhi_epi16(v, v));
         }
@@ -1275,15 +1378,22 @@ mod x86 {
         ) -> __m128i {
             let mut sum = _mm_setzero_si128();
             each_group!(S => {
-                let w = Self::weights(k_fields(BITS, S), data, 0);
-                let v = Self::weights(k_fields(BITS, S), data, 16);
+                let (w, v) = if BITS == TABLE {
+                    Self::table(data.add(table_at(S)))
+                } else {
+                    let fields = k_fields(BITS, S);
+                    (Self::weights(fields, data, 0), Self::weights(fields, data, 16))
+                };
+                let sizes = if BITS == TABLE { (_mm_abs_epi8(w), _mm_abs_epi8(v)) } else { (w, v) };
                 macro_rules! add {
                     ($q:expr, $scales:expr) => {{
                     // SAFETY: `$q` tiene 256 valores.
                     let (x, y) = (_mm_loadu_si128($q.add(32 * S).cast()), _mm_loadu_si128($q.add(32 * S + 16).cast()));
-                    let (low, high) = (_mm_maddubs_epi16(w, x), _mm_maddubs_epi16(v, y));
+                    // El signo de los pesos, a los valores.
+                    let (x, y) = if BITS == TABLE { (_mm_sign_epi8(x, w), _mm_sign_epi8(y, v)) } else { (x, y) };
+                    let (low, high) = (_mm_maddubs_epi16(sizes.0, x), _mm_maddubs_epi16(sizes.1, y));
                     let (a, b) = (_mm_set1_epi16($scales[2 * S]), _mm_set1_epi16($scales[2 * S + 1]));
-                    if wide(BITS) {
+                    if wide(BITS) && BITS != TABLE {
                         // Cuatro productos de 31 * 127 caben en 16 bits.
                         sum = _mm_add_epi32(sum, _mm_madd_epi16(_mm_add_epi16(low, high), a));
                     } else {
@@ -1309,8 +1419,12 @@ mod x86 {
                 _mm_loadu_si128(q.add(32 * b).cast()),
                 _mm_loadu_si128(q.add(32 * b + 16).cast()),
             );
-            if BITS == 8 {
-                let (w, v) = (_mm_loadu_si128(data.cast()), _mm_loadu_si128(data.add(16).cast()));
+            if BITS == 8 || BITS == TABLE {
+                let (w, v) = if BITS == 8 {
+                    (_mm_loadu_si128(data.cast()), _mm_loadu_si128(data.add(16).cast()))
+                } else {
+                    Self::table(data)
+                };
                 let low = _mm_maddubs_epi16(_mm_abs_epi8(w), _mm_sign_epi8(x, w));
                 let high = _mm_maddubs_epi16(_mm_abs_epi8(v), _mm_sign_epi8(y, v));
                 return _mm_add_epi32(_mm_madd_epi16(low, ones), _mm_madd_epi16(high, ones));
@@ -1378,6 +1492,16 @@ mod arm {
             vreinterpretq_s8_u8(vorrq_u8(value, bits))
         }
 
+        /// Los 32 pesos `s` de un bloque de 256.
+        #[inline(always)]
+        unsafe fn group<const BITS: usize>(data: *const u8, s: usize) -> (int8x16_t, int8x16_t) {
+            if BITS == TABLE {
+                return table(data.add(table_at(s)));
+            }
+            let fields = k_fields(BITS, s);
+            (Self::weights(fields, data, 0), Self::weights(fields, data, 16))
+        }
+
         /// Cuatro sumas parciales de `w * x` y `v * y`. Sin `sdot`, `SMALL` dice
         /// que cuatro productos caben en 16 bits; si no, solo dos.
         #[inline(always)]
@@ -1402,6 +1526,17 @@ mod arm {
             }
             vpaddlq_s16(vmlal_high_s8(vmull_s8(vget_low_s8(w), vget_low_s8(x)), w, x))
         }
+    }
+
+    /// Los 32 pesos de 16 bytes de IQ4_NL o IQ4_XS.
+    #[inline(always)]
+    unsafe fn table(data: *const u8) -> (int8x16_t, int8x16_t) {
+        // SAFETY: 16 bytes cada uno.
+        let (values, packed) = (vld1q_s8(IQ4_VALUES.as_ptr()), vld1q_u8(data));
+        (
+            vqtbl1q_s8(values, vandq_u8(packed, vdupq_n_u8(15))),
+            vqtbl1q_s8(values, vshrq_n_u8::<4>(packed)),
+        )
     }
 
     /// 16 en cada byte cuyo bit, de los 16 de `data`, es uno.
@@ -1441,9 +1576,11 @@ mod arm {
     #[inline(always)]
     pub(in crate::accel) unsafe fn pack_large<const BITS: usize>(a: *const u8, b: *const u8, out: *mut u8) {
         each_group!(S => {
-            let fields = k_fields(BITS, S);
-            let row = |data| (Neon::<true>::weights(fields, data, 0), Neon::<true>::weights(fields, data, 16));
-            store_pair(row(a), row(b), out.add(64 * S));
+            store_pair(
+                Neon::<true>::group::<BITS>(a, S),
+                Neon::<true>::group::<BITS>(b, S),
+                out.add(64 * S),
+            );
         });
     }
 
@@ -1467,6 +1604,9 @@ mod arm {
         let data = data.add(if MIN { 4 } else { 2 });
         if BITS == 8 {
             return (vld1q_s8(data.cast()), vld1q_s8(data.add(16).cast()));
+        }
+        if BITS == TABLE {
+            return table(data);
         }
         let packed = vld1q_u8(data.add(if BITS == 5 { 4 } else { 0 }));
         let (mut low, mut high) = (vandq_u8(packed, vdupq_n_u8(15)), vshrq_n_u8::<4>(packed));
@@ -1553,8 +1693,9 @@ mod arm {
         }
 
         #[inline(always)]
-        unsafe fn twice(bytes: u64, out: &mut [i16; 16]) {
+        unsafe fn twice<const LESS: i16>(bytes: u64, out: &mut [i16; 16]) {
             let v = vreinterpretq_s16_u16(vmovl_u8(vcreate_u8(bytes)));
+            let v = vsubq_s16(v, vdupq_n_s16(LESS));
             // SAFETY: `out` tiene 16 valores.
             vst1q_s16(out.as_mut_ptr(), vzip1q_s16(v, v));
             vst1q_s16(out.as_mut_ptr().add(8), vzip2q_s16(v, v));
@@ -1609,13 +1750,14 @@ mod arm {
             let empty = [[vdupq_n_s32(0); 4]; 4];
             let (mut groups, mut lows) = (empty, empty);
             each_group!(S => {
-                let fields = k_fields(BITS, S);
-                let (w, v) = (Self::weights(fields, data, 0), Self::weights(fields, data, 16));
+                let (w, v) = Self::group::<BITS>(data, S);
                 macro_rules! add {
                     ($q:expr, $groups:ident) => {{
                     // SAFETY: `$q` tiene 256 valores.
                     let (x, y) = (vld1q_s8($q.add(32 * S)), vld1q_s8($q.add(32 * S + 16)));
-                    if wide(BITS) {
+                    if BITS == TABLE {
+                        $groups[S / 4][S % 4] = Self::pair::<false>(w, x, v, y);
+                    } else if wide(BITS) {
                         $groups[S / 4][S % 4] = Self::pair::<true>(w, x, v, y);
                     } else {
                         $groups[S / 2][2 * (S % 2)] = Self::single(w, x);
@@ -1641,7 +1783,7 @@ mod arm {
             // SAFETY: el bloque `b` está en `data`, y sus valores, en `q`.
             let (w, v) = small::<BITS, MIN>(data.add(b * small_bytes::<BITS, MIN>()));
             let (x, y) = (vld1q_s8(q.add(32 * b)), vld1q_s8(q.add(32 * b + 16)));
-            if BITS == 8 {
+            if BITS == 8 || BITS == TABLE {
                 Self::pair::<false>(w, x, v, y)
             } else {
                 Self::pair::<true>(w, x, v, y)

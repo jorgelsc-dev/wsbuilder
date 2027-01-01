@@ -10,7 +10,8 @@
 //!   con los bytes little-endian; `"data"` va al final para indexar la línea
 //!   sin analizarla.
 //! - dtypes: `F64`, `F32`, `F16`, `BF16`, `I32`, `I64` y los bloques de ggml
-//!   (`Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`..`Q6_K`, solo base64).
+//!   (`Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`..`Q6_K`, `IQ4_NL`, `IQ4_XS`, solo
+//!   base64).
 //!   NaN e infinitos se escriben como `"NaN"`, `"Infinity"`, `"-Infinity"`.
 //!
 //! [`ModelReader`] indexa los tensores al abrir y lee cada uno bajo demanda;
@@ -34,7 +35,7 @@ pub const MODEL_FORMAT_VERSION: i64 = 2;
 /// dtypes admitidos.
 pub const MODEL_DTYPES: &[&str] = &[
     "F64", "F32", "F16", "BF16", "I32", "I64", "Q8_0", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q2_K", "Q3_K", "Q4_K", "Q5_K",
-    "Q6_K",
+    "Q6_K", "IQ4_NL", "IQ4_XS",
 ];
 /// Codificaciones de los datos.
 pub const MODEL_ENCODINGS: &[&str] = &["json", "base64"];

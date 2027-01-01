@@ -39,7 +39,8 @@ use crate::weights::{self, GGUFReader, WeightTensor, WeightsReader};
 pub const TARGET_DTYPES: &[&str] = &["F32", "F16", "BF16"];
 /// Tipos que el runtime lee tal cual.
 const KEPT_DTYPES: &[&str] = &[
-    "F32", "F16", "BF16", "Q8_0", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K",
+    "F32", "F16", "BF16", "Q8_0", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_NL",
+    "IQ4_XS",
 ];
 /// Prefijos de los tensores de visión de los GGUF multimodales.
 const VISION_PREFIXES: &[&str] = &["v.", "mm."];
@@ -1127,7 +1128,7 @@ fn spec(loaded: &Loaded, graph: Json, name: &str) -> GraphResult<Json> {
 ///
 /// `dtype` (`F32`, `F16` o `BF16`) convierte las matrices; por defecto
 /// conservan su tipo si el runtime lo lee (F32, F16, BF16, Q4_0, Q4_1, Q5_0,
-/// Q5_1, Q8_0 y los K-quants Q2_K a Q6_K) y pasan a F32 si no. Los vectores
+/// Q5_1, Q8_0, los K-quants Q2_K a Q6_K, IQ4_NL e IQ4_XS) y pasan a F32 si no. Los vectores
 /// de normas y sesgos son siempre F32. Los GGUF de mezcla de expertos
 /// guardan una matriz por experto.
 pub fn convert_to_graph(

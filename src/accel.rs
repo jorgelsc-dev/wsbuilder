@@ -19,7 +19,7 @@
 //! mismas para los dos núcleos.
 //!
 //! Las matrices guardan los bytes de su fichero (F32, F64, F16, BF16, Q8_0,
-//! Q4_0, Q4_1, Q5_0, Q5_1, Q2_K..Q6_K) o, para un GGUF proyectado en memoria,
+//! Q4_0, Q4_1, Q5_0, Q5_1, Q2_K..Q6_K, IQ4_NL, IQ4_XS) o, para un GGUF proyectado en memoria,
 //! los usan donde están (sin copia: [`Matrix::mapped_bytes`]). Un producto se
 //! reparte en bloques de filas que el hilo que llama y los del pool toman de
 //! un contador atómico: el resultado no depende del número de hilos.
@@ -126,10 +126,12 @@ pub enum MatrixDtype {
     Q4_K,
     Q5_K,
     Q6_K,
+    IQ4_NL,
+    IQ4_XS,
 }
 
 impl MatrixDtype {
-    const ALL: [MatrixDtype; 14] = [
+    const ALL: [MatrixDtype; 16] = [
         MatrixDtype::F32,
         MatrixDtype::F64,
         MatrixDtype::F16,
@@ -144,6 +146,8 @@ impl MatrixDtype {
         MatrixDtype::Q4_K,
         MatrixDtype::Q5_K,
         MatrixDtype::Q6_K,
+        MatrixDtype::IQ4_NL,
+        MatrixDtype::IQ4_XS,
     ];
 
     /// El tipo de un nombre (`"Q4_K"`), si las matrices lo admiten.
@@ -168,6 +172,8 @@ impl MatrixDtype {
             MatrixDtype::Q4_K => "Q4_K",
             MatrixDtype::Q5_K => "Q5_K",
             MatrixDtype::Q6_K => "Q6_K",
+            MatrixDtype::IQ4_NL => "IQ4_NL",
+            MatrixDtype::IQ4_XS => "IQ4_XS",
         }
     }
 
@@ -178,7 +184,7 @@ impl MatrixDtype {
             MatrixDtype::F64 => (1, 8),
             MatrixDtype::F16 | MatrixDtype::BF16 => (1, 2),
             MatrixDtype::Q8_0 => (32, 34),
-            MatrixDtype::Q4_0 => (32, 18),
+            MatrixDtype::Q4_0 | MatrixDtype::IQ4_NL => (32, 18),
             MatrixDtype::Q4_1 => (32, 20),
             MatrixDtype::Q5_0 => (32, 22),
             MatrixDtype::Q5_1 => (32, 24),
@@ -187,6 +193,7 @@ impl MatrixDtype {
             MatrixDtype::Q4_K => (256, 144),
             MatrixDtype::Q5_K => (256, 176),
             MatrixDtype::Q6_K => (256, 210),
+            MatrixDtype::IQ4_XS => (256, 136),
         }
     }
 
@@ -2047,18 +2054,18 @@ mod tests {
             ("Q4_K", &[0, 2]),
             ("Q5_K", &[0, 2]),
             ("Q6_K", &[208]),
+            ("IQ4_NL", &[0]),
+            ("IQ4_XS", &[0]),
         ] {
             let (size, bytes) = MatrixDtype::from_name(dtype).unwrap().block();
             // Un número de bloques que no es múltiplo de los que van juntos.
             let cols = size * 9;
-            for extreme in [false, true] {
+            // Al azar, o con los valores mayores de cada formato y signo, por si alguna
+            // suma satura.
+            for fill in [None, Some(0xff), Some(0x80), Some(0)] {
+                let extreme = fill.is_some();
                 let mut data: Vec<u8> = (0..rows * cols / size * bytes)
-                    .map(|_| match extreme {
-                        // Los valores mayores, por si alguna suma satura.
-                        true if dtype == "Q8_0" => 0x80,
-                        true => 0xff,
-                        false => (lcg(&mut seed) * 128.0) as i32 as u8,
-                    })
+                    .map(|_| fill.unwrap_or_else(|| (lcg(&mut seed) * 128.0) as i32 as u8))
                     .collect();
                 for block in data.chunks_exact_mut(bytes) {
                     for &at in scales {
@@ -2077,9 +2084,9 @@ mod tests {
                 for level in levels().map(Simd::name).chain(["auto"]) {
                     let accel = backend(level);
                     let got = accel.matmul(&matrix, &xs, None).unwrap();
-                    assert_eq!(plain, got, "{dtype} {level} extreme={extreme}");
+                    assert_eq!(plain, got, "{dtype} {level} {fill:?}");
                     let one = accel.matvec(&matrix, &other, None).unwrap();
-                    assert_eq!(plain[1], one, "{dtype} {level} extreme={extreme}");
+                    assert_eq!(plain[1], one, "{dtype} {level} {fill:?}");
                 }
             }
         }
