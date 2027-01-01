@@ -1,12 +1,12 @@
-//! Productos del modo rápido para varios vectores a la vez: los pesos de
+//! Productos en int8 para varios vectores a la vez: los pesos de
 //! [`ROWS`] filas se entrelazan de cuatro en cuatro bytes, de modo que cada
 //! registro lleva los de todas las filas y cada suma se hace en vertical, sin
 //! juntar al final las mitades de un registro.
 //!
 //! Hay un panel para los bloques de 256 pesos ([`Panel`]) y otro para los de 32
 //! ([`SmallPanel`]). Entrelazar los primeros cuesta más o menos lo que un
-//! producto, así que los paneles se usan a partir de dos vectores (leer un prompt
-//! o comprobar una propuesta). Las sumas de cada bloque son enteras y las de coma
+//! producto, así que los paneles se usan a partir de tres vectores (leer un prompt,
+//! comprobar una propuesta o varias conversaciones a la vez). Las sumas de cada bloque son enteras y las de coma
 //! flotante llevan el orden de [`Row::dot`](super::int8::Row::dot): los bits son
 //! los mismos.
 //!
@@ -18,13 +18,30 @@
 use std::arch::asm;
 use std::arch::x86_64::*;
 
-use super::int8::{prefetch, unpack_k, unpack_small, Q8Activations, QBlock};
+use super::int8::{prefetch, unpack_k, unpack_small, Q8Activations, QBlock, GROUP};
 use super::{half_to_f32, read_u16, Matrix, MatrixDtype, Simd};
 
 /// Filas de un panel.
 pub(super) const ROWS: usize = 16;
 /// Grupos de cuatro pesos de un bloque.
 const GROUPS: usize = 64;
+
+/// Instrucciones que suman a un registro un grupo de cuatro pesos de cada fila, en
+/// `w`, por los mismos cuatro valores de `q`.
+macro_rules! four_rows {
+    ($sum:literal, $at:literal) => {
+        concat!(
+            "vmovdqa64 zmm18, zmmword ptr [{w} + 64 * ",
+            $at,
+            "]\n",
+            "vpdpbusd ",
+            $sum,
+            ", zmm18, dword ptr [{q} + 4 * ",
+            $at,
+            "]{{1to16}}\n",
+        )
+    };
+}
 
 /// `true` si la CPU y el sistema tienen AVX-512 con VNNI.
 pub(super) fn avx512_detected() -> bool {
@@ -62,6 +79,12 @@ pub(super) struct Panel<'a> {
     w: Vec<u8>,
     blocks: Vec<QBlock>,
     block: Box<Block>,
+    /// Los grupos con segunda parte y su vector, por bloques, y dónde empieza cada
+    /// bloque.
+    lows: Vec<(usize, usize)>,
+    starts: Vec<usize>,
+    /// Las sumas enteras de un bloque por cada vector.
+    sums: Vec<Sums>,
     /// Las cuatro sumas parciales de cada vector.
     acc: Vec<[[f64; ROWS]; 4]>,
 }
@@ -69,16 +92,32 @@ pub(super) struct Panel<'a> {
 impl<'a> Panel<'a> {
     /// `true` si conviene un panel para `count` vectores.
     pub(super) fn suits(matrix: &Matrix, simd: Simd, count: usize) -> bool {
-        simd >= Simd::Avx2 && count > 1 && matrix.dtype.block().0 == 256
+        simd >= Simd::Avx2 && count > 2 && matrix.dtype.block().0 == 256
     }
 
-    /// Un panel para `count` vectores. `simd` debe ser un nivel de esta CPU, de
+    /// Un panel para los vectores `xs`. `simd` debe ser un nivel de esta CPU, de
     /// AVX2 en adelante, y la matriz, de bloques de 256 (ver [`suits`](Self::suits)).
-    pub(super) fn new(matrix: &'a Matrix, simd: Simd, count: usize) -> Panel<'a> {
-        assert!(Panel::suits(matrix, simd, count.max(2)) && simd <= Simd::best());
+    pub(super) fn new(matrix: &'a Matrix, simd: Simd, xs: &[Q8Activations]) -> Panel<'a> {
+        let count = xs.len();
+        assert!(Panel::suits(matrix, simd, count.max(3)) && simd <= Simd::best());
+        let all = xs.iter().enumerate();
+        let mut lows: Vec<(usize, usize)> = all
+            .flat_map(|(v, x)| x.spikes.iter().map(move |&g| (g as usize, v)))
+            .collect();
+        lows.sort_unstable();
+        let starts = (0..=matrix.cols / 256)
+            .map(|b| lows.partition_point(|low| low.0 < 8 * b))
+            .collect();
+        let empty = || Sums {
+            products: [0; ROWS],
+            minimums: [0; ROWS],
+        };
         Panel {
             matrix,
             simd,
+            lows,
+            starts,
+            sums: (0..count).map(|_| empty()).collect(),
             w: vec![0; ROWS * matrix.cols],
             blocks: vec![QBlock::default(); ROWS * (matrix.cols / 256)],
             block: Box::new(Block {
@@ -106,7 +145,8 @@ impl<'a> Panel<'a> {
         assert!(held <= ROWS && xs.len() == self.acc.len());
         assert!(xs
             .iter()
-            .all(|x| x.q.len() == cols && x.d.len() == count && x.bsum.len() == 16 * count));
+            .all(|x| x.q.len() == cols && x.low.len() == cols && x.d.len() == count && x.bsum.len() == 16 * count));
+        assert!(xs.iter().all(|x| x.times.len() == 16 * count));
         for r in 0..held {
             let row = self.matrix.row_data(first + r);
             let blocks = &mut self.blocks[r * count..(r + 1) * count];
@@ -180,17 +220,26 @@ impl<'a> Panel<'a> {
     unsafe fn add_block<const VNNI: bool, const WIDE: bool>(&mut self, b: usize, xs: &[Q8Activations]) {
         let block = &*self.block;
         let fold = self.blocks[b].fold;
-        for (x, acc) in xs.iter().zip(&mut self.acc) {
+        for (x, sums) in xs.iter().zip(&mut self.sums) {
             let (q, bsum) = (x.q.as_ptr().add(256 * b), x.bsum.as_ptr().add(16 * b));
-            let mut sums = Sums {
-                products: [0; ROWS],
-                minimums: [0; ROWS],
-            };
+            let times = x.times.as_ptr().add(16 * b);
             if VNNI {
-                sums_avx512::<WIDE>(block, q, bsum, &mut sums);
+                sums_avx512::<WIDE>(block, q, times, bsum, sums);
             } else {
-                sums_avx2::<WIDE>(block, q, bsum, &mut sums);
+                sums_avx2::<WIDE>(block, q, times, bsum, sums);
             }
+        }
+        // La segunda parte de todos los vectores seguida: un solo bucle, en vez de un
+        // salto por vector que la CPU no acierta.
+        for &(g, v) in &self.lows[self.starts[b]..self.starts[b + 1]] {
+            let (low, out) = (xs[v].low.as_ptr().add(GROUP * g), &mut self.sums[v].products);
+            if VNNI {
+                add_low_avx512::<WIDE>(block, g % 8, low, out);
+            } else {
+                add_low_avx2::<WIDE>(block, g % 8, low, out);
+            }
+        }
+        for ((x, sums), acc) in xs.iter().zip(&self.sums).zip(&mut self.acc) {
             let dx = _mm256_set1_pd(x.d[b]);
             for (k, slot) in acc[b & 3].chunks_exact_mut(4).enumerate() {
                 // SAFETY: cuatro valores de cada vector de `ROWS`.
@@ -244,12 +293,115 @@ unsafe fn transpose<const BIASED: bool>(from: *const u8, step: usize, bias: i8, 
     }
 }
 
-/// Las sumas de un bloque con AVX2.
+/// De cada par de escalas, la primera dos veces o, con `SECOND`, la segunda.
+#[inline(always)]
+unsafe fn one_of_two(pair: __m256i, second: bool) -> __m256i {
+    if second {
+        _mm256_shufflehi_epi16::<0b11_11_01_01>(_mm256_shufflelo_epi16::<0b11_11_01_01>(pair))
+    } else {
+        _mm256_shufflehi_epi16::<0b10_10_00_00>(_mm256_shufflelo_epi16::<0b10_10_00_00>(pair))
+    }
+}
+
+/// La suma en 16 bits de los productos de `groups` por `low`, para ocho filas desde
+/// la `8 * half`. `|low| <= 4`: caben los de ocho grupos, también con pesos de 8
+/// bits. `SIGNED`: los pesos tienen signo.
 ///
 /// # Safety
-/// La CPU debe tener AVX2, `q` 256 valores y `bsum`, 16.
+/// La CPU debe tener AVX2 y `low`, cuatro valores por grupo.
+#[inline(always)]
+unsafe fn low_sums<const SIGNED: bool>(groups: &[[[u8; 4]; ROWS]], low: *const i8, half: usize) -> __m256i {
+    let mut sum = _mm256_setzero_si256();
+    for (g, group) in groups.iter().enumerate() {
+        let w = _mm256_loadu_si256(group[8 * half..].as_ptr().cast());
+        let x = _mm256_set1_epi32(low.add(4 * g).cast::<i32>().read_unaligned());
+        let (w, x) = if SIGNED {
+            (_mm256_abs_epi8(w), _mm256_sign_epi8(x, w))
+        } else {
+            (w, x)
+        };
+        sum = _mm256_add_epi16(sum, _mm256_maddubs_epi16(w, x));
+    }
+    sum
+}
+
+/// Suma a `products` la segunda parte del grupo `j` de un bloque de 256.
+///
+/// # Safety
+/// La CPU debe tener AVX2 y `low`, [`GROUP`] valores.
 #[target_feature(enable = "avx2")]
-unsafe fn sums_avx2<const WIDE: bool>(block: &Block, q: *const i8, bsum: *const i16, out: &mut Sums) {
+unsafe fn add_low_avx2<const WIDE: bool>(block: &Block, j: usize, low: *const i8, products: &mut [i32; ROWS]) {
+    let groups = &block.w[8 * j..8 * (j + 1)];
+    for half in 0..2 {
+        // SAFETY: ocho filas de las [`ROWS`].
+        let pair = _mm256_loadu_si256(block.sc[j][8 * half..].as_ptr().cast());
+        let value = if WIDE {
+            _mm256_madd_epi16(low_sums::<false>(groups, low, half), pair)
+        } else {
+            let first = low_sums::<false>(&groups[..4], low, half);
+            let second = low_sums::<false>(&groups[4..], low.add(16), half);
+            _mm256_add_epi32(
+                _mm256_madd_epi16(first, one_of_two(pair, false)),
+                _mm256_madd_epi16(second, one_of_two(pair, true)),
+            )
+        };
+        let slot = products[8 * half..].as_mut_ptr().cast::<__m256i>();
+        _mm256_storeu_si256(slot, _mm256_add_epi32(_mm256_loadu_si256(slot), value));
+    }
+}
+
+/// Lo mismo con AVX-512.
+///
+/// # Safety
+/// La CPU debe tener AVX-512 F, BW, VL y VNNI, y `low`, [`GROUP`] valores.
+#[target_feature(enable = "avx2")]
+unsafe fn add_low_avx512<const WIDE: bool>(block: &Block, j: usize, low: *const i8, products: &mut [i32; ROWS]) {
+    macro_rules! sums {
+        ($($middle:literal),*) => {
+            asm!(
+                "vpxord zmm16, zmm16, zmm16",
+                "vpxord zmm17, zmm17, zmm17",
+                four_rows!("zmm16", "0"), four_rows!("zmm16", "1"), four_rows!("zmm16", "2"), four_rows!("zmm16", "3"),
+                four_rows!("zmm17", "4"), four_rows!("zmm17", "5"), four_rows!("zmm17", "6"), four_rows!("zmm17", "7"),
+                "vpsrad zmm19, zmmword ptr [{sc}], 16",
+                $($middle,)*
+                "vpmulld zmm17, zmm17, zmm19",
+                "vpaddd zmm17, zmm17, zmmword ptr [{out}]",
+                "vmovdqu64 zmmword ptr [{out}], zmm17",
+                w = in(reg) block.w.as_ptr().add(8 * j),
+                q = in(reg) low,
+                sc = in(reg) block.sc.as_ptr().add(j),
+                out = in(reg) products.as_mut_ptr(),
+                out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _, out("zmm20") _,
+                options(nostack),
+            )
+        };
+    }
+    if WIDE {
+        sums!("vpaddd zmm17, zmm17, zmm16");
+    } else {
+        sums!(
+            "vpslld zmm20, zmmword ptr [{sc}], 16",
+            "vpsrad zmm20, zmm20, 16",
+            "vpmulld zmm16, zmm16, zmm20",
+            "vpaddd zmm16, zmm16, zmmword ptr [{out}]",
+            "vmovdqu64 zmmword ptr [{out}], zmm16"
+        );
+    }
+}
+
+/// Las sumas de un bloque con AVX2, sin la segunda parte de los valores.
+///
+/// # Safety
+/// La CPU debe tener AVX2, `q` 256 valores, y `times` y `bsum`, 16.
+#[target_feature(enable = "avx2")]
+unsafe fn sums_avx2<const WIDE: bool>(
+    block: &Block,
+    q: *const i8,
+    times: *const i16,
+    bsum: *const i16,
+    out: &mut Sums,
+) {
     let groups = if WIDE { 8 } else { 4 };
     for half in 0..2 {
         let at = |row: *const u8| _mm256_loadu_si256(row.add(32 * half).cast());
@@ -262,13 +414,8 @@ unsafe fn sums_avx2<const WIDE: bool>(block: &Block, q: *const i8, bsum: *const 
                 let value = _mm256_set1_epi32(q.add(4 * g).cast::<i32>().read_unaligned());
                 (at(block.w[g].as_ptr().cast()), value)
             };
-            let scale = if WIDE {
-                pair
-            } else if s % 2 == 0 {
-                _mm256_shufflehi_epi16::<0b10_10_00_00>(_mm256_shufflelo_epi16::<0b10_10_00_00>(pair))
-            } else {
-                _mm256_shufflehi_epi16::<0b11_11_01_01>(_mm256_shufflelo_epi16::<0b11_11_01_01>(pair))
-            };
+            let scale = if WIDE { pair } else { one_of_two(pair, s % 2 == 1) };
+            let scale = _mm256_mullo_epi16(scale, _mm256_set1_epi16(*times.add(s * groups / 4)));
             // Sin desbordar 16 bits: ocho sumas de dos productos de 31 * 127, o
             // dos de 63 * 127.
             let run = match WIDE {
@@ -294,27 +441,19 @@ unsafe fn sums_avx2<const WIDE: bool>(block: &Block, q: *const i8, bsum: *const 
     }
 }
 
-/// Las sumas de un bloque con AVX-512 VNNI.
+/// Las sumas de un bloque con AVX-512 VNNI, sin la segunda parte de los valores.
 ///
 /// # Safety
-/// La CPU debe tener AVX-512 F, BW, VL y VNNI, `q` 256 valores y `bsum`, 16.
+/// La CPU debe tener AVX-512 F, BW, VL y VNNI, `q` 256 valores, y `times` y `bsum`,
+/// 16.
 #[target_feature(enable = "avx2")]
-unsafe fn sums_avx512<const WIDE: bool>(block: &Block, q: *const i8, bsum: *const i16, out: &mut Sums) {
-    // Un grupo de cuatro pesos de cada fila por los mismos cuatro valores.
-    macro_rules! group {
-        ($sum:literal, $at:literal) => {
-            concat!(
-                "vmovdqa64 zmm18, zmmword ptr [{w} + 64 * ",
-                $at,
-                "]\n",
-                "vpdpbusd ",
-                $sum,
-                ", zmm18, dword ptr [{q} + 4 * ",
-                $at,
-                "]{{1to16}}\n",
-            )
-        };
-    }
+unsafe fn sums_avx512<const WIDE: bool>(
+    block: &Block,
+    q: *const i8,
+    times: *const i16,
+    bsum: *const i16,
+    out: &mut Sums,
+) {
     macro_rules! minimums {
         ($j:literal) => {
             concat!(
@@ -338,9 +477,11 @@ unsafe fn sums_avx512<const WIDE: bool>(block: &Block, q: *const i8, bsum: *cons
                 "2:",
                 "vpxord zmm19, zmm19, zmm19",
                 "vpxord zmm20, zmm20, zmm20",
-                group!("zmm19", "0"), group!("zmm19", "1"), group!("zmm19", "2"), group!("zmm19", "3"),
-                group!("zmm20", "4"), group!("zmm20", "5"), group!("zmm20", "6"), group!("zmm20", "7"),
-                "vpsrad zmm21, zmmword ptr [{sc}], 16",
+                four_rows!("zmm19", "0"), four_rows!("zmm19", "1"), four_rows!("zmm19", "2"), four_rows!("zmm19", "3"),
+                four_rows!("zmm20", "4"), four_rows!("zmm20", "5"), four_rows!("zmm20", "6"), four_rows!("zmm20", "7"),
+                "vpbroadcastw zmm22, word ptr [{times}]",
+                "vpmullw zmm22, zmm22, zmmword ptr [{sc}]",
+                "vpsrad zmm21, zmm22, 16",
                 $($middle,)*
                 "vpmulld zmm20, zmm20, zmm21",
                 $last,
@@ -348,6 +489,7 @@ unsafe fn sums_avx512<const WIDE: bool>(block: &Block, q: *const i8, bsum: *cons
                 "add {w}, 512",
                 "add {q}, 32",
                 "add {sc}, 64",
+                "add {times}, 4",
                 "dec {n:e}",
                 "jnz 2b",
                 "vmovdqa64 zmmword ptr [{out}], zmm16",
@@ -356,6 +498,7 @@ unsafe fn sums_avx512<const WIDE: bool>(block: &Block, q: *const i8, bsum: *cons
                 sc = inout(reg) block.sc.as_ptr() => _,
                 mn = in(reg) block.mn.as_ptr(),
                 q = inout(reg) q => _,
+                times = inout(reg) times => _,
                 bsum = in(reg) bsum,
                 out = in(reg) out as *mut Sums,
                 n = inout(reg) 8u32 => _,
@@ -369,7 +512,7 @@ unsafe fn sums_avx512<const WIDE: bool>(block: &Block, q: *const i8, bsum: *cons
         sums!("vpaddd zmm20, zmm20, zmm19"; "");
     } else {
         sums!(
-            "vpslld zmm22, zmmword ptr [{sc}], 16", "vpsrad zmm22, zmm22, 16", "vpmulld zmm19, zmm19, zmm22";
+            "vpslld zmm22, zmm22, 16", "vpsrad zmm22, zmm22, 16", "vpmulld zmm19, zmm19, zmm22";
             "vpaddd zmm16, zmm16, zmm19"
         );
     }
@@ -402,6 +545,18 @@ struct SmallInput {
     sum: [f64; RUN],
 }
 
+/// La segunda parte de los valores de un bloque.
+struct SmallLow {
+    /// El bloque y el vector.
+    at: (usize, usize),
+    /// El lugar del bloque entre los de ese vector: su suma parcial.
+    slot: usize,
+    q: [i8; GROUP],
+    shift: i32,
+    d: f64,
+    sum: f64,
+}
+
 /// Sumas parciales de un vector.
 #[repr(C, align(64))]
 #[derive(Clone)]
@@ -411,6 +566,7 @@ struct SmallSums([[f64; ROWS]; RUN]);
 pub(super) struct SmallPanel<'a> {
     matrix: &'a Matrix,
     simd: Simd,
+    xs: &'a [Q8Activations],
     bias: i8,
     /// Pesos y escalas (`f16`) de las filas; con bloques de ceros al final si
     /// los de una fila no son múltiplo de [`RUN`].
@@ -420,6 +576,9 @@ pub(super) struct SmallPanel<'a> {
     blocks: Box<SmallBlocks>,
     /// Cada vector en trozos de [`RUN`] bloques, los de un mismo trozo juntos.
     inputs: Vec<SmallInput>,
+    /// La segunda parte de los que la tienen, por bloques.
+    lows: Vec<SmallLow>,
+    /// Las sumas de cada vector y, si hay segunda parte, las de la segunda.
     acc: Vec<SmallSums>,
     mins: Vec<[f64; ROWS]>,
 }
@@ -432,7 +591,7 @@ impl<'a> SmallPanel<'a> {
 
     /// Un panel para los vectores `xs`. `simd` debe ser un nivel de esta CPU, de
     /// AVX2 en adelante, y la matriz, de bloques de 32 (ver [`suits`](Self::suits)).
-    pub(super) fn new(matrix: &'a Matrix, simd: Simd, xs: &[Q8Activations]) -> SmallPanel<'a> {
+    pub(super) fn new(matrix: &'a Matrix, simd: Simd, xs: &'a [Q8Activations]) -> SmallPanel<'a> {
         assert!(SmallPanel::suits(matrix, simd) && simd <= Simd::best());
         // Los pesos pasan a no tener signo sumando `bias`. Con AVX2 los de Q8_0
         // se quedan como están: sin signo, dos productos no cabrían en 16 bits.
@@ -452,7 +611,12 @@ impl<'a> SmallPanel<'a> {
         };
         let mut inputs = vec![empty; runs * xs.len()];
         for (v, x) in xs.iter().enumerate() {
-            assert!(x.q.len() == matrix.cols && x.d.len() == count && x.bsum.len() == 2 * count);
+            assert!(
+                x.q.len() == matrix.cols
+                    && x.low.len() == matrix.cols
+                    && x.d.len() == count
+                    && x.bsum.len() == 2 * count
+            );
             for b in 0..count {
                 let (input, k) = (&mut inputs[b / RUN * xs.len() + v], b % RUN);
                 input.q[32 * k..32 * (k + 1)].copy_from_slice(&x.q[32 * b..32 * (b + 1)]);
@@ -462,9 +626,28 @@ impl<'a> SmallPanel<'a> {
                 input.sum[k] = sum as f64;
             }
         }
+        let mut lows = Vec::new();
+        for (v, x) in xs.iter().enumerate() {
+            for (slot, &b) in x.spikes.iter().enumerate() {
+                let b = b as usize;
+                let q: [i8; GROUP] = x.low[GROUP * b..GROUP * (b + 1)].try_into().unwrap();
+                let sum: i32 = q.iter().map(|&v| i32::from(v)).sum();
+                lows.push(SmallLow {
+                    at: (b, v),
+                    slot: slot % RUN,
+                    q,
+                    shift: -(bias as u8 as i32) * sum,
+                    d: x.d[b] * 0.125,
+                    sum: f64::from(sum),
+                });
+            }
+        }
+        lows.sort_by_key(|low| low.at);
+        let sums = if lows.is_empty() { xs.len() } else { 2 * xs.len() };
         SmallPanel {
             matrix,
             simd,
+            xs,
             bias,
             w: vec![0; ROWS * runs * 32 * RUN],
             d: vec![0; runs * RUN * ROWS],
@@ -475,8 +658,9 @@ impl<'a> SmallPanel<'a> {
                 m: [[0.0; ROWS]; RUN],
             }),
             inputs,
-            acc: vec![SmallSums([[0.0; ROWS]; RUN]); xs.len()],
-            mins: vec![[0.0; ROWS]; xs.len()],
+            lows,
+            acc: vec![SmallSums([[0.0; ROWS]; RUN]); sums],
+            mins: vec![[0.0; ROWS]; sums],
         }
     }
 
@@ -509,7 +693,8 @@ impl<'a> SmallPanel<'a> {
         }
         self.acc.fill(SmallSums([[0.0; ROWS]; RUN]));
         self.mins.fill([0.0; ROWS]);
-        let vectors = self.acc.len();
+        let vectors = self.acc.len() / if self.lows.is_empty() { 1 } else { 2 };
+        let mut lows = self.lows.iter().peekable();
         for (run, inputs) in self.inputs.chunks_exact(vectors.max(1)).enumerate() {
             // SAFETY: la CPU tiene las instrucciones de `simd` (comprobado en
             // `new`), y `w`, `d` y `m` tienen sitio para todos los `run`.
@@ -540,6 +725,20 @@ impl<'a> SmallPanel<'a> {
                         _ => small_sums_avx2::<false>(&self.blocks, input, acc),
                     }
                 }
+                while let Some(low) = lows.next_if(|low| low.at.0 / RUN == run) {
+                    let (k, v) = (low.at.0 % RUN, vectors + low.at.1);
+                    let out = &mut self.acc[v].0[low.slot];
+                    match (self.simd, dtype) {
+                        (Simd::Avx512, _) => small_low_avx512(&self.blocks, k, low, out),
+                        (_, MatrixDtype::Q8_0) => small_low_avx2::<true>(&self.blocks, k, low, out),
+                        _ => small_low_avx2::<false>(&self.blocks, k, low, out),
+                    }
+                    if minimum {
+                        for (slot, m) in self.mins[v].iter_mut().zip(&self.blocks.m[k]) {
+                            *slot += m * low.d * low.sum;
+                        }
+                    }
+                }
                 if minimum {
                     for (input, mins) in inputs.iter().zip(&mut self.mins) {
                         add_minimums(&self.blocks, input, mins);
@@ -547,13 +746,19 @@ impl<'a> SmallPanel<'a> {
                 }
             }
         }
-        for (v, (SmallSums(acc), mins)) in self.acc.iter().zip(&self.mins).enumerate() {
+        let total = |v: usize, r: usize| {
+            let (SmallSums(acc), mins) = (&self.acc[v], &self.mins[v]);
+            mins[r] + ((acc[0][r] + acc[1][r]) + (acc[2][r] + acc[3][r]))
+        };
+        for (v, x) in self.xs.iter().enumerate() {
             for r in 0..held {
-                put(
-                    v,
-                    first + r,
-                    mins[r] + ((acc[0][r] + acc[1][r]) + (acc[2][r] + acc[3][r])),
-                );
+                let main = total(v, r);
+                let value = if x.spikes.is_empty() {
+                    main
+                } else {
+                    main + total(vectors + v, r)
+                };
+                put(v, first + r, value);
             }
         }
     }
@@ -601,6 +806,67 @@ unsafe fn add_minimums(blocks: &SmallBlocks, input: &SmallInput, mins: &mut [f64
     }
 }
 
+/// Suma a `acc` la segunda parte de un bloque, el `k` de `blocks`, con AVX2.
+///
+/// # Safety
+/// La CPU debe tener AVX2.
+#[target_feature(enable = "avx2")]
+unsafe fn small_low_avx2<const SIGNED: bool>(blocks: &SmallBlocks, k: usize, low: &SmallLow, acc: &mut [f64; ROWS]) {
+    for half in 0..2 {
+        // SAFETY: `q` tiene 32 valores.
+        let sum = low_sums::<SIGNED>(&blocks.w[8 * k..8 * (k + 1)], low.q.as_ptr(), half);
+        let total = _mm256_add_epi32(
+            _mm256_madd_epi16(sum, _mm256_set1_epi16(1)),
+            _mm256_set1_epi32(low.shift),
+        );
+        add_scaled(total, &blocks.d[k][8 * half..], low.d, &mut acc[8 * half..]);
+    }
+}
+
+/// Lo mismo con AVX-512.
+///
+/// # Safety
+/// La CPU debe tener AVX-512 F, BW, VL y VNNI.
+#[target_feature(enable = "avx2")]
+unsafe fn small_low_avx512(blocks: &SmallBlocks, k: usize, low: &SmallLow, acc: &mut [f64; ROWS]) {
+    let mut sums = [0i32; ROWS];
+    asm!(
+        "vpbroadcastd zmm16, {shift:e}",
+        four_rows!("zmm16", "0"), four_rows!("zmm16", "1"), four_rows!("zmm16", "2"), four_rows!("zmm16", "3"),
+        four_rows!("zmm16", "4"), four_rows!("zmm16", "5"), four_rows!("zmm16", "6"), four_rows!("zmm16", "7"),
+        "vmovdqu64 zmmword ptr [{out}], zmm16",
+        shift = in(reg) low.shift,
+        w = in(reg) blocks.w.as_ptr().add(8 * k),
+        q = in(reg) low.q.as_ptr(),
+        out = in(reg) sums.as_mut_ptr(),
+        out("zmm16") _, out("zmm18") _,
+        options(nostack),
+    );
+    for half in 0..2 {
+        // SAFETY: ocho sumas.
+        let total = _mm256_loadu_si256(sums[8 * half..].as_ptr().cast());
+        add_scaled(total, &blocks.d[k][8 * half..], low.d, &mut acc[8 * half..]);
+    }
+}
+
+/// Suma a `acc` ocho `sums`, cada una por su `d` y todas por `dx`.
+///
+/// # Safety
+/// La CPU debe tener AVX2.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn add_scaled(sums: __m256i, d: &[f64], dx: f64, acc: &mut [f64]) {
+    assert!(d.len() >= 8 && acc.len() >= 8);
+    let parts = [_mm256_castsi256_si128(sums), _mm256_extracti128_si256::<1>(sums)];
+    for (j, part) in parts.into_iter().enumerate() {
+        // SAFETY: cuatro valores de los ocho de cada una.
+        let d = _mm256_mul_pd(_mm256_loadu_pd(d.as_ptr().add(4 * j)), _mm256_set1_pd(dx));
+        let slot = acc.as_mut_ptr().add(4 * j);
+        let value = _mm256_mul_pd(d, _mm256_cvtepi32_pd(part));
+        _mm256_storeu_pd(slot, _mm256_add_pd(_mm256_loadu_pd(slot), value));
+    }
+}
+
 /// Suma [`RUN`] bloques con AVX2. `SIGNED`: los pesos (de Q8_0) tienen signo.
 ///
 /// # Safety
@@ -609,7 +875,6 @@ unsafe fn add_minimums(blocks: &SmallBlocks, input: &SmallInput, mins: &mut [f64
 unsafe fn small_sums_avx2<const SIGNED: bool>(blocks: &SmallBlocks, input: &SmallInput, acc: &mut SmallSums) {
     let ones = _mm256_set1_epi16(1);
     for (k, groups) in blocks.w.chunks_exact(8).enumerate() {
-        let dx = _mm256_set1_pd(input.d[k]);
         for half in 0..2 {
             let mut total = _mm256_set1_epi32(input.shift[k]);
             // Sin desbordar 16 bits: cuatro sumas de dos productos de 31 * 127.
@@ -632,15 +897,7 @@ unsafe fn small_sums_avx2<const SIGNED: bool>(blocks: &SmallBlocks, input: &Smal
                     total = _mm256_add_epi32(total, _mm256_madd_epi16(sum, ones));
                 }
             }
-            let parts = [_mm256_castsi256_si128(total), _mm256_extracti128_si256::<1>(total)];
-            for (j, part) in parts.into_iter().enumerate() {
-                let at = 8 * half + 4 * j;
-                // SAFETY: cuatro valores de los `ROWS` de cada bloque.
-                let d = _mm256_mul_pd(_mm256_loadu_pd(blocks.d[k].as_ptr().add(at)), dx);
-                let slot = acc.0[k].as_mut_ptr().add(at);
-                let value = _mm256_mul_pd(d, _mm256_cvtepi32_pd(part));
-                _mm256_storeu_pd(slot, _mm256_add_pd(_mm256_loadu_pd(slot), value));
-            }
+            add_scaled(total, &blocks.d[k][8 * half..], input.d[k], &mut acc.0[k][8 * half..]);
         }
     }
 }

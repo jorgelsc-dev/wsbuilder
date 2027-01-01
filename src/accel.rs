@@ -188,7 +188,7 @@ impl MatrixDtype {
         }
     }
 
-    /// `true` en los bloques cuantizados (los que multiplica el modo rápido).
+    /// `true` en los bloques cuantizados (los que se multiplican en int8).
     pub fn quantized(self) -> bool {
         self.block().0 > 1
     }
@@ -791,7 +791,7 @@ impl Spans {
             if let Some((first, end)) = half {
                 work(first as usize);
                 // Nadie más escribe en un tramo vacío.
-                self.spans[own].0.store(first + 1 << 32 | end, Ordering::Relaxed);
+                self.spans[own].0.store((first + 1) << 32 | end, Ordering::Relaxed);
             }
         }
     }
@@ -1493,7 +1493,7 @@ impl Accel {
                 });
             } else {
                 self.share_rows(rows, row_macs, self.fast_chunk_macs, panel::ROWS, || {
-                    let mut panel = panel::Panel::new(matrix, simd, count);
+                    let mut panel = panel::Panel::new(matrix, simd, acts);
                     move |first, held| panel.multiply(first, held, acts, put)
                 });
             }
@@ -1614,7 +1614,7 @@ pub(crate) struct AttendScratch {
     mixes: Vec<f32>,
 }
 
-/// Un valor de la caché KV: `f64` (exacto) o [`Half`] (modo rápido).
+/// Un valor de la caché KV: `f64` (`reference`) o [`Half`] (`native`).
 pub(crate) trait KvValue: Copy + Send + Sync {
     /// Añade `values` a `row`.
     fn append(simd: Simd, row: &mut Vec<Self>, values: &[f64]);
@@ -2039,11 +2039,15 @@ mod tests {
                 let matrix = Matrix::from_bytes(rows, cols, dtype, data).unwrap();
                 let x: Vec<f64> = (0..cols).map(|_| if extreme { -1.0 } else { lcg(&mut seed) }).collect();
                 let other: Vec<f64> = x.iter().rev().map(|v| 0.5 * v).collect();
-                let plain = backend("none").matmul(&matrix, &[&x, &other], None).unwrap();
+                // Con valores atípicos: un bloque entero, o uno de cada 50.
+                let spiky = |k: usize| if extreme { k / size == 4 } else { k % 50 == 7 };
+                let spikes: Vec<f64> = (0..cols).map(|k| if spiky(k) { 100.0 * x[k] } else { x[k] }).collect();
+                let xs: [&[f64]; 4] = [&x, &other, &spikes, &x];
+                let plain = backend("none").matmul(&matrix, &xs, None).unwrap();
                 assert!(plain[0].iter().all(|v| v.is_finite()), "{dtype}");
                 for level in levels().map(Simd::name).chain(["auto"]) {
                     let accel = backend(level);
-                    let got = accel.matmul(&matrix, &[&x, &other], None).unwrap();
+                    let got = accel.matmul(&matrix, &xs, None).unwrap();
                     assert_eq!(plain, got, "{dtype} {level} extreme={extreme}");
                     let one = accel.matvec(&matrix, &other, None).unwrap();
                     assert_eq!(plain[1], one, "{dtype} {level} extreme={extreme}");
@@ -2106,7 +2110,9 @@ mod tests {
                 }
             };
             let matrix = Matrix::from_bytes(rows, cols, dtype, data).unwrap();
-            let xs: Vec<Vec<f64>> = (0..3).map(|_| (0..cols).map(|_| lcg(&mut seed)).collect()).collect();
+            let mut xs: Vec<Vec<f64>> = (0..3).map(|_| (0..cols).map(|_| lcg(&mut seed)).collect()).collect();
+            // Valores atípicos, como los de los modelos de verdad.
+            (xs[2][5], xs[2][300], xs[2][301]) = (-400.0, 90.0, 20.0);
             let xs: Vec<&[f64]> = xs.iter().map(Vec::as_slice).collect();
             let exact = Accel::reference().matmul(&matrix, &xs, None).unwrap();
             let run = |level: Simd, xs: &[&[f64]]| {
@@ -2278,18 +2284,34 @@ mod tests {
         x[330] = f64::NEG_INFINITY;
         x[400] = -127.0;
         x[401] = 0.5;
+        x[900] = 90.0;
         for block in [32, 256] {
             let plain = Q8Activations::new(Simd::None, &x, block);
             // Un bloque con `NaN` o infinitos no da ningún valor; uno de ceros, ceros.
             let bad: Vec<bool> = x.chunks(block).map(|x| x.iter().any(|v| !v.is_finite())).collect();
             assert!(plain.d.iter().zip(&bad).all(|(d, &bad)| d.is_nan() == bad));
-            let scaled = plain.q.iter().enumerate().map(|(k, &q)| q as f64 * plain.d[k / block]);
-            assert!(scaled
-                .zip(&x)
-                .all(|(got, v)| !got.is_finite() || (got - v).abs() <= 127.0 / 253.0));
+            for (k, v) in x.iter().enumerate().filter(|(k, _)| !bad[k / block]) {
+                let (g, d, low) = (k / 32, plain.d[k / block], f64::from(plain.low[k]));
+                let fine = plain.spikes.contains(&(g as u32));
+                let q = f64::from(plain.q[k]);
+                let (units, step) = match block {
+                    32 => (q + low / 8.0, if fine { d / 8.0 } else { d }),
+                    _ => {
+                        let times = f64::from(plain.times[k / 16]);
+                        (times * q + low, if fine { d } else { d * times })
+                    }
+                };
+                let peak = x[g * 32..][..32].iter().fold(0.0f64, |a, b| a.max(b.abs()));
+                assert!((units * d - v).abs() <= 0.5001 * step, "{k} {block}");
+                assert!(!fine || step <= peak / 1000.0, "{k} {block}");
+            }
+            // Con bloques de 256, el del grupo 12 comparte bloque con un `NaN`.
+            assert_eq!(plain.spikes, if block == 32 { vec![12, 28] } else { vec![28] });
             for level in levels() {
                 let best = Q8Activations::new(level, &x, block);
-                assert_eq!((&plain.q, &plain.bsum), (&best.q, &best.bsum));
+                assert_eq!((&plain.q, &plain.low, &plain.bsum), (&best.q, &best.low, &best.bsum));
+                assert_eq!((&plain.times, &plain.mixed), (&best.times, &best.mixed));
+                assert_eq!(plain.spikes, best.spikes);
                 assert!(plain.d.iter().zip(&best.d).all(|(a, b)| a.to_bits() == b.to_bits()));
             }
         }

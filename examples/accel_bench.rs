@@ -31,7 +31,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let xs: Vec<Vec<f64>> = (0..BATCH)
         .map(|_| {
             (0..COLS)
-                .map(|_| random() as f64 / f64::from(u32::MAX) - 0.25)
+                .map(|_| {
+                    // Como en un modelo, unos pocos valores son mucho mayores.
+                    let size = if random() % 500 == 0 { 30.0 } else { 1.0 };
+                    size * (random() as f64 / f64::from(u32::MAX) - 0.25)
+                })
                 .collect()
         })
         .collect();
