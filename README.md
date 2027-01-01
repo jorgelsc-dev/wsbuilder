@@ -580,11 +580,12 @@ install_llm(&mut app, Some(almacen.into()), LlmRoutes::default())?;  // /api/llm
 - **Álgebra** (`accel.rs`): matrices F32/F16/BF16 y bloques ggml
   (`Q4_0`…`Q8_0`, `Q2_K`…`Q6_K`) sin decuantizar, multiplicadas por filas en
   un pool de hilos con un orden de sumas fijo: el resultado es el mismo con
-  cualquier número de hilos y con o sin AVX2. El modo `fast` (int8, como
+  cualquier número de hilos y con AVX-512, AVX2 o ninguno. El modo `fast` (int8, como
   llama.cpp; `GraphModelOptions { fast: Some(true), .. }` o
   `WSBUILDER_ACCEL_FAST=1`) es opcional: aproxima los productos, guarda la
-  caché KV en `f16` y es bastante más rápido con AVX2
-  (`examples/llm_bench.rs` lo mide).
+  caché KV en `f16` y es entre cuatro y cinco veces más rápido y gasta menos CPU
+  (`examples/llm_bench.rs` lo mide). Por defecto se usa un hilo por núcleo
+  físico; con `AccelOptions::threads` se piden otros.
 - **Prompts largos y calor** (`graph.rs`): `GraphStream::read_prompt` sigue la
   lectura del prompt y puede cancelarla; `GraphModel::save_cache` y
   `load_cache` guardan en un fichero lo ya leído. Al escribir, los tokens que

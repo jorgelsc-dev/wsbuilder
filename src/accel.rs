@@ -9,7 +9,7 @@
 //!   `j & 7`; Q4_0 alterna las mitades de cada bloque) que se combinan como
 //!   `((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7))`. La atención suma
 //!   de izquierda a derecha. Sin FMA: Rust nunca contrae `a * b + c`, así
-//!   que las versiones AVX2 (el mismo código compilado para esa CPU) dan los
+//!   que las versiones AVX2 (las mismas operaciones en el mismo orden) dan los
 //!   mismos bits.
 //! * `reference` (y `process`): la referencia, un producto escalar con la
 //!   suma compensada de Neumaier ([`py_sum`]) y una atención sin agrupar.
@@ -21,7 +21,7 @@
 //! matrices cuantizadas en bloques como llama.cpp: la entrada pasa a int8
 //! por bloques y los productos son sumas enteras escaladas. Más rápido y ya
 //! no idéntico a la referencia (≈1e-3 de error relativo), pero los mismos
-//! dobles con cualquier número de hilos y con o sin AVX2: las sumas dentro de
+//! dobles con cualquier número de hilos y nivel SIMD: las sumas dentro de
 //! cada bloque son enteras y las de coma flotante tienen un orden fijo. En
 //! este modo la caché KV del grafo guarda `f16` en lugar de `f64`.
 //!
@@ -399,7 +399,9 @@ fn read_u16(bytes: &[u8], at: usize) -> u16 {
 #[derive(Default)]
 struct DecodeScratch {
     values: Vec<f32>,
+    #[cfg(target_arch = "x86_64")]
     w: Vec<u8>,
+    #[cfg(target_arch = "x86_64")]
     blocks: Vec<QBlock>,
 }
 
@@ -585,19 +587,18 @@ enum Simd {
 impl Simd {
     /// El mejor nivel de esta CPU.
     fn best() -> Simd {
-        #[cfg(target_arch = "x86_64")]
-        {
-            static BEST: OnceLock<Simd> = OnceLock::new();
-            *BEST.get_or_init(|| match avx2_available() {
-                true if panel::avx512_detected() => Simd::Avx512,
-                true => Simd::Avx2,
-                false => Simd::None,
-            })
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            Simd::None
-        }
+        static BEST: OnceLock<Simd> = OnceLock::new();
+        *BEST.get_or_init(|| {
+            #[cfg(target_arch = "x86_64")]
+            if avx2_available() && panel::avx512_detected() {
+                return Simd::Avx512;
+            }
+            if avx2_available() {
+                Simd::Avx2
+            } else {
+                Simd::None
+            }
+        })
     }
 
     fn name(self) -> &'static str {
@@ -923,12 +924,32 @@ fn split_rows(values: Vec<f64>, width: usize) -> Vec<Vec<f64>> {
     values.chunks(width).map(<[f64]>::to_vec).collect()
 }
 
-/// Hilos por defecto: las CPU que puede usar el proceso, como mucho 32.
+/// Hilos por defecto: los núcleos que puede usar el proceso, como mucho 32.
+///
+/// Dos hilos del mismo núcleo (SMT) comparten sus unidades de cálculo y su
+/// acceso a la memoria: el segundo gasta casi lo mismo y adelanta poco.
 pub fn default_threads() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, MAX_THREADS)
+    let allowed = std::thread::available_parallelism().map_or(1, |n| n.get());
+    static CORES: OnceLock<Option<usize>> = OnceLock::new();
+    let cores = CORES.get_or_init(|| physical_cores(std::path::Path::new("/sys/devices/system/cpu")));
+    cores.map_or(allowed, |cores| allowed.min(cores)).clamp(1, MAX_THREADS)
+}
+
+/// Núcleos físicos según la carpeta `cpu` de Linux, si los dice.
+fn physical_cores(root: &std::path::Path) -> Option<usize> {
+    let mut cores = std::collections::HashSet::new();
+    for entry in std::fs::read_dir(root).ok()?.flatten() {
+        let name = entry.file_name();
+        let number = name.to_str().and_then(|name| name.strip_prefix("cpu"));
+        if number.map_or(true, |n| n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit())) {
+            continue;
+        }
+        // Una CPU apagada no tiene `topology`.
+        if let Ok(siblings) = std::fs::read_to_string(entry.path().join("topology/thread_siblings_list")) {
+            cores.insert(siblings.trim().to_string());
+        }
+    }
+    (!cores.is_empty()).then_some(cores.len())
 }
 
 fn env_choice(name: &str) -> Option<String> {
@@ -1489,7 +1510,9 @@ impl Accel {
         let mut acts: Vec<Q8Activations> = xs.iter().map(|_| Q8Activations::default()).collect();
         self.for_each(&mut acts, |v, act| *act = Q8Activations::new(avx2, xs[v], size));
         #[cfg(target_arch = "x86_64")]
-        let woven = panel::Panel::suits(matrix, self.simd, count);
+        let small = panel::SmallPanel::suits(matrix, self.simd);
+        #[cfg(target_arch = "x86_64")]
+        let woven = small || panel::Panel::suits(matrix, self.simd, count);
         #[cfg(not(target_arch = "x86_64"))]
         let woven = false;
         // Grupos enteros de filas: comparten cada lectura de la entrada.
@@ -1503,21 +1526,29 @@ impl Accel {
         let acts = &acts;
         #[cfg(target_arch = "x86_64")]
         if woven {
+            let put = |v: usize, r: usize, value: f64| {
+                let value = bias.map_or(value, |b| value + b[r]);
+                // SAFETY: la fila r de cada vector solo la escribe un bloque.
+                unsafe { target.write(v * rows + r, value) };
+            };
+            // Llama a `multiply(primera fila, filas)` con cada grupo de filas.
+            let share = |multiply: &mut dyn FnMut(usize, usize)| loop {
+                let block = next.fetch_add(1, Ordering::Relaxed);
+                if block >= blocks {
+                    break;
+                }
+                let end = rows.min((block + 1) * block_rows);
+                for first in (block * block_rows..end).step_by(panel::ROWS) {
+                    multiply(first, panel::ROWS.min(end - first));
+                }
+            };
             self.parallel(blocks, &|| {
-                let mut panel = panel::Panel::new(matrix, self.simd, count);
-                loop {
-                    let block = next.fetch_add(1, Ordering::Relaxed);
-                    if block >= blocks {
-                        break;
-                    }
-                    let end = rows.min((block + 1) * block_rows);
-                    for first in (block * block_rows..end).step_by(panel::ROWS) {
-                        panel.multiply(first, panel::ROWS.min(end - first), acts, |v, r, value| {
-                            let value = bias.map_or(value, |b| value + b[r]);
-                            // SAFETY: la fila r de cada vector solo la escribe este bloque.
-                            unsafe { target.write(v * rows + r, value) };
-                        });
-                    }
+                if small {
+                    let mut panel = panel::SmallPanel::new(matrix, self.simd, acts);
+                    share(&mut |first, held| panel.multiply(first, held, put));
+                } else {
+                    let mut panel = panel::Panel::new(matrix, self.simd, count);
+                    share(&mut |first, held| panel.multiply(first, held, acts, put));
                 }
             });
             return;
@@ -1877,10 +1908,10 @@ unsafe fn dot_half_4_avx2(a: &[f32], rows: &[Half]) -> [f64; 4] {
 /// Suma a `mix` cada fila de `values` por su peso, en orden.
 fn mix_half(avx2: bool, mix: &mut [f32], weights: &[f32], values: &[Half]) {
     assert_eq!(values.len(), weights.len() * mix.len());
-    let mut done = 0;
+    // Las columnas que no suma la versión AVX2.
+    let done = if avx2 { mix.len() / 8 * 8 } else { 0 };
     #[cfg(target_arch = "x86_64")]
     if avx2 {
-        done = mix.len() / 8 * 8;
         // SAFETY: la CPU tiene AVX2 y F16C (comprobado al crear el backend) y
         // `values` tiene una fila de `mix.len()` por peso.
         unsafe {
@@ -2145,23 +2176,11 @@ fn read_u32(data: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]])
 }
 
-/// Los pesos de un bloque de 32 (Q4_0, Q4_1, Q5_0 o Q5_1).
+/// Los pesos de un bloque de 32 con cinco bits (Q5_0 o Q5_1).
 #[inline(always)]
-fn unpack_32(dtype: MatrixDtype, data: &[u8], w: &mut [u8]) {
+fn unpack_5(dtype: MatrixDtype, data: &[u8], w: &mut [u8]) {
     let mut put = |k: usize, value: i32| w[k] = value as i8 as u8;
     match dtype {
-        MatrixDtype::Q4_0 => {
-            for k in 0..16 {
-                put(k, (data[2 + k] & 0x0f) as i32 - 8);
-                put(k + 16, (data[2 + k] >> 4) as i32 - 8);
-            }
-        }
-        MatrixDtype::Q4_1 => {
-            for k in 0..16 {
-                put(k, (data[4 + k] & 0x0f) as i32);
-                put(k + 16, (data[4 + k] >> 4) as i32);
-            }
-        }
         MatrixDtype::Q5_0 => {
             let qh = read_u32(data, 2);
             for k in 0..16 {
@@ -2324,10 +2343,26 @@ fn unpack_row_k(dtype: MatrixDtype, row: &[u8], blocks: &mut [QBlock], w: &mut [
     }
 }
 
+/// Los de Q4_0 y Q4_1, con máscaras de 128 bits que el compilador vectoriza.
+#[inline(always)]
+fn unpack_row_4(dtype: MatrixDtype, row: &[u8], w: &mut [u8]) {
+    let (from, zero) = if dtype == MatrixDtype::Q4_0 { (2, 8) } else { (4, 0) };
+    for (data, out) in row.chunks_exact(dtype.block().1).zip(w.chunks_exact_mut(32)) {
+        let (low, high) = out.split_at_mut(16);
+        for ((low, high), &byte) in low.iter_mut().zip(high).zip(&data[from..from + 16]) {
+            *low = (byte & 0x0f).wrapping_sub(zero);
+            *high = (byte >> 4).wrapping_sub(zero);
+        }
+    }
+}
+
 #[inline(always)]
 fn unpack_row_32(dtype: MatrixDtype, row: &[u8], w: &mut [u8]) {
+    if matches!(dtype, MatrixDtype::Q4_0 | MatrixDtype::Q4_1) {
+        return unpack_row_4(dtype, row, w);
+    }
     for (data, out) in row.chunks_exact(dtype.block().1).zip(w.chunks_exact_mut(32)) {
-        unpack_32(dtype, data, out);
+        unpack_5(dtype, data, out);
     }
 }
 
@@ -2431,17 +2466,16 @@ impl<'a> Tile<'a> {
     /// El producto de cada fila por `x`: solo valen los `held` primeros.
     fn dot(&self, avx2: bool, x: &Q8Activations) -> [f64; TILE] {
         let large = self.matrix.dtype.block().0 == 256;
+        // Los de 32 pesos, con AVX2, van siempre por `panel::SmallPanel`.
         #[cfg(target_arch = "x86_64")]
-        if avx2 {
+        if avx2 && large {
             // SAFETY: la CPU tiene AVX2 (comprobado al crear el backend) y las
             // funciones comprueban la longitud de los datos.
             return unsafe {
                 if matches!(self.matrix.dtype, MatrixDtype::Q4_K | MatrixDtype::Q5_K) {
                     dot_tile_k_avx2::<true>(self, x)
-                } else if large {
-                    dot_tile_k_avx2::<false>(self, x)
                 } else {
-                    dot_tile_32_avx2(self, x)
+                    dot_tile_k_avx2::<false>(self, x)
                 }
             };
         }
@@ -2563,68 +2597,6 @@ unsafe fn sum_rows(v: [std::arch::x86_64::__m256i; TILE]) -> std::arch::x86_64::
     _mm_add_epi32(_mm256_castsi256_si128(sums), _mm256_extracti128_si256::<1>(sums))
 }
 
-/// [`dot_row_32`] de [`TILE`] filas a la vez con AVX2: las mismas sumas enteras
-/// y las ocho sumas parciales en el mismo orden, así que los mismos bits.
-///
-/// `|w| <= 128` y `|q| <= 127`: `maddubs` no satura.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn dot_tile_32_avx2(tile: &Tile<'_>, x: &Q8Activations) -> [f64; TILE] {
-    use std::arch::x86_64::*;
-    let (count, held) = (tile.count, tile.held);
-    assert!(x.q.len() == 32 * count && x.d.len() == count && x.bsum.len() == 2 * count);
-    assert!((1..=TILE).contains(&held) && tile.d.len() == count && tile.m.len() == count);
-    // Las filas que faltan repiten la última: su resultado no se usa.
-    let rows: [(&[u8], usize); TILE] = std::array::from_fn(|r| tile.weights(r.min(held - 1)));
-    for (w, stride) in rows {
-        assert!(count == 0 || w.len() >= stride * (count - 1) + 32);
-    }
-    let ones = _mm256_set1_epi16(1);
-    let mut acc = [[0.0f64; 8]; TILE];
-    let mut mins = _mm256_setzero_pd();
-    /// Bloques por tanda: sus escalas caben en la pila.
-    const RUN: usize = 64;
-    for begin in (0..count).step_by(RUN) {
-        let run = RUN.min(count - begin);
-        let mut scales = [[0.0f64; TILE]; RUN];
-        for (b, scale) in (begin..begin + run).zip(&mut scales) {
-            let dx = _mm256_set1_pd(x.d[b]);
-            // SAFETY: `scale`, `d` y `m` tienen cuatro `f64`.
-            let d = _mm256_mul_pd(_mm256_loadu_pd(tile.d[b].as_ptr()), dx);
-            _mm256_storeu_pd(scale.as_mut_ptr(), d);
-            let bsum = (x.bsum[2 * b] as i32 + x.bsum[2 * b + 1] as i32) as f64;
-            let m = _mm256_mul_pd(_mm256_loadu_pd(tile.m[b].as_ptr()), dx);
-            mins = _mm256_add_pd(mins, _mm256_mul_pd(m, _mm256_set1_pd(bsum)));
-        }
-        for (r, ((w, stride), lanes)) in rows.iter().zip(&mut acc).enumerate() {
-            // SAFETY: cada mitad de `lanes` tiene cuatro `f64`.
-            let mut low = _mm256_loadu_pd(lanes.as_ptr());
-            let mut high = _mm256_loadu_pd(lanes.as_ptr().add(4));
-            for (b, scale) in (begin..begin + run).zip(&scales) {
-                // SAFETY: `q` y `w` llegan hasta el final del último bloque.
-                let values = _mm256_loadu_si256(x.q.as_ptr().add(32 * b).cast());
-                let weights = _mm256_loadu_si256(w.as_ptr().add(stride * b).cast());
-                let (size, signed) = (_mm256_abs_epi8(weights), _mm256_sign_epi8(values, weights));
-                let sums = _mm256_madd_epi16(_mm256_maddubs_epi16(size, signed), ones);
-                let scale = _mm256_broadcast_sd(&scale[r]);
-                let first = _mm256_cvtepi32_pd(_mm256_castsi256_si128(sums));
-                let second = _mm256_cvtepi32_pd(_mm256_extracti128_si256::<1>(sums));
-                low = _mm256_add_pd(low, _mm256_mul_pd(scale, first));
-                high = _mm256_add_pd(high, _mm256_mul_pd(scale, second));
-            }
-            _mm256_storeu_pd(lanes.as_mut_ptr(), low);
-            _mm256_storeu_pd(lanes.as_mut_ptr().add(4), high);
-        }
-    }
-    let mut out = [0.0f64; TILE];
-    // SAFETY: `out` tiene sitio para cuatro `f64`.
-    _mm256_storeu_pd(out.as_mut_ptr(), mins);
-    for (slot, lanes) in out.iter_mut().zip(&acc) {
-        *slot += sum8(lanes);
-    }
-    out
-}
-
 /// [`k_scales`] de Q4_K y Q5_K: las ocho escalas y los ocho mínimos de 6 bits
 /// se separan con máscaras de 32 bits, y cada uno vale para 32 pesos.
 #[cfg(target_arch = "x86_64")]
@@ -2741,18 +2713,15 @@ unsafe fn unpack_row_k_avx2(dtype: MatrixDtype, row: &[u8], blocks: &mut [QBlock
 /// El producto de la fila `r` por `x`, con bloques de 32.
 fn dot_row_32(tile: &Tile<'_>, r: usize, x: &Q8Activations) -> f64 {
     let (w, stride) = tile.weights(r);
-    let mut acc = [0.0f64; 8];
+    let mut acc = [0.0f64; 4];
     let mut mins = 0.0f64;
     let vectors = w.chunks(stride).zip(x.q.chunks_exact(32)).zip(x.bsum.chunks_exact(2));
     for (b, ((w, q), bsum)) in vectors.enumerate() {
-        let dwx = tile.d[b][r] * x.d[b];
-        for ((slot, w), q) in acc.iter_mut().zip(w.chunks_exact(4)).zip(q.chunks_exact(4)) {
-            let sum: i32 = w.iter().zip(q).map(|(&w, &q)| (w as i8 as i32) * (q as i32)).sum();
-            *slot += dwx * sum as f64;
-        }
+        let sum: i32 = w.iter().zip(q).map(|(&w, &q)| (w as i8 as i32) * (q as i32)).sum();
+        acc[b & 3] += (tile.d[b][r] * x.d[b]) * sum as f64;
         mins += (tile.m[b][r] * x.d[b]) * (bsum[0] as i32 + bsum[1] as i32) as f64;
     }
-    mins + sum8(&acc)
+    mins + ((acc[0] + acc[1]) + (acc[2] + acc[3]))
 }
 
 /// El producto de la fila `r` por `x`, con bloques de 256.
@@ -2963,8 +2932,8 @@ mod tests {
     #[test]
     fn fast_products_do_not_depend_on_simd() {
         let mut seed = 11;
-        // 9 filas: un grupo incompleto. 2304: más de una tanda de bloques de 32.
-        let (rows, cols) = (9, 2304);
+        // 21 filas: un panel entero y otro incompleto.
+        let rows = 21;
         let levels = [Simd::Avx2, Simd::Avx512];
         let levels: Vec<&str> = levels
             .iter()
@@ -2994,6 +2963,8 @@ mod tests {
             ("Q6_K", &[208]),
         ] {
             let (size, bytes) = MatrixDtype::from_name(dtype).unwrap().block();
+            // Un número de bloques que no es múltiplo de los que van juntos.
+            let cols = size * 9;
             for extreme in [false, true] {
                 let mut data: Vec<u8> = (0..rows * cols / size * bytes)
                     .map(|_| match extreme {
@@ -3010,11 +2981,15 @@ mod tests {
                 }
                 let matrix = Matrix::from_bytes(rows, cols, dtype, data).unwrap();
                 let x: Vec<f64> = (0..cols).map(|_| if extreme { -1.0 } else { lcg(&mut seed) }).collect();
-                let plain = backend("none").matmul(&matrix, &[&x, &x], None).unwrap();
+                let other: Vec<f64> = x.iter().rev().map(|v| 0.5 * v).collect();
+                let plain = backend("none").matmul(&matrix, &[&x, &other], None).unwrap();
                 assert!(plain[0].iter().all(|v| v.is_finite()), "{dtype}");
                 for level in levels.iter().copied().chain(["auto"]) {
-                    let got = backend(level).matmul(&matrix, &[&x, &x], None).unwrap();
+                    let accel = backend(level);
+                    let got = accel.matmul(&matrix, &[&x, &other], None).unwrap();
                     assert_eq!(plain, got, "{dtype} {level} extreme={extreme}");
+                    let one = accel.matvec(&matrix, &other, None).unwrap();
+                    assert_eq!(plain[1], one, "{dtype} {level} extreme={extreme}");
                 }
             }
         }
@@ -3175,6 +3150,27 @@ mod tests {
             assert_eq!((&plain.q, &plain.bsum), (&best.q, &best.bsum));
             assert!(plain.d.iter().zip(&best.d).all(|(a, b)| a.to_bits() == b.to_bits()));
         }
+    }
+
+    #[test]
+    fn smt_siblings_count_as_one_core() {
+        let root = std::env::temp_dir().join(format!("wsb-cpus-{}", std::process::id()));
+        for (cpu, siblings) in [
+            ("cpu0", "0-1\n"),
+            ("cpu1", "0-1\n"),
+            ("cpu2", "2\n"),
+            ("cpufreq", "9\n"),
+        ] {
+            let dir = root.join(cpu).join("topology");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("thread_siblings_list"), siblings).unwrap();
+        }
+        std::fs::create_dir_all(root.join("cpu3")).unwrap();
+        let cores = physical_cores(&root);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(cores, Some(2));
+        assert_eq!(physical_cores(&root), None);
+        assert!((1..=MAX_THREADS).contains(&default_threads()));
     }
 
     #[test]
