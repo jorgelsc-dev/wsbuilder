@@ -1,18 +1,18 @@
-//! Tokens por segundo de un GGUF, leyendo un prompt, escribiendo y con varias
-//! conversaciones a la vez:
-//! `cargo run --release --example llm_bench -- modelo.gguf [hilos] [leer] [escribir]`.
+//! Tokens por segundo de un GGUF, leyendo un prompt, escribiendo, con varias
+//! conversaciones a la vez y, si se da otro más pequeño, con él de borrador:
+//! `cargo run --release --example llm_bench -- modelo.gguf [hilos] [leer] [escribir] [borrador.gguf]`.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use wsbuilder::accel::{argmax, Accel, AccelOptions};
-use wsbuilder::graph::{GraphModel, GraphModelOptions};
+use wsbuilder::graph::{GraphChatOptions, GraphModel, GraphModelOptions};
 use wsbuilder::ia_lm::GenerateOptions;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(path) = args.first() else {
-        return Err("uso: llm_bench modelo.gguf [hilos] [leer] [escribir]".into());
+        return Err("uso: llm_bench modelo.gguf [hilos] [leer] [escribir] [borrador.gguf]".into());
     };
     let number = |at: usize, default: usize| args.get(at).map_or(Ok(default), |v| v.parse());
     let threads = args.get(1).map(|v| v.parse()).transpose()?;
@@ -85,6 +85,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "{count} a la vez {:>7.2} tokens/s entre todas",
             written as f64 / start.elapsed().as_secs_f64()
+        );
+    }
+
+    let Some(path) = args.get(4) else {
+        return Ok(());
+    };
+    let small = GraphModelOptions {
+        backend: Some(model.accel().clone()),
+        ..GraphModelOptions::default()
+    };
+    let draft = Arc::new(GraphModel::load(path, &small)?);
+    let chat = GraphChatOptions {
+        enable_thinking: false,
+        ..GraphChatOptions::default()
+    };
+    let questions = [
+        ("texto", "Explica en un párrafo por qué el cielo es azul."),
+        (
+            "código",
+            "Escribe una función en Python que lea un CSV y devuelva una lista de diccionarios.",
+        ),
+    ];
+    for (name, question) in questions {
+        let (mut speeds, mut texts, mut counts) = (Vec::new(), Vec::new(), (0, 0));
+        for draft in [None, Some(draft.clone())] {
+            model.set_draft(draft)?;
+            let mut cache = model.new_cache();
+            let mut stream = model.stream_chat(&question.into(), &chat, Some(&mut cache), &options)?;
+            stream.read_prompt(|_, _| true)?;
+            let start = Instant::now();
+            texts.push(stream.text()?);
+            speeds.push(stream.completion_tokens as f64 / start.elapsed().as_secs_f64());
+            counts = (stream.accepted_tokens, stream.proposed_tokens);
+        }
+        println!(
+            "{name:<9} {:>8.2} tokens/s; con borrador {:.2} ({:.2} veces, {} aciertos de {}; {})",
+            speeds[0],
+            speeds[1],
+            speeds[1] / speeds[0],
+            counts.0,
+            counts.1,
+            if texts[0] == texts[1] {
+                "mismo texto"
+            } else {
+                "¡otro texto!"
+            },
         );
     }
     Ok(())
