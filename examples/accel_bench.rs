@@ -30,7 +30,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (seed >> 33) as u32
     };
     let xs: Vec<Vec<f64>> = (0..BATCH)
-        .map(|_| (0..COLS).map(|_| random() as f64 / f64::from(u32::MAX) - 0.25).collect())
+        .map(|_| {
+            (0..COLS)
+                .map(|_| random() as f64 / f64::from(u32::MAX) - 0.25)
+                .collect()
+        })
         .collect();
     let xs: Vec<&[f64]> = xs.iter().map(Vec::as_slice).collect();
     println!("| formato | simd | escribir | leer |\n| --- | --- | ---: | ---: |");

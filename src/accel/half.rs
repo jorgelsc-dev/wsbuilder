@@ -163,8 +163,11 @@ pub(super) fn dots(simd: Simd, q: &[f32], rows: &[f32], out: &mut [f64]) {
         for (rows, out) in rows.chunks_exact(4 * width).zip(out.chunks_exact_mut(4)) {
             let sums = match simd {
                 #[cfg(target_arch = "x86_64")]
+                // SAFETY: la CPU tiene AVX-512 (comprobado al crear el backend).
+                Simd::Avx512 => unsafe { x86::dot_4_avx512(q, rows) },
+                #[cfg(target_arch = "x86_64")]
                 // SAFETY: la CPU tiene AVX2 (comprobado al crear el backend).
-                Simd::Avx2 | Simd::Avx512 => unsafe { x86::dot_4(q, rows) },
+                Simd::Avx2 => unsafe { x86::dot_4(q, rows) },
                 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                 Simd::Sse4 | Simd::Neon | Simd::Dotprod => super::narrow::dot_4(q, rows),
                 _ => break,
@@ -209,10 +212,14 @@ pub(super) fn mix(simd: Simd, mix: &mut [f32], weights: &[f32], rows: &[f32]) {
     };
     match simd {
         #[cfg(target_arch = "x86_64")]
-        // SAFETY: la CPU tiene AVX2 (comprobado al crear el backend) y `rows`
-        // tiene una fila de `mix.len()` por peso.
+        // SAFETY: la CPU tiene AVX2, y AVX-512 en su nivel (comprobado al crear
+        // el backend).
         Simd::Avx2 | Simd::Avx512 => unsafe {
-            x86::mix_columns::<8>(mix, 0..wide, weights, rows);
+            if simd == Simd::Avx512 {
+                x86::mix_64_avx512(mix, 0..wide, weights, rows);
+            } else {
+                x86::mix_columns::<8>(mix, 0..wide, weights, rows);
+            }
             x86::mix_columns::<1>(mix, wide..done, weights, rows);
         },
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -232,6 +239,7 @@ pub(super) fn mix(simd: Simd, mix: &mut [f32], weights: &[f32], rows: &[f32]) {
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use super::{Half, LANES};
+    use std::arch::asm;
     use std::arch::x86_64::*;
 
     /// Convierte los valores de ocho en ocho y devuelve cuántos.
@@ -269,6 +277,13 @@ mod x86 {
                 acc[1] = _mm256_add_ps(acc[1], _mm256_mul_ps(high, _mm256_loadu_ps(row.add(8))));
             }
         }
+        reduce(acc)
+    }
+
+    /// La suma de las 16 sumas parciales de cada producto.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn reduce(acc: [[__m256; 2]; 4]) -> [f32; 4] {
         let mut quarters = [_mm_setzero_ps(); 4];
         for (slot, [low, high]) in quarters.iter_mut().zip(acc) {
             let half = _mm256_add_ps(low, high);
@@ -279,6 +294,110 @@ mod x86 {
         // SAFETY: `out` tiene cuatro valores.
         _mm_storeu_ps(out.as_mut_ptr(), _mm_hadd_ps(_mm_hadd_ps(a, b), _mm_hadd_ps(c, d)));
         out
+    }
+
+    /// [`dot_4`] con las 16 sumas parciales en un registro. En ensamblador: los
+    /// intrínsecos de AVX-512 no están en la versión mínima de Rust.
+    ///
+    /// # Safety
+    /// La CPU debe tener AVX-512 F.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn dot_4_avx512(q: &[f32], rows: &[f32]) -> [f32; 4] {
+        let width = q.len();
+        assert!(width > 0 && width % LANES == 0 && rows.len() == 4 * width);
+        let mut acc = [[_mm256_setzero_ps(); 2]; 4];
+        // SAFETY: cada vuelta lee 16 valores de `q` y de cada fila, y son
+        // `width / 16` vueltas; `acc` mide cuatro registros.
+        asm!(
+            "vpxord zmm16, zmm16, zmm16",
+            "vpxord zmm17, zmm17, zmm17",
+            "vpxord zmm18, zmm18, zmm18",
+            "vpxord zmm19, zmm19, zmm19",
+            "2:",
+            "vmovups zmm20, zmmword ptr [{q}]",
+            "vmulps zmm21, zmm20, zmmword ptr [{row}]",
+            "vmulps zmm22, zmm20, zmmword ptr [{row} + {stride}]",
+            "vmulps zmm23, zmm20, zmmword ptr [{row} + 2 * {stride}]",
+            "vmulps zmm20, zmm20, zmmword ptr [{last}]",
+            "vaddps zmm16, zmm16, zmm21",
+            "vaddps zmm17, zmm17, zmm22",
+            "vaddps zmm18, zmm18, zmm23",
+            "vaddps zmm19, zmm19, zmm20",
+            "add {q}, 64",
+            "add {row}, 64",
+            "add {last}, 64",
+            "dec {n}",
+            "jnz 2b",
+            "vmovups zmmword ptr [{acc}], zmm16",
+            "vmovups zmmword ptr [{acc} + 64], zmm17",
+            "vmovups zmmword ptr [{acc} + 128], zmm18",
+            "vmovups zmmword ptr [{acc} + 192], zmm19",
+            q = inout(reg) q.as_ptr() => _,
+            row = inout(reg) rows.as_ptr() => _,
+            last = inout(reg) rows.as_ptr().add(3 * width) => _,
+            stride = in(reg) 4 * width,
+            n = inout(reg) width / LANES => _,
+            acc = in(reg) acc.as_mut_ptr(),
+            out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+            out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
+            options(nostack),
+        );
+        reduce(acc)
+    }
+
+    /// [`mix_columns`] de 64 en 64 columnas, en cuatro registros.
+    ///
+    /// # Safety
+    /// La CPU debe tener AVX-512 F.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn mix_64_avx512(
+        mix: &mut [f32],
+        columns: std::ops::Range<usize>,
+        weights: &[f32],
+        rows: &[f32],
+    ) {
+        let width = mix.len();
+        assert!(columns.end <= width && columns.len() % 64 == 0 && rows.len() == weights.len() * width);
+        if weights.is_empty() {
+            return;
+        }
+        for first in columns.step_by(64) {
+            // SAFETY: las columnas `first..first + 64` están en `mix` y en cada
+            // fila de `rows`, que tiene una por peso.
+            asm!(
+                "vmovups zmm16, zmmword ptr [{mix}]",
+                "vmovups zmm17, zmmword ptr [{mix} + 64]",
+                "vmovups zmm18, zmmword ptr [{mix} + 128]",
+                "vmovups zmm19, zmmword ptr [{mix} + 192]",
+                "2:",
+                "vbroadcastss zmm20, dword ptr [{weight}]",
+                "vmulps zmm21, zmm20, zmmword ptr [{row}]",
+                "vmulps zmm22, zmm20, zmmword ptr [{row} + 64]",
+                "vmulps zmm23, zmm20, zmmword ptr [{row} + 128]",
+                "vmulps zmm20, zmm20, zmmword ptr [{row} + 192]",
+                "vaddps zmm16, zmm16, zmm21",
+                "vaddps zmm17, zmm17, zmm22",
+                "vaddps zmm18, zmm18, zmm23",
+                "vaddps zmm19, zmm19, zmm20",
+                "add {weight}, 4",
+                "add {row}, {stride}",
+                "dec {n}",
+                "jnz 2b",
+                "vmovups zmmword ptr [{mix}], zmm16",
+                "vmovups zmmword ptr [{mix} + 64], zmm17",
+                "vmovups zmmword ptr [{mix} + 128], zmm18",
+                "vmovups zmmword ptr [{mix} + 192], zmm19",
+                mix = in(reg) mix.as_mut_ptr().add(first),
+                weight = inout(reg) weights.as_ptr() => _,
+                // La última suma puede salirse de `rows`: por eso es un registro.
+                row = inout(reg) rows.as_ptr().add(first) => _,
+                stride = in(reg) 4 * width,
+                n = inout(reg) weights.len() => _,
+                out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+                out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
+                options(nostack),
+            );
+        }
     }
 
     /// Las columnas `columns` de [`mix`](super::mix), de `8 * N` en `8 * N`: cada
