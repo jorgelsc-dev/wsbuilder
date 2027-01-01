@@ -582,7 +582,7 @@ install_llm(&mut app, Some(store.into()), LlmRoutes::default())?;  // /api/llm/*
   (`Q4_0`…`Q8_0`, `Q2_K`…`Q6_K`) without dequantizing, multiplied by rows in a
   thread pool with a fixed summation order: the result is the same with any
   number of threads and on any CPU. There are kernels for x86-64 (AVX-512 VNNI,
-  AVX2 and SSE4.1), for 64-bit ARM (NEON and `dotprod`) and one in plain Rust for
+  AVX2 and SSE4.1), for 64-bit ARM (`i8mm`, `dotprod` and NEON) and one in plain Rust for
   the rest; `examples/accel_bench.rs` compares them on your machine without any
   model. There are no modes to choose: quantized matrices are always multiplied in
   int8, with more bits where the input has outliers, the others in `f32`, and the KV

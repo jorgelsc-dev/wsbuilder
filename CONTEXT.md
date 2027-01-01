@@ -75,11 +75,12 @@ src/bpe.rs        BPETokenizer (tokenizer.json, GGUF gpt2), pre-tokenizadores a 
 src/spm.rs        SentencePieceTokenizer (GGUF llama), orden de fusion de llama.cpp
 src/ia_lm.rs      ByteLanguageModel, sample_token, NativeBackend, submit_lm_training_task
 src/accel.rs      Matrix (F32/F64/F16/BF16/ggml por partes, mmap), Accel (Native/Reference, pool de hilos,
-                  sin modos: cuantizadas en int8, F32/F16/BF16 en f32), kernels con orden de sumas fijo (mismos bits con cualquier numero de hilos y
-                  cualquier nivel SIMD: avx512, avx2, sse4, dotprod, neon, none). accel/int8.rs: entrada en
-                  int8, formatos ggml y producto de una fila (trait Int8, una impl por CPU). accel/panel.rs:
-                  varios vectores con 16 filas entrelazadas (AVX2 y AVX-512 VNNI en asm!, por la MSRV).
-                  accel/float.rs: F32/F16/BF16 en f32.
+                  sin modos: cuantizadas en int8, F32/F16/BF16 en f32), kernels con orden de sumas fijo
+                  (mismos bits con cualquier numero de hilos y cualquier nivel SIMD: avx512, avx2, sse4,
+                  i8mm, dotprod, neon, none). accel/int8.rs: entrada en int8, formatos ggml y producto de
+                  una fila (trait Int8, una impl por CPU). accel/panel.rs: varios vectores con 16 filas
+                  entrelazadas (AVX2 y AVX-512 VNNI en asm!, por la MSRV). accel/pairs.rs: lo mismo en ARM,
+                  dos filas por dos vectores (smmla o sdot, en asm!). accel/float.rs: F32/F16/BF16 en f32.
                   accel/half.rs: cache KV en f16 y su atencion por lotes de consultas. accel/narrow.rs:
                   coma flotante con registros de 128 bits (SSE y NEON)
 src/graph.rs      read_graph_spec, GraphTokenizer, TensorStore, compilador de ops (fusiones), GraphCache

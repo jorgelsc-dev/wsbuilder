@@ -145,7 +145,7 @@ pub(super) fn widen(simd: Simd, halves: &[Half], out: &mut [f32]) {
         // SAFETY: la CPU tiene AVX2 y F16C (comprobado al crear el backend).
         Simd::Avx2 | Simd::Avx512 => unsafe { x86::widen(halves, out) },
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        Simd::Sse4 | Simd::Neon | Simd::Dotprod => super::narrow::widen(halves, out),
+        Simd::Sse4 | Simd::Neon | Simd::Dotprod | Simd::I8mm => super::narrow::widen(halves, out),
         _ => 0,
     };
     for (slot, half) in out[done..].iter_mut().zip(&halves[done..]) {
@@ -169,7 +169,7 @@ pub(super) fn dots(simd: Simd, q: &[f32], rows: &[f32], out: &mut [f64]) {
                 // SAFETY: la CPU tiene AVX2 (comprobado al crear el backend).
                 Simd::Avx2 => unsafe { x86::dot_4(q, rows) },
                 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-                Simd::Sse4 | Simd::Neon | Simd::Dotprod => super::narrow::dot_4(q, rows),
+                Simd::Sse4 | Simd::Neon | Simd::Dotprod | Simd::I8mm => super::narrow::dot_4(q, rows),
                 _ => break,
             };
             for (slot, sum) in out.iter_mut().zip(sums) {
@@ -223,7 +223,7 @@ pub(super) fn mix(simd: Simd, mix: &mut [f32], weights: &[f32], rows: &[f32]) {
             x86::mix_columns::<1>(mix, wide..done, weights, rows);
         },
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        Simd::Sse4 | Simd::Neon | Simd::Dotprod => {
+        Simd::Sse4 | Simd::Neon | Simd::Dotprod | Simd::I8mm => {
             super::narrow::mix_columns::<8>(mix, 0..wide, weights, rows);
             super::narrow::mix_columns::<2>(mix, wide..done, weights, rows);
         }
