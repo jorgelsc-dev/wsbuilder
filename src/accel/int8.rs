@@ -312,7 +312,7 @@ unsafe fn k_scales<I: Int8, const BITS: usize>(data: &[u8], p: &mut QBlock) {
 /// `(data[low.at + k] >> low.shift) & low.mask`, más
 /// `((data[high.at + k] >> high.shift) & high.mask) << high.left`.
 #[derive(Clone, Copy)]
-struct Field {
+pub(super) struct Field {
     at: usize,
     shift: u32,
     mask: u8,
@@ -322,7 +322,7 @@ struct Field {
 /// Las dos partes de los pesos `32 * s..32 * (s + 1)` de un bloque de 256 con
 /// `bits` bits por peso: el número de Q2_K a Q6_K.
 #[inline(always)]
-const fn k_fields(bits: usize, s: usize) -> (Field, Field) {
+pub(super) const fn k_fields(bits: usize, s: usize) -> (Field, Field) {
     const fn field(at: usize, shift: usize, mask: u8, left: u32) -> Field {
         let shift = shift as u32;
         Field { at, shift, mask, left }
@@ -360,66 +360,18 @@ macro_rules! each_group {
     };
 }
 
-/// Los 32 pesos de un [`k_fields`], en un byte cada uno.
+#[cfg(target_arch = "x86_64")]
+pub(super) use each_group;
+
+/// Los 32 pesos de un [`k_fields`], en un byte cada uno. Con `N` mayor que 32, los de
+/// `N / 32` filas entrelazadas.
 #[inline(always)]
-fn k_group((low, high): (Field, Field), data: &[u8], out: &mut [u8; 32]) {
-    let (lows, highs) = (&data[low.at..low.at + 32], &data[high.at..high.at + 32]);
+pub(super) fn k_group<const N: usize>((low, high): (Field, Field), data: &[u8], out: &mut [u8; N]) {
+    let part = |field: Field| &data[field.at * (N / 32)..][..N];
+    let (lows, highs) = (part(low), part(high));
     for ((slot, &a), &b) in out.iter_mut().zip(lows).zip(highs) {
         *slot = ((a >> low.shift) & low.mask) | (((b >> high.shift) & high.mask) << high.left);
     }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-fn k_quants<const BITS: usize>(data: &[u8], w: &mut [u8]) {
-    each_group!(S => {
-        let out: &mut [u8] = &mut w[32 * S..32 * S + 32];
-        k_group(k_fields(BITS, S), data, out.try_into().unwrap());
-    });
-}
-
-/// Los pesos de una fila de bloques de 256, en un byte cada uno, y sus escalas.
-///
-/// # Safety
-/// La CPU debe tener las instrucciones de `I`.
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-unsafe fn unpack_k_body<I: Int8>(dtype: MatrixDtype, row: &[u8], blocks: &mut [QBlock], w: &mut [u8]) {
-    #[inline(always)]
-    unsafe fn all<I: Int8, const BITS: usize>(row: &[u8], bytes: usize, blocks: &mut [QBlock], w: &mut [u8]) {
-        for ((data, block), out) in row.chunks_exact(bytes).zip(blocks).zip(w.chunks_exact_mut(256)) {
-            prefetch(data);
-            k_scales::<I, BITS>(data, block);
-            k_quants::<BITS>(data, out);
-        }
-    }
-    let bytes = dtype.block().1;
-    match dtype {
-        MatrixDtype::Q2_K => all::<I, 2>(row, bytes, blocks, w),
-        MatrixDtype::Q3_K => all::<I, 3>(row, bytes, blocks, w),
-        MatrixDtype::Q4_K => all::<I, 4>(row, bytes, blocks, w),
-        MatrixDtype::Q5_K => all::<I, 5>(row, bytes, blocks, w),
-        _ => all::<I, 6>(row, bytes, blocks, w),
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn unpack_k_avx2(dtype: MatrixDtype, row: &[u8], blocks: &mut [QBlock], w: &mut [u8]) {
-    unpack_k_body::<x86::Avx2>(dtype, row, blocks, w)
-}
-
-/// [`unpack_k_body`] con la mejor versión para la CPU.
-#[cfg(target_arch = "x86_64")]
-pub(super) fn unpack_k(simd: Simd, dtype: MatrixDtype, row: &[u8], blocks: &mut [QBlock], w: &mut [u8]) {
-    #[cfg(target_arch = "x86_64")]
-    if simd >= Simd::Avx2 {
-        // SAFETY: la CPU tiene AVX2 (comprobado al crear el backend).
-        return unsafe { unpack_k_avx2(dtype, row, blocks, w) };
-    }
-    let _ = simd;
-    // SAFETY: no pide ninguna instrucción.
-    unsafe { unpack_k_body::<Portable>(dtype, row, blocks, w) }
 }
 
 // ------------------------------------------------------------ bloques de 32

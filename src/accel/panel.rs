@@ -4,11 +4,12 @@
 //! juntar al final las mitades de un registro.
 //!
 //! Hay un panel para los bloques de 256 pesos ([`Panel`]) y otro para los de 32
-//! ([`SmallPanel`]). Entrelazar los primeros cuesta más o menos lo que un
-//! producto, así que los paneles se usan a partir de tres vectores (leer un prompt,
-//! comprobar una propuesta o varias conversaciones a la vez). Las sumas de cada bloque son enteras y las de coma
-//! flotante llevan el orden de [`Row::dot`](super::int8::Row::dot): los bits son
-//! los mismos.
+//! ([`SmallPanel`]). Los primeros se entrelazan comprimidos, como están en la matriz, y
+//! se desempaquetan después, las filas a la vez. Aun así cuesta más o menos lo que un
+//! producto, de modo que los paneles se usan con varios vectores: leer un prompt,
+//! comprobar una propuesta o varias conversaciones a la vez. Las sumas de cada bloque
+//! son enteras y las de coma flotante llevan el orden de
+//! [`Row::dot`](super::int8::Row::dot): los bits son los mismos.
 //!
 //! Hay dos versiones de las sumas enteras: AVX2 y AVX-512 con VNNI. La segunda
 //! va en ensamblador porque Rust 1.75 no tiene estables sus intrínsecos, y solo
@@ -18,8 +19,8 @@
 use std::arch::asm;
 use std::arch::x86_64::*;
 
-use super::int8::{prefetch, unpack_k, unpack_small, Q8Activations, QBlock, GROUP};
-use super::{half_to_f32, read_u16, Matrix, MatrixDtype, Simd};
+use super::int8::{each_group, k_fields, k_group, prefetch, prefetch_at, unpack_small, wide, Q8Activations, GROUP};
+use super::{read_u16, Matrix, MatrixDtype, Simd};
 
 /// Filas de un panel.
 pub(super) const ROWS: usize = 16;
@@ -57,10 +58,10 @@ pub(super) fn avx512_detected() -> bool {
 struct Block {
     /// Pesos: el grupo `g` de la fila `r` en `w[g][r]`.
     w: [[[u8; 4]; ROWS]; GROUPS],
-    /// Escalas de dos en dos: las de los 32 pesos `j` de la fila `r`, en `sc[j][r]`.
-    sc: [[[i16; 2]; ROWS]; 8],
+    /// Dos escalas de 16 bits: las de los 32 pesos `j` de la fila `r`, en `sc[j][r]`.
+    sc: [[u32; ROWS]; 8],
     /// Mínimos, igual.
-    mn: [[[i16; 2]; ROWS]; 8],
+    mn: [[u32; ROWS]; 8],
     d: [f64; ROWS],
     m: [f64; ROWS],
 }
@@ -76,8 +77,7 @@ struct Sums {
 pub(super) struct Panel<'a> {
     matrix: &'a Matrix,
     simd: Simd,
-    w: Vec<u8>,
-    blocks: Vec<QBlock>,
+    packed: Box<Packed>,
     block: Box<Block>,
     /// Los grupos con segunda parte y su vector, por bloques, y dónde empieza cada
     /// bloque.
@@ -92,14 +92,14 @@ pub(super) struct Panel<'a> {
 impl<'a> Panel<'a> {
     /// `true` si conviene un panel para `count` vectores.
     pub(super) fn suits(matrix: &Matrix, simd: Simd, count: usize) -> bool {
-        simd >= Simd::Avx2 && count > 2 && matrix.dtype.block().0 == 256
+        simd >= Simd::Avx2 && count > 1 && matrix.dtype.block().0 == 256
     }
 
     /// Un panel para los vectores `xs`. `simd` debe ser un nivel de esta CPU, de
     /// AVX2 en adelante, y la matriz, de bloques de 256 (ver [`suits`](Self::suits)).
     pub(super) fn new(matrix: &'a Matrix, simd: Simd, xs: &[Q8Activations]) -> Panel<'a> {
         let count = xs.len();
-        assert!(Panel::suits(matrix, simd, count.max(3)) && simd <= Simd::best());
+        assert!(Panel::suits(matrix, simd, count.max(2)) && simd <= Simd::best());
         let all = xs.iter().enumerate();
         let mut lows: Vec<(usize, usize)> = all
             .flat_map(|(v, x)| x.spikes.iter().map(move |&g| (g as usize, v)))
@@ -118,12 +118,11 @@ impl<'a> Panel<'a> {
             lows,
             starts,
             sums: (0..count).map(|_| empty()).collect(),
-            w: vec![0; ROWS * matrix.cols],
-            blocks: vec![QBlock::default(); ROWS * (matrix.cols / 256)],
+            packed: Box::new(Packed([[0; ROWS]; PACKED])),
             block: Box::new(Block {
                 w: [[[0; 4]; ROWS]; GROUPS],
-                sc: [[[0; 2]; ROWS]; 8],
-                mn: [[[0; 2]; ROWS]; 8],
+                sc: [[0; ROWS]; 8],
+                mn: [[0; ROWS]; 8],
                 d: [0.0; ROWS],
                 m: [0.0; ROWS],
             }),
@@ -142,28 +141,23 @@ impl<'a> Panel<'a> {
     ) {
         let (cols, dtype) = (self.matrix.cols, self.matrix.dtype);
         let count = cols / 256;
-        assert!(held <= ROWS && xs.len() == self.acc.len());
+        assert!(held > 0 && held <= ROWS && xs.len() == self.acc.len());
         assert!(xs
             .iter()
             .all(|x| x.q.len() == cols && x.low.len() == cols && x.d.len() == count && x.bsum.len() == 16 * count));
         assert!(xs.iter().all(|x| x.times.len() == 16 * count));
-        for r in 0..held {
-            let row = self.matrix.row_data(first + r);
-            let blocks = &mut self.blocks[r * count..(r + 1) * count];
-            unpack_k(self.simd, dtype, row, blocks, &mut self.w[r * cols..(r + 1) * cols]);
-        }
         self.acc.fill([[0.0; ROWS]; 4]);
-        for b in 0..count {
-            // SAFETY: la CPU tiene las instrucciones de `simd` (comprobado en
-            // `new`); `b < count`, y las longitudes se comprueban arriba.
-            unsafe {
-                self.weave(b);
-                match (self.simd, matches!(dtype, MatrixDtype::Q4_K | MatrixDtype::Q5_K)) {
-                    (Simd::Avx512, true) => self.add_block::<true, true>(b, xs),
-                    (Simd::Avx512, false) => self.add_block::<true, false>(b, xs),
-                    (_, true) => self.add_block::<false, true>(b, xs),
-                    (_, false) => self.add_block::<false, false>(b, xs),
-                }
+        // Las filas que faltan repiten la última: su resultado no se usa.
+        let rows: [&[u8]; ROWS] = std::array::from_fn(|r| self.matrix.row_data(first + r.min(held - 1)));
+        // SAFETY: la CPU tiene las instrucciones de `simd` (comprobado en `new`), y las
+        // longitudes se comprueban arriba.
+        unsafe {
+            match dtype {
+                MatrixDtype::Q2_K => self.add_rows::<2>(&rows, xs),
+                MatrixDtype::Q3_K => self.add_rows::<3>(&rows, xs),
+                MatrixDtype::Q4_K => self.add_rows::<4>(&rows, xs),
+                MatrixDtype::Q5_K => self.add_rows::<5>(&rows, xs),
+                _ => self.add_rows::<6>(&rows, xs),
             }
         }
         for (v, acc) in self.acc.iter().enumerate() {
@@ -173,40 +167,27 @@ impl<'a> Panel<'a> {
         }
     }
 
-    /// Entrelaza el bloque `b` de todas las filas.
+    /// Suma a `acc` las filas `rows`, del formato de `BITS` bits, por cada vector.
     ///
     /// # Safety
-    /// La CPU debe tener AVX2, y la matriz, más de `b` bloques por fila.
-    #[target_feature(enable = "avx2")]
-    unsafe fn weave(&mut self, b: usize) {
-        let (cols, count) = (self.matrix.cols, self.matrix.cols / 256);
-        let block = &mut *self.block;
-        let step = count * std::mem::size_of::<QBlock>();
-        for half in 0..2 {
-            let rows = self.w.as_ptr().add(8 * half * cols + 256 * b);
-            for (k, groups) in block.w.chunks_exact_mut(8).enumerate() {
-                // SAFETY: ocho filas de 32 bytes y ocho grupos de 64.
-                transpose::<false>(rows.add(32 * k), cols, 0, groups[0][8 * half..].as_mut_ptr().cast());
+    /// La CPU debe tener las instrucciones de `simd`, y cada vector, tantos bloques como
+    /// las filas.
+    #[target_feature(enable = "avx2,f16c")]
+    unsafe fn add_rows<const BITS: usize>(&mut self, rows: &[&[u8]; ROWS], xs: &[Q8Activations]) {
+        let bytes = self.matrix.dtype.block().1;
+        for b in 0..self.matrix.cols / 256 {
+            let rows = rows.map(|row| &row[b * bytes..][..bytes]);
+            for row in rows {
+                // Las filas siguientes: las de ahora ya están llegando.
+                prefetch_at(row, ROWS * self.matrix.row_bytes);
             }
-            let scales = self.blocks.as_ptr().add(8 * half * count + b);
-            // SAFETY: `sc` y `mn` tienen 32 bytes por fila, y su copia entrelazada,
-            // ocho grupos de 64. `addr_of!` no crea referencias.
-            transpose::<false>(
-                std::ptr::addr_of!((*scales).sc).cast(),
-                step,
-                0,
-                block.sc[0][8 * half..].as_mut_ptr().cast(),
-            );
-            transpose::<false>(
-                std::ptr::addr_of!((*scales).mn).cast(),
-                step,
-                0,
-                block.mn[0][8 * half..].as_mut_ptr().cast(),
-            );
-        }
-        for r in 0..ROWS {
-            let scales = &self.blocks[r * count + b];
-            (block.d[r], block.m[r]) = (half_to_f32(scales.d) as f64, half_to_f32(scales.m) as f64);
+            weave::<BITS>(&rows, &mut self.packed, &mut self.block);
+            match (self.simd, wide(BITS)) {
+                (Simd::Avx512, true) => self.add_block::<true, true>(b, xs),
+                (Simd::Avx512, false) => self.add_block::<true, false>(b, xs),
+                (_, true) => self.add_block::<false, true>(b, xs),
+                (_, false) => self.add_block::<false, false>(b, xs),
+            }
         }
     }
 
@@ -219,7 +200,8 @@ impl<'a> Panel<'a> {
     #[target_feature(enable = "avx2")]
     unsafe fn add_block<const VNNI: bool, const WIDE: bool>(&mut self, b: usize, xs: &[Q8Activations]) {
         let block = &*self.block;
-        let fold = self.blocks[b].fold;
+        // Q3_K y Q6_K no tienen mínimos: van sumados en los pesos.
+        let fold = matches!(self.matrix.dtype, MatrixDtype::Q3_K | MatrixDtype::Q6_K);
         for (x, sums) in xs.iter().zip(&mut self.sums) {
             let (q, bsum) = (x.q.as_ptr().add(256 * b), x.bsum.as_ptr().add(16 * b));
             let times = x.times.as_ptr().add(16 * b);
@@ -261,35 +243,158 @@ impl<'a> Panel<'a> {
     }
 }
 
-/// Traspone ocho filas de ocho valores de 32 bits: las filas de `from` distan
-/// `step` bytes y las de `to`, 64. `BIASED` suma `bias` a cada byte.
+/// Un bloque de las [`ROWS`] filas, como está en la matriz, entrelazado: los bytes
+/// `4 * k..4 * (k + 1)` de la fila `r`, en `[k][r]`.
+#[repr(C, align(64))]
+struct Packed([[u32; ROWS]; PACKED]);
+
+/// Grupos de cuatro bytes del bloque más largo, el de Q6_K.
+const PACKED: usize = 52;
+
+/// Entrelaza un bloque de cada fila, del formato de `BITS` bits, y lo desempaqueta.
+///
+/// Entrelazar antes de desempaquetar mueve la mitad de bytes, y las escalas salen de las
+/// [`ROWS`] filas a la vez.
+///
+/// # Safety
+/// La CPU debe tener AVX2 y F16C.
+#[inline]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn weave<const BITS: usize>(rows: &[&[u8]; ROWS], packed: &mut Packed, block: &mut Block) {
+    // Hasta dónde llegan los trozos de 16 bytes; lo que queda son `d` y `m`.
+    let bytes = rows[0].len();
+    assert!(rows.iter().all(|row| row.len() == bytes) && bytes / 4 <= PACKED);
+    for at in 0..bytes / 16 {
+        for half in 0..2 {
+            // SAFETY: 16 bytes de cada fila y cuatro grupos de `ROWS` valores.
+            transpose::<false>(
+                std::array::from_fn(|r| rows[8 * half + r].as_ptr().add(16 * at)),
+                0,
+                packed.0[4 * at][8 * half..].as_mut_ptr().cast(),
+            );
+        }
+    }
+    if BITS == 3 {
+        for half in 0..2 {
+            // SAFETY: las escalas son los bytes 96 a 108 de 110.
+            transpose::<false>(
+                std::array::from_fn(|r| rows[8 * half + r].as_ptr().add(92)),
+                0,
+                packed.0[24][8 * half..].as_mut_ptr().cast(),
+            );
+        }
+    }
+    // SAFETY: los mismos bytes, sin huecos.
+    let data: &[u8; 4 * ROWS * PACKED] = &*std::ptr::addr_of!(packed.0).cast();
+    let w: &mut [[u8; 32 * ROWS]; 8] = &mut *std::ptr::addr_of_mut!(block.w).cast();
+    each_group!(S => {
+        k_group(k_fields(BITS, S), data, &mut w[S]);
+    });
+    each_group!(J => {
+        for r in 0..ROWS {
+            let (first, second) = scales::<BITS>(&packed.0, r, J);
+            block.sc[J][r] = first;
+            block.mn[J][r] = second;
+        }
+    });
+    let (mut d, mut m) = ([0u16; ROWS], [0u16; ROWS]);
+    if wide(BITS) {
+        for ((d, m), both) in d.iter_mut().zip(&mut m).zip(packed.0[0]) {
+            (*d, *m) = (both as u16, (both >> 16) as u16);
+        }
+    } else {
+        for ((d, m), row) in d.iter_mut().zip(&mut m).zip(rows) {
+            let at = if BITS == 2 { 80 } else { bytes - 2 };
+            *d = u16::from_le_bytes([row[at], row[at + 1]]);
+            *m = if BITS == 2 {
+                u16::from_le_bytes([row[82], row[83]])
+            } else {
+                *d
+            };
+        }
+    }
+    for (out, halves) in [(&mut block.d, &d), (&mut block.m, &m)] {
+        for (out, halves) in out.chunks_exact_mut(4).zip(halves.chunks_exact(4)) {
+            // SAFETY: cuatro `f16` y cuatro `f64`.
+            let value = _mm_cvtph_ps(_mm_loadl_epi64(halves.as_ptr().cast()));
+            _mm256_storeu_pd(out.as_mut_ptr(), _mm256_cvtps_pd(value));
+        }
+    }
+}
+
+/// Las dos escalas de los 32 pesos `j` de la fila `r` y sus dos mínimos, como
+/// [`k_scales`](super::int8), en un bloque entrelazado.
+#[inline(always)]
+fn scales<const BITS: usize>(packed: &[[u32; ROWS]; PACKED], r: usize, j: usize) -> (u32, u32) {
+    // Dos valores de 16 bits en uno de 32.
+    let pair = |first: i32, second: i32| (first as u32 & 0xffff) | (second as u32) << 16;
+    let at = 8 * (j % 4);
+    match BITS {
+        4 | 5 => {
+            let [a, b, c] = [packed[1][r], packed[2][r], packed[3][r]];
+            let join = |low: u32, nibbles: u32| {
+                if j < 4 {
+                    (low >> at) & 0x3f
+                } else {
+                    ((nibbles >> at) & 0x0f) | ((low >> (at + 6)) & 3) << 4
+                }
+            };
+            // La misma para los 32 pesos.
+            (join(a, c) * 0x1_0001, join(b, c >> 4) * 0x1_0001)
+        }
+        3 => {
+            let (low, high) = (packed[25 + (j / 2) % 2], packed[27][r]);
+            let low = low[r];
+            let value = |k: usize| {
+                let (second, k) = (k / 8, k % 8);
+                let low = (low >> (8 * (k % 4) + 4 * second)) & 15;
+                let high = (high >> (8 * (k % 4) + 4 * second + 2 * (k / 4))) & 3;
+                (low | high << 4) as i32 - 32
+            };
+            let (a, b) = (value(2 * j), value(2 * j + 1));
+            (pair(a, b), pair(a << 2, b << 2))
+        }
+        _ => {
+            // Un byte por escala: las de Q6_K, con signo; en Q2_K, los cuatro bits
+            // altos son el mínimo.
+            let both = packed[if BITS == 2 { 0 } else { 48 } + j / 2][r] >> (16 * (j % 2));
+            if BITS == 2 {
+                let (a, b) = (both & 0xff, (both >> 8) & 0xff);
+                ((a & 15) | (b & 15) << 16, (a >> 4) | (b >> 4) << 16)
+            } else {
+                let (a, b) = (both as i8 as i32, (both >> 8) as i8 as i32);
+                (pair(a, b), pair(a << 5, b << 5))
+            }
+        }
+    }
+}
+
+/// Traspone cuatro valores de 32 bits de ocho filas: los de salida distan 64 bytes.
+/// `BIASED` suma `bias` a cada byte.
 ///
 /// # Safety
 /// La CPU debe tener AVX2 y los punteros llegar a esos valores.
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn transpose<const BIASED: bool>(from: *const u8, step: usize, bias: i8, to: *mut u8) {
+unsafe fn transpose<const BIASED: bool>(from: [*const u8; 8], bias: i8, to: *mut u8) {
     let bias = _mm256_set1_epi8(bias);
-    // Cada registro junta la misma mitad de las filas `r` y `r + 4`.
-    let pair = |r: usize, half: usize| {
-        let low = _mm_loadu_si128(from.add(r * step + 16 * half).cast());
-        let high = _mm_loadu_si128(from.add((r + 4) * step + 16 * half).cast());
+    // Cada registro junta las filas `r` y `r + 4`.
+    let pair = |r: usize| {
+        let (low, high) = (_mm_loadu_si128(from[r].cast()), _mm_loadu_si128(from[r + 4].cast()));
         _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(low), high)
     };
-    for half in 0..2 {
-        let (a, b, c, d) = (pair(0, half), pair(1, half), pair(2, half), pair(3, half));
-        let (ab, cd) = (_mm256_unpacklo_epi32(a, b), _mm256_unpacklo_epi32(c, d));
-        let (ef, gh) = (_mm256_unpackhi_epi32(a, b), _mm256_unpackhi_epi32(c, d));
-        let out = [
-            _mm256_unpacklo_epi64(ab, cd),
-            _mm256_unpackhi_epi64(ab, cd),
-            _mm256_unpacklo_epi64(ef, gh),
-            _mm256_unpackhi_epi64(ef, gh),
-        ];
-        for (k, value) in out.into_iter().enumerate() {
-            let value = if BIASED { _mm256_add_epi8(value, bias) } else { value };
-            _mm256_storeu_si256(to.add(64 * (4 * half + k)).cast(), value);
-        }
+    let (a, b, c, d) = (pair(0), pair(1), pair(2), pair(3));
+    let (ab, cd) = (_mm256_unpacklo_epi32(a, b), _mm256_unpacklo_epi32(c, d));
+    let (ef, gh) = (_mm256_unpackhi_epi32(a, b), _mm256_unpackhi_epi32(c, d));
+    let out = [
+        _mm256_unpacklo_epi64(ab, cd),
+        _mm256_unpackhi_epi64(ab, cd),
+        _mm256_unpacklo_epi64(ef, gh),
+        _mm256_unpackhi_epi64(ef, gh),
+    ];
+    for (k, value) in out.into_iter().enumerate() {
+        let value = if BIASED { _mm256_add_epi8(value, bias) } else { value };
+        _mm256_storeu_si256(to.add(64 * k).cast(), value);
     }
 }
 
@@ -786,12 +891,14 @@ unsafe fn weave_small(blocks: &mut SmallBlocks, w: *const u8, stride: usize, bia
     for (k, groups) in blocks.w.chunks_exact_mut(8).enumerate() {
         for half in 0..2 {
             // SAFETY: ocho filas de 32 bytes y ocho grupos de 64.
-            transpose::<true>(
-                w.add(8 * half * stride + 32 * k),
-                stride,
-                bias,
-                groups[0][8 * half..].as_mut_ptr().cast(),
-            );
+            for part in 0..2 {
+                let from = w.add(8 * half * stride + 32 * k + 16 * part);
+                transpose::<true>(
+                    std::array::from_fn(|r| from.add(r * stride)),
+                    bias,
+                    groups[4 * part][8 * half..].as_mut_ptr().cast(),
+                );
+            }
         }
     }
 }

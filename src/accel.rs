@@ -1494,7 +1494,8 @@ impl Accel {
         };
         let (row_macs, put, acts) = (cols * count, &put, &acts);
         #[cfg(target_arch = "x86_64")]
-        if simd >= Simd::Avx2 && count > 2 {
+        // Con dos vectores de Q8_0, que no hay que desempaquetar, no compensa entrelazar.
+        if simd >= Simd::Avx2 && count > 1 && (count > 2 || matrix.dtype != MatrixDtype::Q8_0) {
             if size == 32 {
                 self.share_rows(rows, row_macs, self.fast_chunk_macs, panel::ROWS, || {
                     let mut panel = panel::SmallPanel::new(matrix, simd, acts);
