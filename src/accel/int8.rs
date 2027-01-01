@@ -342,7 +342,7 @@ const fn k_fields(bits: usize, s: usize) -> (Field, Field) {
 }
 
 /// `true` si cada escala vale para 32 pesos seguidos y no para 16.
-const fn wide(bits: usize) -> bool {
+pub(super) const fn wide(bits: usize) -> bool {
     bits == 4 || bits == 5
 }
 
@@ -369,6 +369,7 @@ fn k_group((low, high): (Field, Field), data: &[u8], out: &mut [u8; 32]) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn k_quants<const BITS: usize>(data: &[u8], w: &mut [u8]) {
     each_group!(S => {
@@ -505,8 +506,14 @@ const PREFETCH_BYTES: usize = 4096;
 /// Hay que llamarla poco a poco: la CPU solo atiende unas diez a la vez.
 #[inline(always)]
 pub(super) fn prefetch(data: &[u8]) {
+    prefetch_at(data, PREFETCH_BYTES);
+}
+
+/// Pide los bytes que van `ahead` después de `data`.
+#[inline(always)]
+pub(super) fn prefetch_at(data: &[u8], ahead: usize) {
     for at in (0..data.len()).step_by(64) {
-        let _ahead = data.as_ptr().wrapping_add(PREFETCH_BYTES + at);
+        let _ahead = data.as_ptr().wrapping_add(ahead + at);
         // SAFETY: una precarga no lee ni falla con ninguna dirección.
         #[cfg(target_arch = "x86_64")]
         unsafe {
@@ -657,7 +664,7 @@ impl Row<'_> {
             #[cfg(target_arch = "x86_64")]
             Simd::Sse4 => unsafe { x86::dot_sse4(self, x) },
             #[cfg(target_arch = "aarch64")]
-            Simd::Dotprod => unsafe { arm::dot_dotprod(self, x) },
+            Simd::Dotprod | Simd::I8mm => unsafe { arm::dot_dotprod(self, x) },
             #[cfg(target_arch = "aarch64")]
             Simd::Neon => unsafe { self.dot_with::<arm::Neon<false>>(x) },
             _ => unsafe { self.dot_with::<Portable>(x) },
@@ -1371,6 +1378,9 @@ mod x86 {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+pub(super) use arm::{k_row, pack_large, pack_small, sdot};
+
 /// NEON, con `sdot` si la CPU la tiene (`DOT`).
 #[cfg(target_arch = "aarch64")]
 mod arm {
@@ -1388,7 +1398,7 @@ mod arm {
     /// no tiene estable su intrínseco.
     #[inline]
     #[target_feature(enable = "neon,dotprod")]
-    unsafe fn sdot(mut sum: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+    pub(in crate::accel) unsafe fn sdot(mut sum: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
         std::arch::asm!(
             "sdot {0:v}.4s, {1:v}.16b, {2:v}.16b",
             inout(vreg) sum, in(vreg) a, in(vreg) b,
@@ -1449,6 +1459,74 @@ mod arm {
         // SAFETY: quien llama da dos bytes.
         let bits = vcombine_u8(vdup_n_u8(*data), vdup_n_u8(*data.add(1)));
         vandq_u8(vtstq_u8(bits, bit), vdupq_n_u8(16))
+    }
+
+    /// [`k_scales`] con NEON.
+    ///
+    /// # Safety
+    /// La CPU debe tener NEON, como todas.
+    #[inline(always)]
+    pub(in crate::accel) unsafe fn k_row<const BITS: usize>(data: &[u8], block: &mut QBlock) {
+        k_scales::<Neon<true>, BITS>(data, block)
+    }
+
+    /// Guarda los 32 pesos de dos filas de ocho en ocho: ocho de la primera, ocho de
+    /// la segunda...
+    #[inline(always)]
+    unsafe fn store_pair(a: (int8x16_t, int8x16_t), b: (int8x16_t, int8x16_t), out: *mut u8) {
+        for (k, (a, b)) in [(a.0, b.0), (a.1, b.1)].into_iter().enumerate() {
+            let (a, b) = (vreinterpretq_u64_s8(a), vreinterpretq_u64_s8(b));
+            // SAFETY: quien llama da 64 bytes.
+            vst1q_u8(out.add(32 * k), vreinterpretq_u8_u64(vzip1q_u64(a, b)));
+            vst1q_u8(out.add(32 * k + 16), vreinterpretq_u8_u64(vzip2q_u64(a, b)));
+        }
+    }
+
+    /// Los pesos de un bloque de 256 de dos filas, entrelazados.
+    ///
+    /// # Safety
+    /// `a` y `b` deben ser bloques enteros de `BITS` bits por peso, y `out`, 512 bytes.
+    #[inline(always)]
+    pub(in crate::accel) unsafe fn pack_large<const BITS: usize>(a: *const u8, b: *const u8, out: *mut u8) {
+        each_group!(S => {
+            let fields = k_fields(BITS, S);
+            let row = |data| (Neon::<true>::weights(fields, data, 0), Neon::<true>::weights(fields, data, 16));
+            store_pair(row(a), row(b), out.add(64 * S));
+        });
+    }
+
+    /// Los pesos de un bloque de 32 de dos filas, entrelazados.
+    ///
+    /// # Safety
+    /// `a` y `b` deben ser bloques enteros, y `out`, 64 bytes.
+    #[inline(always)]
+    pub(in crate::accel) unsafe fn pack_small<const BITS: usize, const MIN: bool>(
+        a: *const u8,
+        b: *const u8,
+        out: *mut u8,
+    ) {
+        store_pair(small::<BITS, MIN>(a), small::<BITS, MIN>(b), out);
+    }
+
+    /// Los pesos de un bloque de 32 (ver [`small_weights`]).
+    #[inline(always)]
+    unsafe fn small<const BITS: usize, const MIN: bool>(data: *const u8) -> (int8x16_t, int8x16_t) {
+        // SAFETY: quien llama da un bloque entero.
+        let data = data.add(if MIN { 4 } else { 2 });
+        if BITS == 8 {
+            return (vld1q_s8(data.cast()), vld1q_s8(data.add(16).cast()));
+        }
+        let packed = vld1q_u8(data.add(if BITS == 5 { 4 } else { 0 }));
+        let (mut low, mut high) = (vandq_u8(packed, vdupq_n_u8(15)), vshrq_n_u8::<4>(packed));
+        if BITS == 5 {
+            // Cada bit, a todos los de su byte.
+            (low, high) = (vorrq_u8(low, spread(data)), vorrq_u8(high, spread(data.add(2))));
+        }
+        let bias = vdupq_n_s8(small_bias::<BITS, MIN>());
+        (
+            vsubq_s8(vreinterpretq_s8_u8(low), bias),
+            vsubq_s8(vreinterpretq_s8_u8(high), bias),
+        )
     }
 
     /// Las sumas de cada uno de los cuatro vectores.
@@ -1608,24 +1686,14 @@ mod arm {
 
         #[inline(always)]
         unsafe fn block<const BITS: usize, const MIN: bool>(data: *const u8, q: *const i8, b: usize) -> int32x4_t {
-            let from = if MIN { 4 } else { 2 };
             // SAFETY: el bloque `b` está en `data`, y sus valores, en `q`.
-            let data = data.add(b * small_bytes::<BITS, MIN>() + from);
+            let (w, v) = small::<BITS, MIN>(data.add(b * small_bytes::<BITS, MIN>()));
             let (x, y) = (vld1q_s8(q.add(32 * b)), vld1q_s8(q.add(32 * b + 16)));
             if BITS == 8 {
-                let (w, v) = (vld1q_s8(data.cast()), vld1q_s8(data.add(16).cast()));
-                return Self::pair::<false>(w, x, v, y);
+                Self::pair::<false>(w, x, v, y)
+            } else {
+                Self::pair::<true>(w, x, v, y)
             }
-            let packed = vld1q_u8(data.add(if BITS == 5 { 4 } else { 0 }));
-            let (mut low, mut high) = (vandq_u8(packed, vdupq_n_u8(15)), vshrq_n_u8::<4>(packed));
-            if BITS == 5 {
-                // Cada bit, a todos los de su byte.
-                (low, high) = (vorrq_u8(low, spread(data)), vorrq_u8(high, spread(data.add(2))));
-            }
-            let bias = vdupq_n_s8(small_bias::<BITS, MIN>());
-            let low = vsubq_s8(vreinterpretq_s8_u8(low), bias);
-            let high = vsubq_s8(vreinterpretq_s8_u8(high), bias);
-            Self::pair::<true>(low, x, high, y)
         }
     }
 }

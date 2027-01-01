@@ -2,8 +2,9 @@
 //! modelo, con cada nivel SIMD que tenga:
 //! `cargo run --release --example accel_bench -- [hilos] [formatos]`.
 //!
-//! `escribir` es un producto con un vector (un token nuevo) y `leer`, con 32
-//! (un trozo del prompt), en miles de millones de pesos por segundo.
+//! `escribir` es un producto con un vector (un token nuevo); `a la vez`, con 4 (varias
+//! conversaciones), y `leer`, con 32 (un trozo del prompt), en miles de millones de
+//! pesos por segundo.
 
 use std::time::{Duration, Instant};
 
@@ -40,7 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect();
     let xs: Vec<&[f64]> = xs.iter().map(Vec::as_slice).collect();
-    println!("| formato | simd | escribir | leer |\n| --- | --- | ---: | ---: |");
+    println!("| formato | simd | escribir | a la vez | leer |\n| --- | --- | ---: | ---: | ---: |");
     for name in names.split(',') {
         let kind = MatrixDtype::from_name(name).ok_or_else(|| format!("formato desconocido: {name}"))?;
         let mut data: Vec<u8> = (0..ROWS * kind.row_bytes(COLS)?).map(|_| random() as u8).collect();
@@ -74,7 +75,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Ok((ROWS * COLS * xs.len()) as f64 / best.as_secs_f64() / 1e9)
             };
-            println!("| {name} | {simd} | {:.1} | {:.1} |", speed(&xs[..1])?, speed(&xs)?);
+            println!(
+                "| {name} | {simd} | {:.1} | {:.1} | {:.1} |",
+                speed(&xs[..1])?,
+                speed(&xs[..4])?,
+                speed(&xs)?
+            );
         }
     }
     println!("\n{threads} hilos; miles de millones de pesos por segundo");
