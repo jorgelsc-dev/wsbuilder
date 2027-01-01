@@ -583,11 +583,17 @@ install_llm(&mut app, Some(almacen.into()), LlmRoutes::default())?;  // /api/llm
   cualquier número de hilos y en cualquier CPU. Hay núcleos para x86-64
   (AVX-512 VNNI, AVX2 y SSE4.1), para ARM de 64 bits (NEON y `dotprod`) y otro
   en Rust para las demás; `examples/accel_bench.rs` los compara en tu equipo sin
-  ningún modelo. El modo `fast` (int8, como llama.cpp; `GraphModelOptions { fast: Some(true), .. }` o
-  `WSBUILDER_ACCEL_FAST=1`) es opcional: aproxima los productos, guarda la
-  caché KV en `f16` y es entre cuatro y cinco veces más rápido y gasta menos CPU
-  (`examples/llm_bench.rs` lo mide). Por defecto se usa un hilo por núcleo
+  ningún modelo. No hay modos que elegir: los cuantizados se multiplican siempre en
+  int8, con más bits donde la entrada tiene valores atípicos, los demás en `f32`, y
+  la caché KV va en `f16`. `examples/llm_bench.rs` mide la velocidad con un modelo, y
+  `examples/llm_check.rs`, cuánto se aparta del núcleo `reference`, que hace las
+  cuentas exactas y solo sirve para comprobar. Por defecto se usa un hilo por núcleo
   físico, sin contar los pequeños si los hay de dos tamaños; con `AccelOptions::threads` se piden otros.
+- **Varias conversaciones** (`graph.rs`): un `GraphModel` recuerda las últimas, así
+  que en cada turno solo lee lo nuevo, y las que escriben a la vez desde varios hilos
+  se calculan en un mismo lote. El texto es el mismo que por separado. Lo recordado
+  ocupa como mucho lo que una conversación de `max_context` tokens y se suelta con
+  `close`.
 - **Prompts largos y calor** (`graph.rs`): `GraphStream::read_prompt` sigue la
   lectura del prompt y puede cancelarla; `GraphModel::save_cache` y
   `load_cache` guardan en un fichero lo ya leído. Al escribir, los tokens que

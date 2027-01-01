@@ -81,7 +81,7 @@ jobs:
             echo
             lscpu | grep -E 'Model name|^CPU\(s\)' | sed 's/^/- /'
             echo
-            cargo run --release --example accel_bench -- fast 4
+            cargo run --release --example accel_bench -- 4
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
   msrv:

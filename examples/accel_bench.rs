@@ -51,7 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // El exponente, como el de los pesos de un modelo: de 0,004 a 0,5.
             let size = kind.row_bytes(1)?;
             for value in data.chunks_exact_mut(size) {
-                value[size - 1] = value[size - 1] & 0x80 | 0x3c - (value[0] & 1);
+                value[size - 1] = value[size - 1] & 0x80 | (0x3c - (value[0] & 1));
             }
         }
         let matrix = Matrix::from_bytes(ROWS, COLS, name, data)?;
