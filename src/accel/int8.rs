@@ -1,0 +1,1218 @@
+//! El modo rápido: la entrada en int8 y los productos como sumas enteras por
+//! bloques de ggml.
+//!
+//! Cada formato dice en un solo sitio dónde están sus pesos ([`k_fields`] los de
+//! 256 por bloque, [`small_weights`] los de 32). [`Row::dot`] multiplica una fila
+//! leyendo los pesos empaquetados, sin escribirlos antes en memoria, y es la
+//! misma función para todas las CPU: cada una solo aporta las sumas enteras de
+//! un bloque ([`Int8`]). Como son enteras y las de coma flotante tienen un orden
+//! fijo (el bloque `b` va a la suma parcial `b & 3`), el nivel no cambia los bits.
+//!
+//! Con AVX2 o más y varios vectores, los productos van por [`super::panel`].
+
+use super::{half_to_f32, read_u16, MatrixDtype, Simd};
+
+// ------------------------------------------------------------ entrada
+
+/// Un vector de entrada en int8: valores, escala por bloque y suma de cada 16.
+#[derive(Default)]
+pub(super) struct Q8Activations {
+    pub(super) q: Vec<i8>,
+    pub(super) d: Vec<f64>,
+    pub(super) bsum: Vec<i16>,
+}
+
+impl Q8Activations {
+    pub(super) fn new(simd: Simd, x: &[f64], block: usize) -> Q8Activations {
+        let mut act = Q8Activations {
+            q: vec![0; x.len()],
+            d: vec![0.0; x.len() / block],
+            bsum: vec![0; x.len() / 16],
+        };
+        #[cfg(target_arch = "x86_64")]
+        if simd >= Simd::Avx2 {
+            // SAFETY: la CPU tiene AVX2 (comprobado al crear el backend).
+            unsafe { quantize_avx2(x, block, &mut act) };
+            return act;
+        }
+        let _ = simd;
+        quantize(x, block, &mut act);
+        act
+    }
+}
+
+/// [`quantize`] compilado con AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn quantize_avx2(x: &[f64], block: usize, act: &mut Q8Activations) {
+    quantize(x, block, act)
+}
+
+/// Cada valor pasa a `x / máximo * 127`, redondeado al entero más cercano (los
+/// empates, lejos del cero). Un bloque con algún `NaN` o infinito da `NaN`.
+/// Sin saltos dentro de cada 16 valores: el compilador lo vectoriza.
+#[inline(always)]
+fn quantize(x: &[f64], block: usize, act: &mut Q8Activations) {
+    assert!(block % 16 == 0);
+    let blocks = x.chunks_exact(block).zip(act.q.chunks_exact_mut(block));
+    let sums = act.bsum.chunks_exact_mut(block / 16);
+    for (((xs, qs), sums), d) in blocks.zip(sums).zip(&mut act.d) {
+        // `0 * v` solo es cero si `v` es finito.
+        let (mut peaks, mut bad) = ([0.0f64; 8], [0.0f64; 8]);
+        for xs in xs.chunks_exact(8) {
+            for ((peak, bad), v) in peaks.iter_mut().zip(&mut bad).zip(xs) {
+                let size = v.abs();
+                *peak = if size > *peak { size } else { *peak };
+                *bad += v * 0.0;
+            }
+        }
+        let peak = peaks.iter().copied().fold(0.0, f64::max);
+        let finite = bad.iter().sum::<f64>() == 0.0;
+        *d = if finite { peak / 127.0 } else { f64::NAN };
+        if !finite || peak == 0.0 {
+            continue;
+        }
+        for ((xs, qs), sum) in xs.chunks_exact(16).zip(qs.chunks_exact_mut(16)).zip(sums) {
+            let mut values = [0i32; 16];
+            for (slot, v) in values.iter_mut().zip(xs) {
+                let v = v / peak * 127.0;
+                // SAFETY: `|v| <= 127,5`: cabe en un `i32`.
+                *slot = unsafe { (v + 0.5f64.copysign(v)).to_int_unchecked::<i32>() };
+            }
+            for (slot, v) in qs.iter_mut().zip(values) {
+                *slot = v as i8;
+            }
+            *sum = values.iter().sum::<i32>() as i16;
+        }
+    }
+}
+
+// ------------------------------------------------------------ bloques de 256
+
+/// Las escalas de un bloque de 256: las de cada 16 pesos, en `sc`, y sus
+/// mínimos, en `mn`; `d` y `m`, las del bloque, en `f16`. Con `fold`, `m` es
+/// igual a `d`.
+#[derive(Clone, Copy, Default)]
+pub(super) struct QBlock {
+    pub(super) d: u16,
+    pub(super) m: u16,
+    pub(super) fold: bool,
+    pub(super) sc: [i16; 16],
+    pub(super) mn: [i16; 16],
+}
+
+#[inline(always)]
+fn half_at(data: &[u8], at: usize) -> f32 {
+    half_to_f32(read_u16(data, at))
+}
+
+#[inline(always)]
+fn read_u32(data: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]])
+}
+
+#[inline(always)]
+fn read_u64(data: &[u8], at: usize) -> u64 {
+    read_u32(data, at) as u64 | (read_u32(data, at + 4) as u64) << 32
+}
+
+/// Las escalas de un bloque de 256 con `BITS` bits por peso. Separa los campos
+/// de ocho en ocho bytes, y el paso a 16 bits es de cada CPU: enseguida se van a
+/// leer, y solo adelanta las escrituras enteras.
+///
+/// # Safety
+/// La CPU debe tener las instrucciones de `I`.
+#[inline(always)]
+unsafe fn k_scales<I: Int8, const BITS: usize>(data: &[u8], p: &mut QBlock) {
+    /// El mismo byte, ocho veces.
+    const fn all(byte: u8) -> u64 {
+        0x0101_0101_0101_0101 * byte as u64
+    }
+    (p.d, p.m, p.fold) = match BITS {
+        2 => (read_u16(data, 80), read_u16(data, 82), false),
+        3 => (read_u16(data, 108), read_u16(data, 108), true),
+        4 | 5 => (read_u16(data, 0), read_u16(data, 2), false),
+        _ => (read_u16(data, 208), read_u16(data, 208), true),
+    };
+    match BITS {
+        2 => {
+            // Cuatro bits para la escala y cuatro para el mínimo.
+            let (a, b) = (read_u64(data, 0), read_u64(data, 8));
+            I::widen::<0>([a & all(15), b & all(15)], &mut p.sc);
+            I::widen::<0>([(a >> 4) & all(15), (b >> 4) & all(15)], &mut p.mn);
+        }
+        3 => {
+            // Seis bits: cuatro en ocho bytes, de dos en dos, y los altos, en
+            // otros cuatro, de cuatro en cuatro. Valen de -32 a 31.
+            let (low, high) = (read_u64(data, 96), read_u32(data, 104));
+            let high =
+                |at: u32| ((high >> at) & 0x0303_0303) as u64 | (((high >> (at + 2)) & 0x0303_0303) as u64) << 32;
+            let first = (low & all(15)) | high(0) << 4;
+            let second = ((low >> 4) & all(15)) | high(4) << 4;
+            // Restar 32 a seis bits es invertir el sexto y extender el signo.
+            let signed = |v: u64| {
+                let v = v ^ all(32);
+                v | (v & all(32)) * 6
+            };
+            let scales = [signed(first), signed(second)];
+            I::widen::<0>(scales, &mut p.sc);
+            I::widen::<2>(scales, &mut p.mn);
+        }
+        4 | 5 => {
+            // Ocho escalas y ocho mínimos de seis bits, cada uno para 32 pesos.
+            let (a, b, c) = (read_u32(data, 4), read_u32(data, 8), read_u32(data, 12));
+            let join = |low: u32, nibbles: u32| {
+                let high = (nibbles & 0x0f0f_0f0f) | ((low >> 6) & 0x0303_0303) << 4;
+                (low & 0x3f3f_3f3f) as u64 | (high as u64) << 32
+            };
+            I::twice(join(a, c), &mut p.sc);
+            I::twice(join(b, c >> 4), &mut p.mn);
+        }
+        _ => {
+            let scales = [read_u64(data, 192), read_u64(data, 200)];
+            I::widen::<0>(scales, &mut p.sc);
+            I::widen::<5>(scales, &mut p.mn);
+        }
+    }
+}
+
+/// Dónde están 32 pesos seguidos de un bloque de 256. El peso `k` es
+/// `(data[low.at + k] >> low.shift) & low.mask`, más
+/// `((data[high.at + k] >> high.shift) & high.mask) << high.left`.
+#[derive(Clone, Copy)]
+struct Field {
+    at: usize,
+    shift: u32,
+    mask: u8,
+    left: u32,
+}
+
+/// Las dos partes de los pesos `32 * s..32 * (s + 1)` de un bloque de 256 con
+/// `bits` bits por peso: el número de Q2_K a Q6_K.
+#[inline(always)]
+const fn k_fields(bits: usize, s: usize) -> (Field, Field) {
+    const fn field(at: usize, shift: usize, mask: u8, left: u32) -> Field {
+        let shift = shift as u32;
+        Field { at, shift, mask, left }
+    }
+    let none = field(0, 0, 0, 0);
+    let (half, part) = (s / 4, s % 4);
+    match bits {
+        2 => (field(16 + 32 * half, 2 * part, 3, 0), none),
+        3 => (field(32 + 32 * half, 2 * part, 3, 0), field(0, s, 1, 2)),
+        4 => (field(16 + 32 * (s / 2), 4 * (s % 2), 15, 0), none),
+        5 => (field(48 + 32 * (s / 2), 4 * (s % 2), 15, 0), field(16, s, 1, 4)),
+        _ => (
+            field(64 * half + 32 * (part % 2), 4 * (part / 2), 15, 0),
+            field(128 + 32 * half, 2 * part, 3, 4),
+        ),
+    }
+}
+
+/// `true` si cada escala vale para 32 pesos seguidos y no para 16.
+const fn wide(bits: usize) -> bool {
+    bits == 4 || bits == 5
+}
+
+/// Ejecuta `$body` ocho veces con la constante `$s` de 0 a 7. Con los
+/// desplazamientos de [`k_fields`] constantes, el compilador vectoriza.
+macro_rules! each_group {
+    ($s:ident => $body:block) => {
+        each_group!(@ $s $body 0 1 2 3 4 5 6 7)
+    };
+    (@ $s:ident $body:block $($value:literal)*) => {
+        $({
+            const $s: usize = $value;
+            $body
+        })*
+    };
+}
+
+/// Los 32 pesos de un [`k_fields`], en un byte cada uno.
+#[inline(always)]
+fn k_group((low, high): (Field, Field), data: &[u8], out: &mut [u8; 32]) {
+    let (lows, highs) = (&data[low.at..low.at + 32], &data[high.at..high.at + 32]);
+    for ((slot, &a), &b) in out.iter_mut().zip(lows).zip(highs) {
+        *slot = ((a >> low.shift) & low.mask) | (((b >> high.shift) & high.mask) << high.left);
+    }
+}
+
+#[inline(always)]
+fn k_quants<const BITS: usize>(data: &[u8], w: &mut [u8]) {
+    each_group!(S => {
+        let out: &mut [u8] = &mut w[32 * S..32 * S + 32];
+        k_group(k_fields(BITS, S), data, out.try_into().unwrap());
+    });
+}
+
+/// Los pesos de una fila de bloques de 256, en un byte cada uno, y sus escalas.
+///
+/// # Safety
+/// La CPU debe tener las instrucciones de `I`.
+#[inline(always)]
+unsafe fn unpack_k_body<I: Int8>(dtype: MatrixDtype, row: &[u8], blocks: &mut [QBlock], w: &mut [u8]) {
+    #[inline(always)]
+    unsafe fn all<I: Int8, const BITS: usize>(row: &[u8], bytes: usize, blocks: &mut [QBlock], w: &mut [u8]) {
+        for ((data, block), out) in row.chunks_exact(bytes).zip(blocks).zip(w.chunks_exact_mut(256)) {
+            prefetch(data);
+            k_scales::<I, BITS>(data, block);
+            k_quants::<BITS>(data, out);
+        }
+    }
+    let bytes = dtype.block().1;
+    match dtype {
+        MatrixDtype::Q2_K => all::<I, 2>(row, bytes, blocks, w),
+        MatrixDtype::Q3_K => all::<I, 3>(row, bytes, blocks, w),
+        MatrixDtype::Q4_K => all::<I, 4>(row, bytes, blocks, w),
+        MatrixDtype::Q5_K => all::<I, 5>(row, bytes, blocks, w),
+        _ => all::<I, 6>(row, bytes, blocks, w),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn unpack_k_avx2(dtype: MatrixDtype, row: &[u8], blocks: &mut [QBlock], w: &mut [u8]) {
+    unpack_k_body::<x86::Avx2>(dtype, row, blocks, w)
+}
+
+/// [`unpack_k_body`] con la mejor versión para la CPU.
+pub(super) fn unpack_k(simd: Simd, dtype: MatrixDtype, row: &[u8], blocks: &mut [QBlock], w: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if simd >= Simd::Avx2 {
+        // SAFETY: la CPU tiene AVX2 (comprobado al crear el backend).
+        return unsafe { unpack_k_avx2(dtype, row, blocks, w) };
+    }
+    let _ = simd;
+    // SAFETY: no pide ninguna instrucción.
+    unsafe { unpack_k_body::<Portable>(dtype, row, blocks, w) }
+}
+
+// ------------------------------------------------------------ bloques de 32
+
+/// Los pesos de un bloque de 32, con signo. `MIN`: el bloque lleva también un
+/// mínimo (Q4_1 y Q5_1) y los pesos no son negativos.
+#[inline(always)]
+fn small_weights<const BITS: usize, const MIN: bool>(data: &[u8], out: &mut [u8; 32]) {
+    let data = &data[if MIN { 4 } else { 2 }..];
+    if BITS == 8 {
+        return out.copy_from_slice(&data[..32]);
+    }
+    let bias = small_bias::<BITS, MIN>() as u8;
+    let (low, high) = out.split_at_mut(16);
+    for ((low, high), &byte) in low
+        .iter_mut()
+        .zip(high)
+        .zip(&data[if BITS == 5 { 4 } else { 0 }..][..16])
+    {
+        *low = (byte & 0x0f).wrapping_sub(bias);
+        *high = (byte >> 4).wrapping_sub(bias);
+    }
+    if BITS == 5 {
+        for (k, slot) in out.iter_mut().enumerate() {
+            *slot = slot.wrapping_add(((data[k / 8] >> (k % 8)) & 1) << 4);
+        }
+    }
+}
+
+/// Lo que se resta a los pesos sin signo de un bloque de 32.
+const fn small_bias<const BITS: usize, const MIN: bool>() -> i8 {
+    match (BITS, MIN) {
+        (4, false) => 8,
+        (5, false) => 16,
+        _ => 0,
+    }
+}
+
+#[inline(always)]
+fn unpack_small_body(dtype: MatrixDtype, row: &[u8], w: &mut [u8]) {
+    #[inline(always)]
+    fn blocks<const BITS: usize, const MIN: bool>(row: &[u8], bytes: usize, w: &mut [u8]) {
+        for (data, out) in row.chunks_exact(bytes).zip(w.chunks_exact_mut(32)) {
+            small_weights::<BITS, MIN>(data, out.try_into().unwrap());
+        }
+    }
+    let bytes = dtype.block().1;
+    match dtype {
+        MatrixDtype::Q4_0 => blocks::<4, false>(row, bytes, w),
+        MatrixDtype::Q4_1 => blocks::<4, true>(row, bytes, w),
+        MatrixDtype::Q5_0 => blocks::<5, false>(row, bytes, w),
+        MatrixDtype::Q5_1 => blocks::<5, true>(row, bytes, w),
+        _ => blocks::<8, false>(row, bytes, w),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn unpack_small_avx2(dtype: MatrixDtype, row: &[u8], w: &mut [u8]) {
+    unpack_small_body(dtype, row, w)
+}
+
+/// Los pesos de una fila de bloques de 32, con signo y en un byte cada uno.
+pub(super) fn unpack_small(simd: Simd, dtype: MatrixDtype, row: &[u8], w: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if simd >= Simd::Avx2 {
+        // SAFETY: la CPU tiene AVX2 (comprobado al crear el backend).
+        return unsafe { unpack_small_avx2(dtype, row, w) };
+    }
+    let _ = simd;
+    unpack_small_body(dtype, row, w)
+}
+
+// ------------------------------------------------------------ una fila
+
+/// Bytes que se piden a la memoria antes de necesitarlos: unas dos veces lo que
+/// llega mientras tarda una lectura.
+const PREFETCH_BYTES: usize = 4096;
+
+/// Pide los bytes que van [`PREFETCH_BYTES`] después de `data`. Los pesos no
+/// caben en la caché y la precarga de la CPU se para en cada página de 4 KiB.
+/// Hay que llamarla poco a poco: la CPU solo atiende unas diez a la vez.
+#[inline(always)]
+pub(super) fn prefetch(data: &[u8]) {
+    for at in (0..data.len()).step_by(64) {
+        let _ahead = data.as_ptr().wrapping_add(PREFETCH_BYTES + at);
+        // SAFETY: una precarga no lee ni falla con ninguna dirección.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            use std::arch::x86_64::*;
+            _mm_prefetch::<_MM_HINT_T0>(_ahead.cast());
+        }
+        // SAFETY: lo mismo.
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            std::arch::asm!("prfm pldl1keep, [{}]", in(reg) _ahead, options(nostack, readonly, preserves_flags));
+        }
+    }
+}
+
+/// Las sumas enteras de los productos en una CPU.
+trait Int8 {
+    /// Un registro de sumas parciales de 32 bits.
+    type Sums: Copy;
+
+    /// # Safety
+    /// La CPU debe tener las instrucciones del nivel.
+    unsafe fn zero() -> Self::Sums;
+
+    /// Sumas parciales de `escala * peso * q` de un bloque de 256 con `BITS` bits
+    /// por peso (ver [`k_fields`]); `scales[j]` vale para los 16 pesos `j`.
+    ///
+    /// # Safety
+    /// La CPU debe tener las instrucciones del nivel, `data` el bloque entero y
+    /// `q`, 256 valores.
+    unsafe fn large<const BITS: usize>(data: *const u8, q: *const i8, scales: &[i16; 16]) -> Self::Sums;
+
+    /// Sumas parciales de `mínimo * suma` de un bloque de 256.
+    ///
+    /// # Safety
+    /// La CPU debe tener las instrucciones del nivel.
+    unsafe fn minimums(mn: &[i16; 16], sums: &[i16; 16]) -> Self::Sums;
+
+    /// La suma de cada registro.
+    ///
+    /// # Safety
+    /// La CPU debe tener las instrucciones del nivel.
+    unsafe fn totals(sums: [Self::Sums; RUN]) -> [i32; RUN];
+
+    /// [`half_to_f32`] de cada valor.
+    ///
+    /// # Safety
+    /// La CPU debe tener las instrucciones del nivel.
+    #[inline(always)]
+    unsafe fn halves(bits: [u16; RUN]) -> [f32; RUN] {
+        let mut out = [0.0; RUN];
+        for (slot, bits) in out.iter_mut().zip(bits) {
+            *slot = half_to_f32(bits);
+        }
+        out
+    }
+
+    /// Cada byte (con signo) de `bytes`, por `2^LEFT`.
+    ///
+    /// # Safety
+    /// La CPU debe tener las instrucciones del nivel.
+    unsafe fn widen<const LEFT: i32>(bytes: [u64; 2], out: &mut [i16; 16]);
+
+    /// Cada byte (sin signo) de `bytes`, dos veces.
+    ///
+    /// # Safety
+    /// La CPU debe tener las instrucciones del nivel.
+    unsafe fn twice(bytes: u64, out: &mut [i16; 16]);
+
+    /// La suma de `peso * q` de cada uno de [`RUN`] bloques de 32 seguidos (ver
+    /// [`small_weights`]), y `sums`, la de cada 16 valores de `q`.
+    ///
+    /// # Safety
+    /// La CPU debe tener las instrucciones del nivel, `data` los cuatro bloques
+    /// enteros, `q`, 128 valores y `sums`, ocho.
+    unsafe fn small<const BITS: usize, const MIN: bool>(data: *const u8, q: *const i8, sums: *const i16) -> [i32; RUN];
+}
+
+/// Bloques de 32 que se suman juntos: cada uno va a una suma parcial.
+const RUN: usize = 4;
+
+/// Bytes de un bloque de 32.
+const fn small_bytes<const BITS: usize, const MIN: bool>() -> usize {
+    4 * BITS + if MIN { 4 } else { 2 }
+}
+
+/// Una fila de una matriz.
+pub(super) struct Row<'a> {
+    pub(super) dtype: MatrixDtype,
+    pub(super) data: &'a [u8],
+}
+
+impl Row<'_> {
+    /// El producto de la fila por `x`. `simd` debe ser un nivel de esta CPU.
+    pub(super) fn dot(&self, simd: Simd, x: &Q8Activations) -> f64 {
+        // SAFETY: cada nivel se comprueba al crear el backend.
+        match simd {
+            #[cfg(target_arch = "x86_64")]
+            Simd::Avx2 | Simd::Avx512 => unsafe { x86::dot_avx2(self, x) },
+            #[cfg(target_arch = "x86_64")]
+            Simd::Sse4 => unsafe { x86::dot_sse4(self, x) },
+            #[cfg(target_arch = "aarch64")]
+            Simd::Dotprod => unsafe { arm::dot_dotprod(self, x) },
+            #[cfg(target_arch = "aarch64")]
+            Simd::Neon => unsafe { self.dot_with::<arm::Neon<false>>(x) },
+            _ => unsafe { self.dot_with::<Portable>(x) },
+        }
+    }
+
+    /// # Safety
+    /// La CPU debe tener las instrucciones de `I`.
+    #[inline(always)]
+    unsafe fn dot_with<I: Int8>(&self, x: &Q8Activations) -> f64 {
+        match self.dtype {
+            MatrixDtype::Q2_K => self.large::<I, 2>(x),
+            MatrixDtype::Q3_K => self.large::<I, 3>(x),
+            MatrixDtype::Q4_K => self.large::<I, 4>(x),
+            MatrixDtype::Q5_K => self.large::<I, 5>(x),
+            MatrixDtype::Q6_K => self.large::<I, 6>(x),
+            MatrixDtype::Q4_0 => self.small::<I, 4, false>(x),
+            MatrixDtype::Q4_1 => self.small::<I, 4, true>(x),
+            MatrixDtype::Q5_0 => self.small::<I, 5, false>(x),
+            MatrixDtype::Q5_1 => self.small::<I, 5, true>(x),
+            _ => self.small::<I, 8, false>(x),
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn large<I: Int8, const BITS: usize>(&self, x: &Q8Activations) -> f64 {
+        let (count, bytes) = (x.d.len(), self.dtype.block().1);
+        assert!(self.data.len() == count * bytes);
+        assert!(x.q.len() == 256 * count && x.bsum.len() == 16 * count);
+        let mut acc = [0.0f64; RUN];
+        let mut scales = QBlock::default();
+        for first in (0..count).step_by(RUN) {
+            let run = first..count.min(first + RUN);
+            let (mut d, mut m, mut dx) = ([0u16; RUN], [0u16; RUN], [0.0f64; RUN]);
+            dx[..run.len()].copy_from_slice(&x.d[run.clone()]);
+            let mut fold = false;
+            // Los bloques que faltan suman ceros.
+            let (mut products, mut minimums) = ([I::zero(); RUN], [I::zero(); RUN]);
+            for (k, b) in run.enumerate() {
+                let data = &self.data[b * bytes..(b + 1) * bytes];
+                prefetch(data);
+                k_scales::<I, BITS>(data, &mut scales);
+                // SAFETY: `data` es un bloque entero y `q` tiene 256 valores por bloque.
+                products[k] = I::large::<BITS>(data.as_ptr(), x.q.as_ptr().add(256 * b), &scales.sc);
+                minimums[k] = I::minimums(&scales.mn, x.bsum[16 * b..16 * b + 16].try_into().unwrap());
+                (d[k], m[k], fold) = (scales.d, scales.m, scales.fold);
+            }
+            let (products, minimums) = (I::totals(products), I::totals(minimums));
+            let (d, m) = (I::halves(d), I::halves(m));
+            if fold {
+                for k in 0..RUN {
+                    acc[k] += (d[k] as f64 * dx[k]) * (products[k] - minimums[k]) as f64;
+                }
+            } else {
+                for k in 0..RUN {
+                    let (d, m) = (d[k] as f64 * dx[k], m[k] as f64 * dx[k]);
+                    acc[k] += d * products[k] as f64 - m * minimums[k] as f64;
+                }
+            }
+        }
+        (acc[0] + acc[1]) + (acc[2] + acc[3])
+    }
+
+    #[inline(always)]
+    unsafe fn small<I: Int8, const BITS: usize, const MIN: bool>(&self, x: &Q8Activations) -> f64 {
+        let (count, bytes) = (x.d.len(), small_bytes::<BITS, MIN>());
+        assert!(self.data.len() == count * bytes && x.q.len() == 32 * count && x.bsum.len() == 2 * count);
+        let (mut acc, mut mins) = ([0.0f64; RUN], 0.0f64);
+        let full = count / RUN * RUN;
+        for b in (0..full).step_by(RUN) {
+            let data = &self.data[b * bytes..(b + RUN) * bytes];
+            prefetch(data);
+            let values = (
+                &x.q[32 * b..32 * (b + RUN)],
+                &x.bsum[2 * b..2 * (b + RUN)],
+                &x.d[b..b + RUN],
+            );
+            add_run::<I, BITS, MIN>(data, values, &mut acc, &mut mins);
+        }
+        if full < count {
+            // Los últimos, con bloques de ceros detrás: no suman nada.
+            let (mut data, mut q) = ([0u8; RUN * 36], [0i8; RUN * 32]);
+            let (mut sums, mut dx) = ([0i16; RUN * 2], [0.0f64; RUN]);
+            data[..(count - full) * bytes].copy_from_slice(&self.data[full * bytes..]);
+            q[..(count - full) * 32].copy_from_slice(&x.q[32 * full..]);
+            sums[..(count - full) * 2].copy_from_slice(&x.bsum[2 * full..]);
+            dx[..count - full].copy_from_slice(&x.d[full..]);
+            add_run::<I, BITS, MIN>(&data[..RUN * bytes], (&q, &sums, &dx), &mut acc, &mut mins);
+        }
+        mins + ((acc[0] + acc[1]) + (acc[2] + acc[3]))
+    }
+}
+
+/// Suma [`RUN`] bloques de 32: cada uno, a su suma parcial de `acc`, y sus
+/// mínimos, a `mins`. `values` son los de la entrada, sus sumas y sus escalas.
+///
+/// # Safety
+/// La CPU debe tener las instrucciones de `I`.
+#[inline(always)]
+unsafe fn add_run<I: Int8, const BITS: usize, const MIN: bool>(
+    data: &[u8],
+    (q, sums, dx): (&[i8], &[i16], &[f64]),
+    acc: &mut [f64; RUN],
+    mins: &mut f64,
+) {
+    let bytes = small_bytes::<BITS, MIN>();
+    assert!(data.len() == RUN * bytes && q.len() == 32 * RUN && sums.len() == 2 * RUN && dx.len() == RUN);
+    // SAFETY: las longitudes se comprueban arriba.
+    let isum = I::small::<BITS, MIN>(data.as_ptr(), q.as_ptr(), sums.as_ptr());
+    let mut d = [0u16; RUN];
+    for (k, d) in d.iter_mut().enumerate() {
+        *d = read_u16(data, k * bytes);
+    }
+    let d = I::halves(d);
+    for k in 0..RUN {
+        acc[k] += (d[k] as f64 * dx[k]) * isum[k] as f64;
+    }
+    if MIN {
+        for (k, data) in data.chunks_exact(bytes).enumerate() {
+            let sum = sums[2 * k] as i32 + sums[2 * k + 1] as i32;
+            *mins += (half_at(data, 2) as f64 * dx[k]) * sum as f64;
+        }
+    }
+}
+
+/// Las sumas en Rust, para cualquier CPU.
+struct Portable;
+
+/// La suma de `w * q` de cada mitad. Cada producto cabe en 16 bits, y con tamaños
+/// fijos el compilador lo vectoriza.
+#[inline(always)]
+fn products(w: &[u8; 32], q: &[i8; 32]) -> [i32; 2] {
+    let mut all = [0i16; 32];
+    for ((slot, &w), &q) in all.iter_mut().zip(w).zip(q) {
+        *slot = w as i8 as i16 * q as i16;
+    }
+    let (low, high) = all.split_at(16);
+    let sum = |half: &[i16]| half.iter().map(|&v| v as i32).sum::<i32>();
+    [sum(low), sum(high)]
+}
+
+impl Int8 for Portable {
+    type Sums = i32;
+
+    #[inline(always)]
+    unsafe fn zero() -> i32 {
+        0
+    }
+
+    #[inline(always)]
+    unsafe fn minimums(mn: &[i16; 16], sums: &[i16; 16]) -> i32 {
+        mn.iter().zip(sums).map(|(&m, &s)| m as i32 * s as i32).sum()
+    }
+
+    #[inline(always)]
+    unsafe fn totals(sums: [i32; RUN]) -> [i32; RUN] {
+        sums
+    }
+
+    #[inline(always)]
+    unsafe fn widen<const LEFT: i32>(bytes: [u64; 2], out: &mut [i16; 16]) {
+        let bytes = (bytes[0] as u128 | (bytes[1] as u128) << 64).to_le_bytes();
+        *out = bytes.map(|v| (v as i8 as i16) << LEFT);
+    }
+
+    #[inline(always)]
+    unsafe fn twice(bytes: u64, out: &mut [i16; 16]) {
+        let bytes = bytes.to_le_bytes();
+        *out = std::array::from_fn(|k| bytes[k / 2] as i16);
+    }
+
+    #[inline(always)]
+    unsafe fn large<const BITS: usize>(data: *const u8, q: *const i8, scales: &[i16; 16]) -> i32 {
+        // SAFETY: quien llama da un bloque entero.
+        let data = std::slice::from_raw_parts(data, [0, 0, 84, 110, 144, 176, 210][BITS]);
+        let (mut total, mut w) = (0, [0u8; 32]);
+        each_group!(S => {
+            k_group(k_fields(BITS, S), data, &mut w);
+            // SAFETY: `q` tiene 256 valores.
+            let q = &*q.add(32 * S).cast::<[i8; 32]>();
+            let [low, high] = products(&w, q);
+            total += scales[2 * S] as i32 * low + scales[2 * S + 1] as i32 * high;
+        });
+        total
+    }
+
+    #[inline(always)]
+    unsafe fn small<const BITS: usize, const MIN: bool>(data: *const u8, q: *const i8, _: *const i16) -> [i32; RUN] {
+        let bytes = small_bytes::<BITS, MIN>();
+        let mut out = [0; RUN];
+        for (b, slot) in out.iter_mut().enumerate() {
+            // SAFETY: quien llama da `RUN` bloques enteros y 32 valores de cada uno.
+            let data = std::slice::from_raw_parts(data.add(b * bytes), bytes);
+            let q = &*q.add(32 * b).cast::<[i8; 32]>();
+            let mut w = [0u8; 32];
+            small_weights::<BITS, MIN>(data, &mut w);
+            let [low, high] = products(&w, q);
+            *slot = low + high;
+        }
+        out
+    }
+}
+
+/// AVX2 y SSE4.1.
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use super::*;
+    use std::arch::x86_64::*;
+
+    /// # Safety
+    /// La CPU debe tener AVX2 y F16C.
+    #[target_feature(enable = "avx2,f16c")]
+    pub(super) unsafe fn dot_avx2(row: &Row<'_>, x: &Q8Activations) -> f64 {
+        row.dot_with::<Avx2>(x)
+    }
+
+    /// # Safety
+    /// La CPU debe tener SSSE3 y SSE4.1.
+    #[target_feature(enable = "ssse3,sse4.1")]
+    pub(super) unsafe fn dot_sse4(row: &Row<'_>, x: &Q8Activations) -> f64 {
+        row.dot_with::<Sse4>(x)
+    }
+
+    /// Un registro de 128 o 256 bits con las operaciones que hacen falta.
+    macro_rules! weights {
+        ($load:ident, $set8:ident, $and:ident, $or:ident, $srl:ident, $sll:ident, $vector:ty) => {
+            /// Los pesos de un [`k_fields`], desde el peso `skip`.
+            #[inline(always)]
+            unsafe fn weights((low, high): (Field, Field), data: *const u8, skip: usize) -> $vector {
+                // SAFETY: los dos tramos de 32 bytes están en el bloque.
+                let value = $srl(
+                    $load(data.add(low.at + skip).cast()),
+                    _mm_cvtsi32_si128(low.shift as i32),
+                );
+                let value = $and(value, $set8(low.mask as i8));
+                if high.mask == 0 {
+                    return value;
+                }
+                let bits = $load(data.add(high.at + skip).cast());
+                let bits = if high.shift > high.left {
+                    $srl(bits, _mm_cvtsi32_si128((high.shift - high.left) as i32))
+                } else {
+                    $sll(bits, _mm_cvtsi32_si128((high.left - high.shift) as i32))
+                };
+                $or(value, $and(bits, $set8((high.mask << high.left) as i8)))
+            }
+        };
+    }
+
+    pub(super) struct Avx2;
+
+    impl Avx2 {
+        weights!(
+            _mm256_loadu_si256,
+            _mm256_set1_epi8,
+            _mm256_and_si256,
+            _mm256_or_si256,
+            _mm256_srl_epi16,
+            _mm256_sll_epi16,
+            __m256i
+        );
+
+        /// Sumas parciales de los productos del bloque `b` de 32.
+        #[inline(always)]
+        unsafe fn sum<const BITS: usize, const MIN: bool>(data: *const u8, q: *const i8, b: usize) -> __m256i {
+            let (ones, from) = (_mm256_set1_epi16(1), if MIN { 4 } else { 2 });
+            // SAFETY: el bloque `b` está en `data`, y sus valores, en `q`.
+            let data = data.add(b * small_bytes::<BITS, MIN>() + from);
+            let x = _mm256_loadu_si256(q.add(32 * b).cast());
+            if BITS == 8 {
+                let w = _mm256_loadu_si256(data.cast());
+                let pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(x, w));
+                return _mm256_madd_epi16(pairs, ones);
+            }
+            let packed = _mm_loadu_si128(data.add(if BITS == 5 { 4 } else { 0 }).cast());
+            let w = _mm256_set_m128i(_mm_srli_epi16::<4>(packed), packed);
+            let mut w = _mm256_and_si256(w, _mm256_set1_epi8(15));
+            if BITS == 5 {
+                // Cada bit, a todos los de su byte.
+                let bits = _mm256_set1_epi32(data.cast::<i32>().read_unaligned());
+                let bytes = _mm256_set_epi64x(0x0303_0303_0303_0303, 0x0202_0202_0202_0202, 0x0101_0101_0101_0101, 0);
+                let bit = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+                let bits = _mm256_and_si256(_mm256_shuffle_epi8(bits, bytes), bit);
+                let bits = _mm256_and_si256(_mm256_cmpeq_epi8(bits, bit), _mm256_set1_epi8(16));
+                w = _mm256_or_si256(w, bits);
+            }
+            _mm256_madd_epi16(_mm256_maddubs_epi16(w, x), ones)
+        }
+    }
+
+    /// La suma de los ocho `i32` de cada registro.
+    #[inline(always)]
+    unsafe fn totals_avx2(v: [__m256i; RUN]) -> __m128i {
+        let all = _mm256_hadd_epi32(_mm256_hadd_epi32(v[0], v[1]), _mm256_hadd_epi32(v[2], v[3]));
+        _mm_add_epi32(_mm256_castsi256_si128(all), _mm256_extracti128_si256::<1>(all))
+    }
+
+    /// La suma de los cuatro `i32` de cada registro.
+    #[inline(always)]
+    unsafe fn totals_sse4(v: [__m128i; RUN]) -> __m128i {
+        _mm_hadd_epi32(_mm_hadd_epi32(v[0], v[1]), _mm_hadd_epi32(v[2], v[3]))
+    }
+
+    /// `-bias` por la suma de los valores de cada bloque de 32: lo que sobra al
+    /// multiplicar los pesos sin restarles `bias`.
+    #[inline(always)]
+    unsafe fn excess(bias: i8, sums: *const i16) -> __m128i {
+        // SAFETY: quien llama da ocho sumas.
+        _mm_madd_epi16(_mm_loadu_si128(sums.cast()), _mm_set1_epi16(-(bias as i16)))
+    }
+
+    #[inline(always)]
+    unsafe fn array(v: __m128i) -> [i32; RUN] {
+        let mut out = [0; RUN];
+        // SAFETY: `out` tiene 16 bytes.
+        _mm_storeu_si128(out.as_mut_ptr().cast(), v);
+        out
+    }
+
+    impl Int8 for Avx2 {
+        type Sums = __m256i;
+
+        #[inline(always)]
+        unsafe fn zero() -> __m256i {
+            _mm256_setzero_si256()
+        }
+
+        #[inline(always)]
+        unsafe fn widen<const LEFT: i32>(bytes: [u64; 2], out: &mut [i16; 16]) {
+            let bytes = _mm_set_epi64x(bytes[1] as i64, bytes[0] as i64);
+            // SAFETY: `out` tiene 32 bytes.
+            _mm256_storeu_si256(
+                out.as_mut_ptr().cast(),
+                _mm256_slli_epi16::<LEFT>(_mm256_cvtepi8_epi16(bytes)),
+            );
+        }
+
+        #[inline(always)]
+        unsafe fn twice(bytes: u64, out: &mut [i16; 16]) {
+            let both = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(bytes as i64));
+            // SAFETY: `out` tiene 32 bytes.
+            _mm256_storeu_si256(
+                out.as_mut_ptr().cast(),
+                _mm256_or_si256(both, _mm256_slli_epi32::<16>(both)),
+            );
+        }
+
+        #[inline(always)]
+        unsafe fn minimums(mn: &[i16; 16], sums: &[i16; 16]) -> __m256i {
+            // SAFETY: 32 bytes cada uno.
+            let mn = _mm256_loadu_si256(mn.as_ptr().cast());
+            _mm256_madd_epi16(mn, _mm256_loadu_si256(sums.as_ptr().cast()))
+        }
+
+        #[inline(always)]
+        unsafe fn totals(sums: [__m256i; RUN]) -> [i32; RUN] {
+            array(totals_avx2(sums))
+        }
+
+        #[inline(always)]
+        unsafe fn halves(bits: [u16; RUN]) -> [f32; RUN] {
+            let bits = bits.map(|bits| bits as u64);
+            let bits = bits[0] | bits[1] << 16 | bits[2] << 32 | bits[3] << 48;
+            let mut out = [0.0; RUN];
+            // SAFETY: `out` tiene 16 bytes.
+            _mm_storeu_ps(out.as_mut_ptr(), _mm_cvtph_ps(_mm_cvtsi64_si128(bits as i64)));
+            out
+        }
+
+        #[inline(always)]
+        unsafe fn large<const BITS: usize>(data: *const u8, q: *const i8, scales: &[i16; 16]) -> __m256i {
+            // Del par de escalas (a, b): ocho `a` y ocho `b`.
+            let spread = _mm256_broadcastsi128_si256(_mm_set1_epi16(0x0100));
+            let spread = _mm256_add_epi8(spread, _mm256_set_m128i(_mm_set1_epi8(2), _mm_setzero_si128()));
+            let mut sum = _mm256_setzero_si256();
+            each_group!(S => {
+                // SAFETY: `q` tiene 256 valores y `scales`, 16.
+                let values = _mm256_loadu_si256(q.add(32 * S).cast());
+                let scale = _mm256_set1_epi32(scales.as_ptr().add(2 * S).cast::<i32>().read_unaligned());
+                let scale = if wide(BITS) { scale } else { _mm256_shuffle_epi8(scale, spread) };
+                let pairs = _mm256_maddubs_epi16(Self::weights(k_fields(BITS, S), data, 0), values);
+                sum = _mm256_add_epi32(sum, _mm256_madd_epi16(pairs, scale));
+            });
+            sum
+        }
+
+        #[inline(always)]
+        unsafe fn small<const BITS: usize, const MIN: bool>(
+            data: *const u8,
+            q: *const i8,
+            sums: *const i16,
+        ) -> [i32; RUN] {
+            let all = totals_avx2([
+                Self::sum::<BITS, MIN>(data, q, 0),
+                Self::sum::<BITS, MIN>(data, q, 1),
+                Self::sum::<BITS, MIN>(data, q, 2),
+                Self::sum::<BITS, MIN>(data, q, 3),
+            ]);
+            array(_mm_add_epi32(all, excess(small_bias::<BITS, MIN>(), sums)))
+        }
+    }
+
+    /// 16 en cada byte cuyo bit, de los de `bits` desde el byte `from`, es uno.
+    #[inline(always)]
+    unsafe fn spread(bits: __m128i, from: i8) -> __m128i {
+        let bit = _mm_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+        let bytes = _mm_unpacklo_epi64(_mm_set1_epi8(from), _mm_set1_epi8(from + 1));
+        let bits = _mm_and_si128(_mm_shuffle_epi8(bits, bytes), bit);
+        _mm_and_si128(_mm_cmpeq_epi8(bits, bit), _mm_set1_epi8(16))
+    }
+
+    struct Sse4;
+
+    impl Sse4 {
+        weights!(
+            _mm_loadu_si128,
+            _mm_set1_epi8,
+            _mm_and_si128,
+            _mm_or_si128,
+            _mm_srl_epi16,
+            _mm_sll_epi16,
+            __m128i
+        );
+
+        /// Sumas parciales de los productos del bloque `b` de 32.
+        #[inline(always)]
+        unsafe fn sum<const BITS: usize, const MIN: bool>(data: *const u8, q: *const i8, b: usize) -> __m128i {
+            let (ones, from) = (_mm_set1_epi16(1), if MIN { 4 } else { 2 });
+            // SAFETY: el bloque `b` está en `data`, y sus valores, en `q`.
+            let data = data.add(b * small_bytes::<BITS, MIN>() + from);
+            let (x, y) = (
+                _mm_loadu_si128(q.add(32 * b).cast()),
+                _mm_loadu_si128(q.add(32 * b + 16).cast()),
+            );
+            if BITS == 8 {
+                let (w, v) = (_mm_loadu_si128(data.cast()), _mm_loadu_si128(data.add(16).cast()));
+                let low = _mm_maddubs_epi16(_mm_abs_epi8(w), _mm_sign_epi8(x, w));
+                let high = _mm_maddubs_epi16(_mm_abs_epi8(v), _mm_sign_epi8(y, v));
+                return _mm_add_epi32(_mm_madd_epi16(low, ones), _mm_madd_epi16(high, ones));
+            }
+            let nibble = _mm_set1_epi8(15);
+            let packed = _mm_loadu_si128(data.add(if BITS == 5 { 4 } else { 0 }).cast());
+            let mut low = _mm_and_si128(packed, nibble);
+            let mut high = _mm_and_si128(_mm_srli_epi16::<4>(packed), nibble);
+            if BITS == 5 {
+                // Cada bit, a todos los de su byte.
+                let bits = _mm_cvtsi32_si128(data.cast::<i32>().read_unaligned());
+                (low, high) = (_mm_or_si128(low, spread(bits, 0)), _mm_or_si128(high, spread(bits, 2)));
+            }
+            let pairs = _mm_add_epi16(_mm_maddubs_epi16(low, x), _mm_maddubs_epi16(high, y));
+            _mm_madd_epi16(pairs, ones)
+        }
+    }
+
+    impl Int8 for Sse4 {
+        type Sums = __m128i;
+
+        #[inline(always)]
+        unsafe fn zero() -> __m128i {
+            _mm_setzero_si128()
+        }
+
+        #[inline(always)]
+        unsafe fn widen<const LEFT: i32>(bytes: [u64; 2], out: &mut [i16; 16]) {
+            let out = out.as_mut_ptr().cast::<__m128i>();
+            for (k, bytes) in bytes.into_iter().enumerate() {
+                let value = _mm_cvtepi8_epi16(_mm_cvtsi64_si128(bytes as i64));
+                // SAFETY: `out` tiene dos registros.
+                _mm_storeu_si128(out.add(k), _mm_slli_epi16::<LEFT>(value));
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn twice(bytes: u64, out: &mut [i16; 16]) {
+            let (out, v) = (
+                out.as_mut_ptr().cast::<__m128i>(),
+                _mm_cvtepu8_epi16(_mm_cvtsi64_si128(bytes as i64)),
+            );
+            // SAFETY: `out` tiene dos registros.
+            _mm_storeu_si128(out, _mm_unpacklo_epi16(v, v));
+            _mm_storeu_si128(out.add(1), _mm_unpackhi_epi16(v, v));
+        }
+
+        #[inline(always)]
+        unsafe fn minimums(mn: &[i16; 16], sums: &[i16; 16]) -> __m128i {
+            let (mn, sums) = (mn.as_ptr().cast::<__m128i>(), sums.as_ptr().cast::<__m128i>());
+            // SAFETY: 32 bytes cada uno.
+            let low = _mm_madd_epi16(_mm_loadu_si128(mn), _mm_loadu_si128(sums));
+            let high = _mm_madd_epi16(_mm_loadu_si128(mn.add(1)), _mm_loadu_si128(sums.add(1)));
+            _mm_add_epi32(low, high)
+        }
+
+        #[inline(always)]
+        unsafe fn totals(sums: [__m128i; RUN]) -> [i32; RUN] {
+            array(totals_sse4(sums))
+        }
+
+        #[inline(always)]
+        unsafe fn large<const BITS: usize>(data: *const u8, q: *const i8, scales: &[i16; 16]) -> __m128i {
+            let mut sum = _mm_setzero_si128();
+            each_group!(S => {
+                // SAFETY: `q` tiene 256 valores.
+                let (x, y) = (_mm_loadu_si128(q.add(32 * S).cast()), _mm_loadu_si128(q.add(32 * S + 16).cast()));
+                let low = _mm_maddubs_epi16(Self::weights(k_fields(BITS, S), data, 0), x);
+                let high = _mm_maddubs_epi16(Self::weights(k_fields(BITS, S), data, 16), y);
+                if wide(BITS) {
+                    // Cuatro productos de 31 * 127 caben en 16 bits.
+                    let scale = _mm_set1_epi16(scales[2 * S]);
+                    sum = _mm_add_epi32(sum, _mm_madd_epi16(_mm_add_epi16(low, high), scale));
+                } else {
+                    sum = _mm_add_epi32(sum, _mm_madd_epi16(low, _mm_set1_epi16(scales[2 * S])));
+                    sum = _mm_add_epi32(sum, _mm_madd_epi16(high, _mm_set1_epi16(scales[2 * S + 1])));
+                }
+            });
+            sum
+        }
+
+        #[inline(always)]
+        unsafe fn small<const BITS: usize, const MIN: bool>(
+            data: *const u8,
+            q: *const i8,
+            sums: *const i16,
+        ) -> [i32; RUN] {
+            let all = totals_sse4([
+                Self::sum::<BITS, MIN>(data, q, 0),
+                Self::sum::<BITS, MIN>(data, q, 1),
+                Self::sum::<BITS, MIN>(data, q, 2),
+                Self::sum::<BITS, MIN>(data, q, 3),
+            ]);
+            array(_mm_add_epi32(all, excess(small_bias::<BITS, MIN>(), sums)))
+        }
+    }
+}
+
+/// NEON, con `sdot` si la CPU la tiene (`DOT`).
+#[cfg(target_arch = "aarch64")]
+mod arm {
+    use super::*;
+    use std::arch::aarch64::*;
+
+    /// # Safety
+    /// La CPU debe tener las instrucciones `dotprod`.
+    #[target_feature(enable = "neon,dotprod")]
+    pub(super) unsafe fn dot_dotprod(row: &Row<'_>, x: &Q8Activations) -> f64 {
+        row.dot_with::<Neon<true>>(x)
+    }
+
+    /// `sum` más los productos de cada cuatro bytes. En ensamblador: Rust 1.75
+    /// no tiene estable su intrínseco.
+    #[inline]
+    #[target_feature(enable = "neon,dotprod")]
+    unsafe fn sdot(mut sum: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+        std::arch::asm!(
+            "sdot {0:v}.4s, {1:v}.16b, {2:v}.16b",
+            inout(vreg) sum, in(vreg) a, in(vreg) b,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+        sum
+    }
+
+    pub(super) struct Neon<const DOT: bool>;
+
+    impl<const DOT: bool> Neon<DOT> {
+        /// Los pesos de un [`k_fields`], desde el peso `skip`.
+        #[inline(always)]
+        unsafe fn weights((low, high): (Field, Field), data: *const u8, skip: usize) -> int8x16_t {
+            // SAFETY: los dos tramos de 32 bytes están en el bloque. Un
+            // desplazamiento negativo va a la derecha.
+            let value = vshlq_u8(vld1q_u8(data.add(low.at + skip)), vdupq_n_s8(-(low.shift as i8)));
+            let value = vandq_u8(value, vdupq_n_u8(low.mask));
+            if high.mask == 0 {
+                return vreinterpretq_s8_u8(value);
+            }
+            let bits = vld1q_u8(data.add(high.at + skip));
+            let bits = vshlq_u8(bits, vdupq_n_s8(high.left as i8 - high.shift as i8));
+            let bits = vandq_u8(bits, vdupq_n_u8(high.mask << high.left));
+            vreinterpretq_s8_u8(vorrq_u8(value, bits))
+        }
+
+        /// Cuatro sumas parciales de `w * x` y `v * y`. Sin `sdot`, `SMALL` dice
+        /// que cuatro productos caben en 16 bits; si no, solo dos.
+        #[inline(always)]
+        unsafe fn pair<const SMALL: bool>(w: int8x16_t, x: int8x16_t, v: int8x16_t, y: int8x16_t) -> int32x4_t {
+            if DOT {
+                return sdot(sdot(vdupq_n_s32(0), w, x), v, y);
+            }
+            let first = vmlal_high_s8(vmull_s8(vget_low_s8(w), vget_low_s8(x)), w, x);
+            if SMALL {
+                let both = vmlal_high_s8(vmlal_s8(first, vget_low_s8(v), vget_low_s8(y)), v, y);
+                return vpaddlq_s16(both);
+            }
+            let second = vmlal_high_s8(vmull_s8(vget_low_s8(v), vget_low_s8(y)), v, y);
+            vpadalq_s16(vpaddlq_s16(first), second)
+        }
+
+        /// Cuatro sumas parciales de los productos del bloque `b` de 32.
+        #[inline(always)]
+        unsafe fn sum<const BITS: usize, const MIN: bool>(data: *const u8, q: *const i8, b: usize) -> int32x4_t {
+            let from = if MIN { 4 } else { 2 };
+            // SAFETY: el bloque `b` está en `data`, y sus valores, en `q`.
+            let data = data.add(b * small_bytes::<BITS, MIN>() + from);
+            let (x, y) = (vld1q_s8(q.add(32 * b)), vld1q_s8(q.add(32 * b + 16)));
+            if BITS == 8 {
+                let (w, v) = (vld1q_s8(data.cast()), vld1q_s8(data.add(16).cast()));
+                return Self::pair::<false>(w, x, v, y);
+            }
+            let packed = vld1q_u8(data.add(if BITS == 5 { 4 } else { 0 }));
+            let (mut low, mut high) = (vandq_u8(packed, vdupq_n_u8(15)), vshrq_n_u8::<4>(packed));
+            if BITS == 5 {
+                // Cada bit, a todos los de su byte.
+                (low, high) = (vorrq_u8(low, spread(data)), vorrq_u8(high, spread(data.add(2))));
+            }
+            let bias = vdupq_n_s8(small_bias::<BITS, MIN>());
+            let low = vsubq_s8(vreinterpretq_s8_u8(low), bias);
+            let high = vsubq_s8(vreinterpretq_s8_u8(high), bias);
+            Self::pair::<true>(low, x, high, y)
+        }
+
+        /// Cuatro sumas parciales de 16 productos.
+        #[inline(always)]
+        unsafe fn single(w: int8x16_t, x: int8x16_t) -> int32x4_t {
+            if DOT {
+                return sdot(vdupq_n_s32(0), w, x);
+            }
+            vpaddlq_s16(vmlal_high_s8(vmull_s8(vget_low_s8(w), vget_low_s8(x)), w, x))
+        }
+    }
+
+    /// 16 en cada byte cuyo bit, de los 16 de `data`, es uno.
+    #[inline(always)]
+    unsafe fn spread(data: *const u8) -> uint8x16_t {
+        let bit = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
+        // SAFETY: quien llama da dos bytes.
+        let bits = vcombine_u8(vdup_n_u8(*data), vdup_n_u8(*data.add(1)));
+        vandq_u8(vtstq_u8(bits, bit), vdupq_n_u8(16))
+    }
+
+    /// Las sumas de cada uno de los cuatro vectores.
+    #[inline(always)]
+    unsafe fn totals(v: [int32x4_t; 4]) -> int32x4_t {
+        vpaddq_s32(vpaddq_s32(v[0], v[1]), vpaddq_s32(v[2], v[3]))
+    }
+
+    impl<const DOT: bool> Int8 for Neon<DOT> {
+        type Sums = int32x4_t;
+
+        #[inline(always)]
+        unsafe fn zero() -> int32x4_t {
+            vdupq_n_s32(0)
+        }
+
+        #[inline(always)]
+        unsafe fn widen<const LEFT: i32>(bytes: [u64; 2], out: &mut [i16; 16]) {
+            for (k, bytes) in bytes.into_iter().enumerate() {
+                let value = vmovl_s8(vcreate_s8(bytes));
+                // SAFETY: `out` tiene 16 valores.
+                vst1q_s16(out.as_mut_ptr().add(8 * k), vshlq_s16(value, vdupq_n_s16(LEFT as i16)));
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn twice(bytes: u64, out: &mut [i16; 16]) {
+            let v = vreinterpretq_s16_u16(vmovl_u8(vcreate_u8(bytes)));
+            // SAFETY: `out` tiene 16 valores.
+            vst1q_s16(out.as_mut_ptr(), vzip1q_s16(v, v));
+            vst1q_s16(out.as_mut_ptr().add(8), vzip2q_s16(v, v));
+        }
+
+        #[inline(always)]
+        unsafe fn minimums(mn: &[i16; 16], sums: &[i16; 16]) -> int32x4_t {
+            // SAFETY: 16 valores cada uno.
+            let (a, b) = (vld1q_s16(mn.as_ptr()), vld1q_s16(mn.as_ptr().add(8)));
+            let (x, y) = (vld1q_s16(sums.as_ptr()), vld1q_s16(sums.as_ptr().add(8)));
+            let low = vmlal_high_s16(vmull_s16(vget_low_s16(a), vget_low_s16(x)), a, x);
+            vmlal_high_s16(vmlal_s16(low, vget_low_s16(b), vget_low_s16(y)), b, y)
+        }
+
+        #[inline(always)]
+        unsafe fn totals(sums: [int32x4_t; RUN]) -> [i32; RUN] {
+            let mut out = [0; RUN];
+            // SAFETY: `out` tiene cuatro valores.
+            vst1q_s32(out.as_mut_ptr(), totals(sums));
+            out
+        }
+
+        #[inline(always)]
+        unsafe fn halves(bits: [u16; RUN]) -> [f32; RUN] {
+            let mut out = [0.0; RUN];
+            // SAFETY: cuatro valores en cada una.
+            vst1q_f32(out.as_mut_ptr(), crate::accel::narrow::load_half(bits.as_ptr()));
+            out
+        }
+
+        #[inline(always)]
+        unsafe fn large<const BITS: usize>(data: *const u8, q: *const i8, scales: &[i16; 16]) -> int32x4_t {
+            let mut groups = [[vdupq_n_s32(0); 4]; 4];
+            each_group!(S => {
+                // SAFETY: `q` tiene 256 valores.
+                let (x, y) = (vld1q_s8(q.add(32 * S)), vld1q_s8(q.add(32 * S + 16)));
+                let fields = k_fields(BITS, S);
+                let (w, v) = (Self::weights(fields, data, 0), Self::weights(fields, data, 16));
+                if wide(BITS) {
+                    groups[S / 4][S % 4] = Self::pair::<true>(w, x, v, y);
+                } else {
+                    groups[S / 2][2 * (S % 2)] = Self::single(w, x);
+                    groups[S / 2][2 * (S % 2) + 1] = Self::single(v, y);
+                }
+            });
+            // SAFETY: `scales` tiene 16 valores.
+            let (a, b) = (vld1q_s16(scales.as_ptr()), vld1q_s16(scales.as_ptr().add(8)));
+            if wide(BITS) {
+                // Las escalas van por parejas iguales.
+                let scales = vuzp1q_s16(a, b);
+                let low = vmulq_s32(totals(groups[0]), vmovl_s16(vget_low_s16(scales)));
+                vmlaq_s32(low, totals(groups[1]), vmovl_high_s16(scales))
+            } else {
+                let low = vmulq_s32(totals(groups[0]), vmovl_s16(vget_low_s16(a)));
+                let low = vmlaq_s32(low, totals(groups[1]), vmovl_high_s16(a));
+                let low = vmlaq_s32(low, totals(groups[2]), vmovl_s16(vget_low_s16(b)));
+                vmlaq_s32(low, totals(groups[3]), vmovl_high_s16(b))
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn small<const BITS: usize, const MIN: bool>(
+            data: *const u8,
+            q: *const i8,
+            _: *const i16,
+        ) -> [i32; RUN] {
+            let mut out = [0; RUN];
+            vst1q_s32(
+                out.as_mut_ptr(),
+                totals([
+                    Self::sum::<BITS, MIN>(data, q, 0),
+                    Self::sum::<BITS, MIN>(data, q, 1),
+                    Self::sum::<BITS, MIN>(data, q, 2),
+                    Self::sum::<BITS, MIN>(data, q, 3),
+                ]),
+            );
+            out
+        }
+    }
+}
