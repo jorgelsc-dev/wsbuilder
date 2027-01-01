@@ -508,7 +508,7 @@ let features = HashingTextVectorizer::default().transform("Olá mundo")?;
   perdas e o mesmo arquivo `.ndjson` byte a byte (`tests/ia.rs` verifica isso
   com os dados de referência de `tests/data/ia`).
 - **Modelos NDJSON** (`ndjson_model.rs`): F64/F32/F16/BF16/I32/I64 em JSON ou
-  base64, e os blocos ggml `Q8_0`, `Q4_0`…`Q6_K` com sua dequantização
+  base64, e os blocos ggml `Q8_0`, `Q4_0`…`Q6_K`, `IQ4_NL`, `IQ4_XS` com sua dequantização
   (`weights.rs`). O leitor indexa o arquivo e lê cada tensor (ou uma
   única linha) sob demanda.
 - **Texto, áudio e regressão linear:** `ByteTokenizer`,
@@ -582,7 +582,7 @@ install_llm(&mut app, Some(repositorio.into()), LlmRoutes::default())?;  // /api
   KV reutilizável entre chamadas, *prefill* em lotes e os templates de chat
   de Qwen, Llama 3, Gemma, Phi-3, DeepSeek e Mistral (v1/v3/v7/Tekken).
 - **Álgebra** (`accel.rs`): matrizes F32/F16/BF16 e blocos ggml
-  (`Q4_0`…`Q8_0`, `Q2_K`…`Q6_K`) sem dequantizar, multiplicadas por linhas em
+  (`Q4_0`…`Q8_0`, `Q2_K`…`Q6_K`, `IQ4_NL`, `IQ4_XS`) sem dequantizar, multiplicadas por linhas em
   um pool de threads com uma ordem de somas fixa: o resultado é o mesmo com
   qualquer número de threads e em qualquer CPU. Há núcleos para x86-64 (AVX-512
   VNNI, AVX2 e SSE4.1), para ARM de 64 bits (`i8mm`, `dotprod` e NEON) e outro em Rust

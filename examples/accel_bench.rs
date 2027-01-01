@@ -23,7 +23,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|v| v.parse())
         .transpose()?
         .unwrap_or_else(default_threads);
-    let names = args.get(1).map_or("F16,Q8_0,Q4_0,Q4_K,Q5_K,Q6_K", String::as_str);
+    let names = args
+        .get(1)
+        .map_or("F16,Q8_0,Q4_0,Q4_K,Q5_K,Q6_K,IQ4_XS", String::as_str);
     let mut seed = 1u64;
     let mut random = || {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);

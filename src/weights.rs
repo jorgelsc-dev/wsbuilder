@@ -76,7 +76,7 @@ pub const GGML_TYPES: &[(u32, &str, usize, usize)] = &[
 
 /// Bloques de ggml que se decuantizan.
 pub const DEQUANTIZED_TYPES: &[&str] = &[
-    "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_K",
+    "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_K", "IQ4_NL", "IQ4_XS",
 ];
 
 /// Tipo de ggml por id.
@@ -313,6 +313,10 @@ fn k4_scale_min(j: usize, q: &[u8]) -> (u8, u8) {
     }
 }
 
+/// Los pesos de IQ4_NL e IQ4_XS, por sus cuatro bits: más juntos cerca del cero, donde
+/// hay más.
+pub(crate) const IQ4_VALUES: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+
 fn dequantize(dtype: &str, data: &[u8], count: usize) -> Option<Vec<f32>> {
     let (block, _) = dequantized_block(dtype)?;
     let mut out = Vec::with_capacity(count);
@@ -433,6 +437,26 @@ pub(crate) fn dequantize_into(dtype: &str, data: &[u8], blocks: usize, out: &mut
                     let sc = scales[index / 16];
                     let value = q as f64 * (d * (sc & 0xF) as f64) - dmin * (sc >> 4) as f64;
                     out.push(value as f32);
+                }
+            }
+            "IQ4_NL" | "IQ4_XS" => {
+                let d = half(b, 0);
+                // IQ4_XS lleva ocho escalas de seis bits, una por cada 32 pesos: los dos
+                // altos de todas, y después los cuatro bajos.
+                let (scales, qs) = if dtype == "IQ4_XS" {
+                    let high = u16::from_le_bytes([b[2], b[3]]);
+                    let scale = |s: usize| {
+                        let low = (b[4 + s / 2] >> (4 * (s % 2))) & 0xF;
+                        (low | ((high >> (2 * s)) as u8 & 3) << 4) as f64 - 32.0
+                    };
+                    ((0..8).map(scale).collect(), &b[8..136])
+                } else {
+                    (vec![1.0], &b[2..18])
+                };
+                for (qs, scale) in qs.chunks_exact(16).zip(scales) {
+                    let value = |q: u8| (IQ4_VALUES[q as usize] as f64 * (d * scale)) as f32;
+                    out.extend(qs.iter().map(|&q| value(q & 0xF)));
+                    out.extend(qs.iter().map(|&q| value(q >> 4)));
                 }
             }
             "Q8_K" => {

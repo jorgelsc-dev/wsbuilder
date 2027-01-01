@@ -19,8 +19,11 @@
 use std::arch::asm;
 use std::arch::x86_64::*;
 
-use super::int8::{each_group, k_fields, k_group, prefetch, prefetch_at, unpack_small, wide, Q8Activations, GROUP};
+use super::int8::{
+    each_group, k_fields, k_group, prefetch, prefetch_at, table_at, unpack_small, wide, Q8Activations, GROUP, TABLE,
+};
 use super::{read_u16, Matrix, MatrixDtype, Simd};
+use crate::weights::IQ4_VALUES;
 
 /// Filas de un panel.
 pub(super) const ROWS: usize = 16;
@@ -157,6 +160,7 @@ impl<'a> Panel<'a> {
                 MatrixDtype::Q3_K => self.add_rows::<3>(&rows, xs),
                 MatrixDtype::Q4_K => self.add_rows::<4>(&rows, xs),
                 MatrixDtype::Q5_K => self.add_rows::<5>(&rows, xs),
+                MatrixDtype::IQ4_XS => self.add_rows::<TABLE>(&rows, xs),
                 _ => self.add_rows::<6>(&rows, xs),
             }
         }
@@ -182,33 +186,47 @@ impl<'a> Panel<'a> {
                 prefetch_at(row, ROWS * self.matrix.row_bytes);
             }
             weave::<BITS>(&rows, &mut self.packed, &mut self.block);
+            if BITS == TABLE {
+                // Con AVX-512 los pesos pasan a no tener signo sumándoles 128, que se
+                // resta con los mínimos. Con AVX2 dos productos no cabrían en 16 bits.
+                let bias = if self.simd == Simd::Avx512 { i8::MIN } else { 0 };
+                table_weights(&self.packed, bias, &mut self.block);
+            }
             match (self.simd, wide(BITS)) {
-                (Simd::Avx512, true) => self.add_block::<true, true>(b, xs),
-                (Simd::Avx512, false) => self.add_block::<true, false>(b, xs),
-                (_, true) => self.add_block::<false, true>(b, xs),
-                (_, false) => self.add_block::<false, false>(b, xs),
+                (Simd::Avx512, true) => self.add_block::<true, true, false>(b, xs),
+                (Simd::Avx512, false) => self.add_block::<true, false, false>(b, xs),
+                _ if BITS == TABLE => self.add_block::<false, true, true>(b, xs),
+                (_, true) => self.add_block::<false, true, false>(b, xs),
+                (_, false) => self.add_block::<false, false, false>(b, xs),
             }
         }
     }
 
     /// Suma el bloque `b` por cada vector. `WIDE`: cada escala vale para 32
-    /// pesos (Q4_K y Q5_K), no para 16.
+    /// pesos (Q4_K, Q5_K e IQ4_XS), no para 16. `SIGNED`: los pesos tienen signo.
     ///
     /// # Safety
     /// La CPU debe tener AVX2 y, con `VNNI`, AVX-512 F, BW, VL y VNNI; cada
     /// vector, más de `b` bloques.
     #[target_feature(enable = "avx2")]
-    unsafe fn add_block<const VNNI: bool, const WIDE: bool>(&mut self, b: usize, xs: &[Q8Activations]) {
+    unsafe fn add_block<const VNNI: bool, const WIDE: bool, const SIGNED: bool>(
+        &mut self,
+        b: usize,
+        xs: &[Q8Activations],
+    ) {
         let block = &*self.block;
-        // Q3_K y Q6_K no tienen mínimos: van sumados en los pesos.
-        let fold = matches!(self.matrix.dtype, MatrixDtype::Q3_K | MatrixDtype::Q6_K);
+        // No tienen mínimos: son lo que se ha sumado a los pesos.
+        let fold = matches!(
+            self.matrix.dtype,
+            MatrixDtype::Q3_K | MatrixDtype::Q6_K | MatrixDtype::IQ4_XS
+        );
         for (x, sums) in xs.iter().zip(&mut self.sums) {
             let (q, bsum) = (x.q.as_ptr().add(256 * b), x.bsum.as_ptr().add(16 * b));
             let times = x.times.as_ptr().add(16 * b);
             if VNNI {
                 sums_avx512::<WIDE>(block, q, times, bsum, sums);
             } else {
-                sums_avx2::<WIDE>(block, q, times, bsum, sums);
+                sums_avx2::<WIDE, SIGNED>(block, q, times, bsum, sums);
             }
         }
         // La segunda parte de todos los vectores seguida: un solo bucle, en vez de un
@@ -218,7 +236,7 @@ impl<'a> Panel<'a> {
             if VNNI {
                 add_low_avx512::<WIDE>(block, g % 8, low, out);
             } else {
-                add_low_avx2::<WIDE>(block, g % 8, low, out);
+                add_low_avx2::<WIDE, SIGNED>(block, g % 8, low, out);
             }
         }
         for ((x, sums), acc) in xs.iter().zip(&self.sums).zip(&mut self.acc) {
@@ -274,15 +292,25 @@ unsafe fn weave<const BITS: usize>(rows: &[&[u8]; ROWS], packed: &mut Packed, bl
             );
         }
     }
-    if BITS == 3 {
+    // Un último trozo que pisa al anterior: el final de las escalas de Q3_K, que son los
+    // bytes 96 a 108 de 110, o de los pesos de IQ4_XS, que llegan al 136.
+    if let Some((from, to)) = match BITS {
+        3 => Some((92, 24)),
+        TABLE => Some((120, 30)),
+        _ => None,
+    } {
         for half in 0..2 {
-            // SAFETY: las escalas son los bytes 96 a 108 de 110.
+            // SAFETY: 16 bytes de cada fila y cuatro grupos de `ROWS` valores.
             transpose::<false>(
-                std::array::from_fn(|r| rows[8 * half + r].as_ptr().add(92)),
+                std::array::from_fn(|r| rows[8 * half + r].as_ptr().add(from)),
                 0,
-                packed.0[24][8 * half..].as_mut_ptr().cast(),
+                packed.0[to][8 * half..].as_mut_ptr().cast(),
             );
         }
+    }
+    if BITS == TABLE {
+        // Los pesos los pone `table_weights`.
+        return halves_to_f64(&packed.0[0].map(|both| both as u16), &mut block.d);
     }
     // SAFETY: los mismos bytes, sin huecos.
     let data: &[u8; 4 * ROWS * PACKED] = &*std::ptr::addr_of!(packed.0).cast();
@@ -313,11 +341,59 @@ unsafe fn weave<const BITS: usize>(rows: &[&[u8]; ROWS], packed: &mut Packed, bl
             };
         }
     }
-    for (out, halves) in [(&mut block.d, &d), (&mut block.m, &m)] {
-        for (out, halves) in out.chunks_exact_mut(4).zip(halves.chunks_exact(4)) {
-            // SAFETY: cuatro `f16` y cuatro `f64`.
-            let value = _mm_cvtph_ps(_mm_loadl_epi64(halves.as_ptr().cast()));
-            _mm256_storeu_pd(out.as_mut_ptr(), _mm256_cvtps_pd(value));
+    halves_to_f64(&d, &mut block.d);
+    halves_to_f64(&m, &mut block.m);
+}
+
+/// Los valores de los `f16` de `halves`.
+///
+/// # Safety
+/// La CPU debe tener AVX2 y F16C.
+#[inline]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn halves_to_f64(halves: &[u16; ROWS], out: &mut [f64; ROWS]) {
+    for (out, halves) in out.chunks_exact_mut(4).zip(halves.chunks_exact(4)) {
+        // SAFETY: cuatro `f16` y cuatro `f64`.
+        let value = _mm_cvtph_ps(_mm_loadl_epi64(halves.as_ptr().cast()));
+        _mm256_storeu_pd(out.as_mut_ptr(), _mm256_cvtps_pd(value));
+    }
+}
+
+/// Los pesos de un bloque entrelazado de IQ4_XS, más `bias` (0 o -128, lo mismo que 128
+/// en un byte sin signo), y sus escalas. En los mínimos, las escalas por 128.
+///
+/// # Safety
+/// La CPU debe tener AVX2.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn table_weights(packed: &Packed, bias: i8, block: &mut Block) {
+    // SAFETY: 16 bytes.
+    let values = _mm256_broadcastsi128_si256(_mm_loadu_si128(IQ4_VALUES.as_ptr().cast()));
+    let values = _mm256_add_epi8(values, _mm256_set1_epi8(bias));
+    let nibble = _mm256_set1_epi8(15);
+    for (s, groups) in block.w.chunks_exact_mut(8).enumerate() {
+        let (low, high) = groups.split_at_mut(4);
+        let data = &packed.0[table_at(s) / 4..][..4];
+        for ((data, low), high) in data.iter().zip(low).zip(high) {
+            for half in 0..2 {
+                // SAFETY: ocho grupos de cuatro bytes de cada uno.
+                let bytes = _mm256_loadu_si256(data[8 * half..].as_ptr().cast());
+                let places = [bytes, _mm256_srli_epi16::<4>(bytes)];
+                let [a, b] = places.map(|v| _mm256_shuffle_epi8(values, _mm256_and_si256(v, nibble)));
+                _mm256_storeu_si256(low[8 * half..].as_mut_ptr().cast(), a);
+                _mm256_storeu_si256(high[8 * half..].as_mut_ptr().cast(), b);
+            }
+        }
+    }
+    // Seis bits por escala: los dos altos, en los bytes 2 y 3, y los cuatro bajos, en los
+    // cuatro siguientes. La misma para los 32 pesos.
+    for (s, (sc, mn)) in block.sc.iter_mut().zip(&mut block.mn).enumerate() {
+        for r in 0..ROWS {
+            let low = (packed.0[1][r] >> (4 * s)) & 15;
+            let high = (packed.0[0][r] >> (16 + 2 * s)) & 3;
+            let scale = (low | high << 4) as i32 - 32;
+            sc[r] = (scale as u32 & 0xffff) | (scale as u32) << 16;
+            mn[r] = ((scale << 7) as u32 & 0xffff) | ((scale << 7) as u32) << 16;
         }
     }
 }
@@ -435,16 +511,21 @@ unsafe fn low_sums<const SIGNED: bool>(groups: &[[[u8; 4]; ROWS]], low: *const i
 /// # Safety
 /// La CPU debe tener AVX2 y `low`, [`GROUP`] valores.
 #[target_feature(enable = "avx2")]
-unsafe fn add_low_avx2<const WIDE: bool>(block: &Block, j: usize, low: *const i8, products: &mut [i32; ROWS]) {
+unsafe fn add_low_avx2<const WIDE: bool, const SIGNED: bool>(
+    block: &Block,
+    j: usize,
+    low: *const i8,
+    products: &mut [i32; ROWS],
+) {
     let groups = &block.w[8 * j..8 * (j + 1)];
     for half in 0..2 {
         // SAFETY: ocho filas de las [`ROWS`].
         let pair = _mm256_loadu_si256(block.sc[j][8 * half..].as_ptr().cast());
         let value = if WIDE {
-            _mm256_madd_epi16(low_sums::<false>(groups, low, half), pair)
+            _mm256_madd_epi16(low_sums::<SIGNED>(groups, low, half), pair)
         } else {
-            let first = low_sums::<false>(&groups[..4], low, half);
-            let second = low_sums::<false>(&groups[4..], low.add(16), half);
+            let first = low_sums::<SIGNED>(&groups[..4], low, half);
+            let second = low_sums::<SIGNED>(&groups[4..], low.add(16), half);
             _mm256_add_epi32(
                 _mm256_madd_epi16(first, one_of_two(pair, false)),
                 _mm256_madd_epi16(second, one_of_two(pair, true)),
@@ -500,7 +581,7 @@ unsafe fn add_low_avx512<const WIDE: bool>(block: &Block, j: usize, low: *const 
 /// # Safety
 /// La CPU debe tener AVX2, `q` 256 valores, y `times` y `bsum`, 16.
 #[target_feature(enable = "avx2")]
-unsafe fn sums_avx2<const WIDE: bool>(
+unsafe fn sums_avx2<const WIDE: bool, const SIGNED: bool>(
     block: &Block,
     q: *const i8,
     times: *const i16,
@@ -522,21 +603,27 @@ unsafe fn sums_avx2<const WIDE: bool>(
             let scale = if WIDE { pair } else { one_of_two(pair, s % 2 == 1) };
             let scale = _mm256_mullo_epi16(scale, _mm256_set1_epi16(*times.add(s * groups / 4)));
             // Sin desbordar 16 bits: ocho sumas de dos productos de 31 * 127, o
-            // dos de 63 * 127.
-            let run = match WIDE {
-                true => 4,
-                false => 2,
+            // dos de 63 * 127. Con signo los pesos llegan a 127 y solo cabe una.
+            let run = match (SIGNED, WIDE) {
+                (true, _) => 1,
+                (_, true) => 4,
+                (_, false) => 2,
             };
             for start in (0..groups).step_by(run) {
                 let mut sum = _mm256_setzero_si256();
                 for g in start..start + run {
                     let (w, x) = group(g);
+                    let (w, x) = if SIGNED {
+                        (_mm256_abs_epi8(w), _mm256_sign_epi8(x, w))
+                    } else {
+                        (w, x)
+                    };
                     sum = _mm256_add_epi16(sum, _mm256_maddubs_epi16(w, x));
                 }
                 products = _mm256_add_epi32(products, _mm256_madd_epi16(sum, scale));
             }
         }
-        for (j, pair) in block.mn.iter().enumerate() {
+        for (j, pair) in block.mn.iter().enumerate().take(if SIGNED { 0 } else { 8 }) {
             let sums = _mm256_set1_epi32(bsum.add(2 * j).cast::<i32>().read_unaligned());
             minimums = _mm256_add_epi32(minimums, _mm256_madd_epi16(at(pair.as_ptr().cast()), sums));
         }
@@ -699,11 +786,11 @@ impl<'a> SmallPanel<'a> {
     pub(super) fn new(matrix: &'a Matrix, simd: Simd, xs: &'a [Q8Activations]) -> SmallPanel<'a> {
         assert!(SmallPanel::suits(matrix, simd) && simd <= Simd::best());
         // Los pesos pasan a no tener signo sumando `bias`. Con AVX2 los de Q8_0
-        // se quedan como están: sin signo, dos productos no cabrían en 16 bits.
+        // e IQ4_NL se quedan como están: sin signo, dos productos no cabrían en 16 bits.
         let bias = match matrix.dtype {
             MatrixDtype::Q4_0 => 8,
             MatrixDtype::Q5_0 => 16,
-            MatrixDtype::Q8_0 if simd == Simd::Avx512 => i8::MIN,
+            MatrixDtype::Q8_0 | MatrixDtype::IQ4_NL if simd == Simd::Avx512 => i8::MIN,
             _ => 0,
         };
         let count = matrix.cols / 32;
@@ -826,7 +913,9 @@ impl<'a> SmallPanel<'a> {
                 for (input, acc) in inputs.iter().zip(&mut self.acc) {
                     match (self.simd, dtype) {
                         (Simd::Avx512, _) => small_sums_avx512(&self.blocks, input, acc),
-                        (_, MatrixDtype::Q8_0) => small_sums_avx2::<true>(&self.blocks, input, acc),
+                        (_, MatrixDtype::Q8_0 | MatrixDtype::IQ4_NL) => {
+                            small_sums_avx2::<true>(&self.blocks, input, acc)
+                        }
                         _ => small_sums_avx2::<false>(&self.blocks, input, acc),
                     }
                 }
@@ -835,7 +924,9 @@ impl<'a> SmallPanel<'a> {
                     let out = &mut self.acc[v].0[low.slot];
                     match (self.simd, dtype) {
                         (Simd::Avx512, _) => small_low_avx512(&self.blocks, k, low, out),
-                        (_, MatrixDtype::Q8_0) => small_low_avx2::<true>(&self.blocks, k, low, out),
+                        (_, MatrixDtype::Q8_0 | MatrixDtype::IQ4_NL) => {
+                            small_low_avx2::<true>(&self.blocks, k, low, out)
+                        }
                         _ => small_low_avx2::<false>(&self.blocks, k, low, out),
                     }
                     if minimum {
@@ -974,7 +1065,7 @@ unsafe fn add_scaled(sums: __m256i, d: &[f64], dx: f64, acc: &mut [f64]) {
     }
 }
 
-/// Suma [`RUN`] bloques con AVX2. `SIGNED`: los pesos (de Q8_0) tienen signo.
+/// Suma [`RUN`] bloques con AVX2. `SIGNED`: los pesos (de Q8_0 e IQ4_NL) tienen signo.
 ///
 /// # Safety
 /// La CPU debe tener AVX2.

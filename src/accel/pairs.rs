@@ -11,7 +11,7 @@
 
 use std::arch::aarch64::*;
 
-use super::int8::{k_row, pack_large, pack_small, prefetch_at, sdot, wide, Q8Activations, QBlock, GROUP};
+use super::int8::{k_row, pack_large, pack_small, prefetch_at, sdot, wide, Q8Activations, QBlock, GROUP, TABLE};
 use super::narrow::load_half;
 use super::{read_u16, Matrix, MatrixDtype, Simd};
 
@@ -76,7 +76,10 @@ impl Pair {
     pub(super) fn new(matrix: &Matrix, xs: &[Q8Activations]) -> Pair {
         let (size, cols) = (matrix.dtype.block().0, matrix.cols);
         let (large, count) = (size == 256, cols / size);
-        let wide = matches!(matrix.dtype, MatrixDtype::Q4_K | MatrixDtype::Q5_K);
+        let wide = matches!(
+            matrix.dtype,
+            MatrixDtype::Q4_K | MatrixDtype::Q5_K | MatrixDtype::IQ4_XS
+        );
         assert!(matches!(xs.len(), 1 | 2));
         let mut pair = Pair {
             q: vec![Line::ZERO; cols / GROUP],
@@ -258,6 +261,9 @@ impl Scales {
             let (b, y) = (vld1q_s16(mn.as_ptr().add(8)), vld1q_s16(sums.as_ptr().add(8)));
             vmlal_high_s16(vmlal_s16(sum, vget_low_s16(b), vget_low_s16(y)), b, y)
         }
+        if BITS == TABLE {
+            return vdupq_n_s32(0);
+        }
         let first = vpaddq_s32(one::<BITS>(&self.mn[0], &sums[0]), one::<BITS>(&self.mn[1], &sums[0]));
         let second = vpaddq_s32(one::<BITS>(&self.mn[0], &sums[1]), one::<BITS>(&self.mn[1], &sums[1]));
         vpaddq_s32(first, second)
@@ -397,10 +403,12 @@ impl<'a> Panel<'a> {
             MatrixDtype::Q4_K => self.add_large::<MM, 4>(&rows),
             MatrixDtype::Q5_K => self.add_large::<MM, 5>(&rows),
             MatrixDtype::Q6_K => self.add_large::<MM, 6>(&rows),
+            MatrixDtype::IQ4_XS => self.add_large::<MM, TABLE>(&rows),
             MatrixDtype::Q4_0 => self.add_small::<MM, 4, false>(&rows),
             MatrixDtype::Q4_1 => self.add_small::<MM, 4, true>(&rows),
             MatrixDtype::Q5_0 => self.add_small::<MM, 5, false>(&rows),
             MatrixDtype::Q5_1 => self.add_small::<MM, 5, true>(&rows),
+            MatrixDtype::IQ4_NL => self.add_small::<MM, TABLE, false>(&rows),
             _ => self.add_small::<MM, 8, false>(&rows),
         }
     }

@@ -2,7 +2,7 @@
 //! referencia guardadas en `tests/data/weights`.
 
 use wsbuilder::json::Json;
-use wsbuilder::weights::{detect_weights_format, open_weights};
+use wsbuilder::weights::{convert, detect_weights_format, open_weights, TensorArray};
 
 #[test]
 fn readers_match_reference_results() {
@@ -52,4 +52,42 @@ fn readers_match_reference_results() {
         Some("safetensors")
     );
     assert_eq!(detect_weights_format(dir.join("expected.json")), None);
+}
+
+/// Los valores de 64 bloques de bytes cualesquiera, contra los que da el paquete `gguf`
+/// de Python: los primeros y el FNV-1a de todos.
+#[test]
+fn iq4_blocks_match_the_reference_values() {
+    for (dtype, size, values, first, hash) in [
+        (
+            "IQ4_NL",
+            18,
+            32,
+            [-19.2412109375, 42.02685546875, -6.58251953125],
+            0xe908_7515_68d7_723bu64,
+        ),
+        (
+            "IQ4_XS",
+            136,
+            256,
+            [1050.67138671875, -164.56298828125, 1607.65380859375],
+            0x72f7_2f80_2193_7077,
+        ),
+    ] {
+        let mut data: Vec<u8> = (0..64 * size).map(|k| (k * 167 + 13 + k / 7 * 29) as u8).collect();
+        for block in data.chunks_exact_mut(size) {
+            // Una escala `f16` de un tamaño normal.
+            block[1] = block[1] & 0x83 | 0x38;
+        }
+        let TensorArray::F32(got) = convert(dtype, &data, 64 * values).unwrap() else {
+            panic!("{dtype}")
+        };
+        assert_eq!([got[0], got[1], got[2]].map(f64::from), first, "{dtype}");
+        let bytes = got.iter().flat_map(|v| v.to_le_bytes());
+        let fnv = bytes.fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        assert_eq!(fnv, hash, "{dtype}");
+        assert!(convert(dtype, &data[1..], 64 * values).is_err(), "{dtype}");
+    }
 }

@@ -68,7 +68,7 @@ src/pyrandom.rs   PyRandom (MT19937 con semilla entera): random, uniform, gauss,
 src/unicode.rs    categorias, NFC/NFD/NFKC/NFKD, casefold, lower/upper, espacios, py_repr
 src/unicode_tables.rs  tablas de Unicode 15.1 (generadas, no editar a mano)
 src/blake2.rs     BLAKE2b con digest_size 1..64 y clave
-src/weights.rs    dtypes, f16/bf16, decuantizacion ggml (Q4_0..Q8_K) -> TensorArray; lectores
+src/weights.rs    dtypes, f16/bf16, decuantizacion ggml (Q4_0..Q8_K, IQ4_NL, IQ4_XS) -> TensorArray; lectores
                   SafetensorsReader, ShardedSafetensors y GGUFReader (mmap por libc), open_weights
 src/bpe.rs        BPETokenizer (tokenizer.json, GGUF gpt2), pre-tokenizadores a mano, chat Qwen3,
                   Utf8StreamDecoder (decodificador UTF-8 incremental)
@@ -240,6 +240,10 @@ SECURITY.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, CHANGELOG.md (Keep a Changelog
   segunda parte con tres bits mas. `8 * 127 * 63 * 128 * 256` cabe en un i32: no subir
   esos limites. Los bloques sin atipicos siguen el camino simple. Tras tocar esto,
   medir con `examples/llm_check.rs` (calidad) y `llm_bench.rs` (velocidad).
+- IQ4_XS e IQ4_NL (`TABLE` en lugar de los bits): los pesos salen de una tabla y llegan a
+  +-127, asi que dos productos llenan 16 bits. Con AVX2, SSE y NEON van con signo y sin
+  acumular en 16 bits; con VNNI, sin signo sumando 128 (`241 * 1016 * 32 * 256` cabe en
+  un i32) y restandolo con los minimos.
 - Generaciones simultaneas: un lote no cambia los bits de nadie, y una cache solo la
   toca quien la tiene. Nada de esto puede fallar si otra generacion se cancela o entra
   en panico (ver las pruebas de `tests/graph.rs`).
