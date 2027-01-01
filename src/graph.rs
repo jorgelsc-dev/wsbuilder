@@ -93,7 +93,7 @@ pub const DEFAULT_MAX_CONTEXT: usize = 4096;
 /// Expertos como mucho en una operación `moe`.
 pub const MAX_EXPERTS: i64 = 1024;
 /// Tokens del prompt calculados juntos (cada matriz se lee una vez por lote).
-pub const PREFILL_BATCH: usize = 32;
+pub const PREFILL_BATCH: usize = 64;
 /// Tokens que se proponen de una vez al escribir, si no se indica otra cosa
 /// ([`GraphModelOptions::lookup`]).
 pub const DEFAULT_LOOKUP: usize = 8;
@@ -3984,7 +3984,7 @@ impl<'c, M: Deref<Target = GraphModel>> GraphStream<'c, M> {
         if self.temperature <= 0.0 {
             return accel::argmax(&logits) as u32;
         }
-        let mut probabilities = accel::softmax(&logits);
+        let mut probabilities = self.model.accel.softmax(&logits);
         let options = SampleOptions {
             temperature: self.temperature,
             top_k: self.top_k,
