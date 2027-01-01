@@ -39,10 +39,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("| formato | simd | escribir | leer |\n| --- | --- | ---: | ---: |");
     for name in names.split(',') {
         let kind = MatrixDtype::from_name(name).ok_or_else(|| format!("formato desconocido: {name}"))?;
-        // Bytes sin el bit alto: ninguna escala es infinita.
-        let data = (0..ROWS * kind.row_bytes(COLS)?)
-            .map(|_| random() as u8 & 0x3b)
-            .collect();
+        let mut data: Vec<u8> = (0..ROWS * kind.row_bytes(COLS)?).map(|_| random() as u8).collect();
+        if kind.quantized() {
+            // Sin el bit alto, ninguna escala es infinita.
+            data.iter_mut().for_each(|byte| *byte &= 0x3b);
+        } else {
+            // El exponente, como el de los pesos de un modelo: de 0,004 a 0,5.
+            let size = kind.row_bytes(1)?;
+            for value in data.chunks_exact_mut(size) {
+                value[size - 1] = value[size - 1] & 0x80 | 0x3c - (value[0] & 1);
+            }
+        }
         let matrix = Matrix::from_bytes(ROWS, COLS, name, data)?;
         for &simd in SIMD_LEVELS.iter().filter(|&&level| level != "auto") {
             let options = AccelOptions {

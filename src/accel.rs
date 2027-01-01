@@ -25,7 +25,7 @@
 //! un contador atómico: el resultado no depende del número de hilos.
 
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -724,6 +724,79 @@ impl Drop for Pool {
     }
 }
 
+/// Un tramo de bloques, en su propia línea de caché: el primero que falta y el
+/// final, en las dos mitades.
+#[repr(align(64))]
+struct Span(AtomicU64);
+
+/// Los bloques de un trabajo, repartidos en un tramo seguido por hilo.
+///
+/// Leer seguido importa: al saltar de un sitio a otro se pierden las precargas. El
+/// hilo que termina el suyo se queda con la segunda mitad del mayor que quede, así
+/// que también leerá seguido, y ninguno espera a uno lento.
+struct Spans {
+    spans: Vec<Span>,
+    arrived: AtomicUsize,
+}
+
+impl Spans {
+    fn new(blocks: usize, threads: usize) -> Spans {
+        let count = threads.min(blocks).max(1);
+        let edge = |k: usize| (blocks * k / count) as u64;
+        Spans {
+            spans: (0..count)
+                .map(|k| Span(AtomicU64::new(edge(k) << 32 | edge(k + 1))))
+                .collect(),
+            arrived: AtomicUsize::new(0),
+        }
+    }
+
+    /// Cambia un tramo con bloques según `cut`, que da lo que queda y lo que se
+    /// lleva; `None` si está vacío.
+    fn split<T>(&self, index: usize, cut: impl Fn(u64, u64) -> ((u64, u64), T)) -> Option<T> {
+        let span = &self.spans[index].0;
+        let mut held = span.load(Ordering::Relaxed);
+        loop {
+            let (first, end) = (held >> 32, held & u64::from(u32::MAX));
+            if first >= end {
+                return None;
+            }
+            let ((first, end), taken) = cut(first, end);
+            match span.compare_exchange_weak(held, first << 32 | end, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return Some(taken),
+                Err(now) => held = now,
+            }
+        }
+    }
+
+    /// Llama a `work` con los bloques que le tocan a este hilo, hasta que no
+    /// quede ninguno por empezar.
+    fn run(&self, mut work: impl FnMut(usize)) {
+        let own = self.arrived.fetch_add(1, Ordering::Relaxed) % self.spans.len();
+        loop {
+            while let Some(block) = self.split(own, |first, end| ((first + 1, end), first)) {
+                work(block as usize);
+            }
+            let left = |index: &usize| {
+                let held = self.spans[*index].0.load(Ordering::Relaxed);
+                (held & u64::from(u32::MAX)).saturating_sub(held >> 32)
+            };
+            let Some(victim) = (0..self.spans.len()).filter(|index| left(index) > 0).max_by_key(left) else {
+                return;
+            };
+            let half = self.split(victim, |first, end| {
+                let middle = first + (end - first) / 2;
+                ((first, middle), (middle, end))
+            });
+            if let Some((first, end)) = half {
+                work(first as usize);
+                // Nadie más escribe en un tramo vacío.
+                self.spans[own].0.store(first + 1 << 32 | end, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 /// Puntero de salida compartido: cada hilo escribe índices distintos.
 #[derive(Clone, Copy)]
 struct OutPtr(*mut f64);
@@ -1349,19 +1422,15 @@ impl Accel {
     ) {
         let block_rows = (macs / row_macs.max(1)).max(1).next_multiple_of(group);
         let blocks = rows.div_ceil(block_rows);
-        let next = AtomicUsize::new(0);
+        let spans = Spans::new(blocks, self.threads);
         self.parallel(blocks, &|| {
             let mut work = worker();
-            loop {
-                let block = next.fetch_add(1, Ordering::Relaxed);
-                if block >= blocks {
-                    break;
-                }
+            spans.run(|block| {
                 let end = rows.min((block + 1) * block_rows);
                 for first in (block * block_rows..end).step_by(group) {
                     work(first, group.min(end - first));
                 }
-            }
+            });
         });
     }
 
@@ -1416,7 +1485,7 @@ impl Accel {
         };
         let (row_macs, put, acts) = (cols * count, &put, &acts);
         #[cfg(target_arch = "x86_64")]
-        if simd >= Simd::Avx2 && count > 1 {
+        if simd >= Simd::Avx2 && count > 2 {
             if size == 32 {
                 self.share_rows(rows, row_macs, self.fast_chunk_macs, panel::ROWS, || {
                     let mut panel = panel::SmallPanel::new(matrix, simd, acts);
@@ -1980,6 +2049,32 @@ mod tests {
                     assert_eq!(plain[1], one, "{dtype} {level} extreme={extreme}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn spans_give_every_block_once() {
+        for (blocks, threads) in [(1, 4), (3, 8), (100, 1), (1000, 4), (5000, 7)] {
+            let spans = Spans::new(blocks, threads);
+            let seen: Vec<AtomicUsize> = (0..blocks).map(|_| AtomicUsize::new(0)).collect();
+            // Más hilos que tramos, y uno lento al que los demás le quitan bloques.
+            std::thread::scope(|scope| {
+                for k in 0..threads + 1 {
+                    let (spans, seen) = (&spans, &seen);
+                    scope.spawn(move || {
+                        spans.run(|block| {
+                            seen[block].fetch_add(1, Ordering::Relaxed);
+                            if k == 0 {
+                                std::thread::sleep(Duration::from_micros(200));
+                            }
+                        })
+                    });
+                }
+            });
+            assert!(
+                seen.iter().all(|n| n.load(Ordering::Relaxed) == 1),
+                "{blocks} {threads}"
+            );
         }
     }
 
