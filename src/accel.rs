@@ -2287,6 +2287,11 @@ mod tests {
         x[900] = 90.0;
         for block in [32, 256] {
             let plain = Q8Activations::new(Simd::None, &x, block);
+            // Sin SIMD, los bloques con atípicos llevan además sus enteros enteros.
+            assert_eq!(plain.whole.len(), if plain.mixed.contains(&true) { x.len() } else { 0 });
+            for (k, &v) in plain.whole.iter().enumerate().filter(|(k, _)| plain.mixed[k / block]) {
+                assert_eq!(v, plain.times[k / 16] * i16::from(plain.q[k]) + i16::from(plain.low[k]));
+            }
             // Un bloque con `NaN` o infinitos no da ningún valor; uno de ceros, ceros.
             let bad: Vec<bool> = x.chunks(block).map(|x| x.iter().any(|v| !v.is_finite())).collect();
             assert!(plain.d.iter().zip(&bad).all(|(d, &bad)| d.is_nan() == bad));
