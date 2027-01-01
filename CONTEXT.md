@@ -88,7 +88,9 @@ src/graph.rs      read_graph_spec, GraphTokenizer, TensorStore, compilador de op
                   plantillas de chat, GraphModel (prefill por lotes y cancelable, forward_batch, duty),
                   GraphStream (propone tokens repetidos: Lookup, mismo texto), GraphBackend.
                   graph/shared.rs: conversaciones ya leidas (Conversations) y lotes de las generaciones
-                  simultaneas (Batches: la primera que llega calcula los de todas)
+                  simultaneas (Batches: la primera que llega calcula los de todas).
+                  graph/draft.rs: modelo borrador (Draft propone segun su confianza y los tiempos medidos,
+                  Pace; mismo texto; no actua con otras generaciones a la vez)
 src/graph_convert.rs ARCHITECTURES, build_graph desde metadatos GGUF, convert_to_graph, GGUFWeights
                   (mmap + precarga con sendfile), open_gguf, graph_tensors
 src/models.rs     import_weights, import_gguf, import_model, Model (save atomico, graph, chat, import_weights)

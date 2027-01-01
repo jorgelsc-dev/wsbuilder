@@ -601,6 +601,14 @@ install_llm(&mut app, Some(store.into()), LlmRoutes::default())?;  // /api/llm/*
   repeat parts of the text are checked in batches, without changing the result
   (`GraphModelOptions::lookup`), and `GraphModelOptions::duty` adds pauses so
   that the machine heats up less.
+- **Draft model** (`graph.rs`, `llm.rs`): a small model writes ahead and the large one
+  checks several tokens in one batch; the text is the same. Time is measured while
+  writing, and the draft steps aside when it does not pay off. `ModelStore::load` sets
+  it by itself if another stored model has the same architecture and vocabulary and a
+  quarter of the size or less; by hand, use `GraphModel::set_draft`. With Qwen3 8B and
+  0.6B (`Q4_K_M`, 4 cores with AVX-512) code comes out up to 1.7 times faster and prose
+  1.1 to 1.2; with 4B, code 1.2 to 1.4 and prose about the same. It also takes the memory of the small one.
+  `examples/llm_bench.rs` measures it on your machine.
 - **GGUF** (`graph_convert.rs`): a `.gguf` runs as is, memory-mapped and
   preloaded into the page cache, or is converted to the graph format
   (F32/F16/BF16, quantized ones byte for byte).

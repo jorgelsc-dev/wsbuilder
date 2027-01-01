@@ -47,6 +47,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+mod draft;
 mod saved;
 mod shared;
 
@@ -2919,6 +2920,8 @@ pub struct GraphModel {
     conversations: Arc<shared::Conversations>,
     batches: Arc<shared::Batches>,
     lookup: usize,
+    draft: Mutex<Option<Arc<GraphModel>>>,
+    times: Arc<draft::Times>,
     /// Segundos de pausa por segundo de cálculo.
     rest: f64,
     /// Nanosegundos de cálculo desde la última pausa.
@@ -3124,6 +3127,8 @@ impl GraphModel {
             conversations: Arc::default(),
             batches: Arc::default(),
             lookup: options.lookup.unwrap_or(DEFAULT_LOOKUP),
+            draft: Mutex::new(None),
+            times: Arc::default(),
             rest,
             worked: AtomicU64::new(0),
         };
@@ -3166,6 +3171,33 @@ impl GraphModel {
         let weights = safe_path(&base_dir, spec.get("weights"), "weights")?;
         let reader = ModelReader::open(&weights)?;
         GraphModel::new(spec, Box::new(reader), tokenizer, Some(path), options)
+    }
+
+    /// Un modelo más pequeño con el mismo vocabulario que escribe por delante: este
+    /// comprueba en un lote los tokens que propone.
+    ///
+    /// El texto es el mismo que sin él, con cualquier temperatura, y se escribe antes si
+    /// el borrador acierta. Las generaciones miden el tiempo y lo apartan mientras no
+    /// compensa, o si hay otras a la vez, que ya comparten los lotes. Conviene uno de la
+    /// misma familia de una décima a una cuarta parte del tamaño, cargado con el
+    /// [`backend`](GraphModelOptions::backend) de este ([`accel`](Self::accel)) para que
+    /// no compitan por los núcleos. Si su vocabulario es otro, `ValueError`.
+    pub fn set_draft(&self, draft: Option<Arc<GraphModel>>) -> GraphResult<()> {
+        if let Some(draft) = &draft {
+            if !draft::same_tokens(self, draft) {
+                return value_err(format!(
+                    "the draft model {} has another vocabulary",
+                    py_repr(&draft.name)
+                ));
+            }
+        }
+        *self.draft.lock().unwrap_or_else(|e| e.into_inner()) = draft;
+        Ok(())
+    }
+
+    /// El modelo borrador ([`set_draft`](Self::set_draft)).
+    pub fn draft(&self) -> Option<Arc<GraphModel>> {
+        self.draft.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// El nombre del backend: `native`, `process` o `reference`.
@@ -3610,6 +3642,7 @@ impl GraphModel {
         self.closed.store(true, Ordering::SeqCst);
         self.compiled.write().unwrap_or_else(|e| e.into_inner()).take();
         self.conversations.close();
+        self.draft.lock().unwrap_or_else(|e| e.into_inner()).take();
         if self.owns_store {
             self.store.close();
         }
@@ -3689,15 +3722,36 @@ pub struct GraphStream<'c, M: Deref<Target = GraphModel>> {
     pub completion_tokens: usize,
     /// Posiciones del prompt reutilizadas de la caché.
     pub cached_tokens: usize,
-    /// Tokens propuestos por repetición y cuántos eligió el modelo.
+    /// Tokens propuestos, por repetición o por el borrador, y cuántos eligió el modelo.
     pub proposed_tokens: usize,
     pub accepted_tokens: usize,
     lookup: Lookup,
+    draft: Option<draft::Draft>,
     /// Propuestas ya calculadas: el token y los logits que lo siguen.
     ready: VecDeque<(u32, Vec<f64>)>,
-    /// Tamaño y aciertos de la última propuesta.
+    /// Tamaño y aciertos de la última propuesta por repetición, y lo que tardó el último
+    /// lote.
     lookup_size: usize,
-    lookup_hits: usize,
+    hits: usize,
+    seconds: f64,
+}
+
+/// Divide por `penalty` los logits positivos, y multiplica los demás, de los últimos
+/// [`REPEAT_WINDOW`] tokens de `tokens` seguidos de `more`.
+fn penalize(logits: &mut [f64], tokens: &[u32], more: &[u32], penalty: f64) {
+    if penalty == 0.0 || penalty == 1.0 {
+        return;
+    }
+    let recent = more.iter().rev().chain(tokens.iter().rev()).take(REPEAT_WINDOW);
+    for index in recent.copied().collect::<HashSet<u32>>() {
+        if let Some(value) = logits.get_mut(index as usize) {
+            *value = if *value > 0.0 {
+                *value / penalty
+            } else {
+                *value * penalty
+            };
+        }
+    }
 }
 
 /// Propone los tokens que siguieron antes a los últimos escritos.
@@ -3802,6 +3856,7 @@ impl<'c, M: Deref<Target = GraphModel>> GraphStream<'c, M> {
         };
         let decoder = model.tokenizer.as_ref().map(|_| Utf8StreamDecoder::new());
         let lookup = Lookup::new(model.lookup);
+        let draft = draft::Draft::new(&model, prompt_ids.len());
         Ok(GraphStream {
             prompt_tokens: prompt_ids.len(),
             tokens: prompt_ids.clone(),
@@ -3827,9 +3882,11 @@ impl<'c, M: Deref<Target = GraphModel>> GraphStream<'c, M> {
             proposed_tokens: 0,
             accepted_tokens: 0,
             lookup,
+            draft,
             ready: VecDeque::new(),
             lookup_size: 0,
-            lookup_hits: 0,
+            hits: 0,
+            seconds: 0.0,
         })
     }
 
@@ -3901,28 +3958,51 @@ impl<'c, M: Deref<Target = GraphModel>> GraphStream<'c, M> {
         if let Some((token, logits)) = self.ready.pop_front() {
             if token == last {
                 self.accepted_tokens += 1;
-                self.lookup_hits += 1;
+                self.hits += 1;
                 return Ok(logits);
             }
             self.settle()?;
         }
         if self.lookup_size > 0 {
-            self.lookup.learn(self.lookup_size, self.lookup_hits);
-            (self.lookup_size, self.lookup_hits) = (0, 0);
+            self.lookup.learn(self.lookup_size, self.hits);
+        } else if let Some(draft) = &mut self.draft {
+            draft.learn(self.seconds, self.hits + 1);
         }
+        (self.lookup_size, self.hits) = (0, 0);
         // `remaining` son los tokens que aún se pueden pedir después de este.
         let limit = self.remaining.min(self.model.max_context - self.tokens.len());
-        let draft = self.lookup.propose(&self.tokens, limit);
-        let cache = self.cache.get();
-        if !draft.is_empty() {
-            (self.lookup_size, self.proposed_tokens) = (draft.len(), self.proposed_tokens + draft.len());
+        let mut draft = self.lookup.propose(&self.tokens, limit);
+        self.lookup_size = draft.len();
+        // Con otras generaciones, los lotes ya van llenos, y el borrador las haría esperar.
+        let alone = self.draft.is_some() && self.seat.alone();
+        if let (true, true, Some(small)) = (draft.is_empty(), alone, &mut self.draft) {
+            let choice = draft::Choice {
+                temperature: self.temperature,
+                repeat_penalty: self.repeat_penalty,
+            };
+            draft = small.propose(&self.model, &self.tokens, limit, &choice);
         }
+        self.proposed_tokens += draft.len();
+        let cache = self.cache.get();
         let batch: Vec<u32> = std::iter::once(last).chain(draft.iter().copied()).collect();
+        let started = Instant::now();
         let logits = self.seat.pass(&self.model, &batch, cache, true, &mut || true)?;
+        self.seconds = started.elapsed().as_secs_f64();
+        if alone {
+            self.model.times.measure(batch.len(), self.seconds);
+        }
         let mut logits = logits.unwrap_or_default().into_iter();
         let first = logits.next().unwrap_or_default();
         self.ready = draft.into_iter().zip(logits).collect();
         Ok(first)
+    }
+
+    /// Deja el sitio en los lotes y quita de la caché las propuestas sin usar.
+    fn finish(&mut self) -> GraphResult<()> {
+        self.done = true;
+        self.draft = None;
+        self.seat.leave();
+        self.settle()
     }
 
     /// Quita de la caché las propuestas que no se usaron.
@@ -3939,19 +4019,7 @@ impl<'c, M: Deref<Target = GraphModel>> GraphStream<'c, M> {
             }
         }
         if let Some(penalty) = self.repeat_penalty {
-            if penalty != 0.0 && penalty != 1.0 {
-                let start = self.tokens.len().saturating_sub(REPEAT_WINDOW);
-                let recent: HashSet<u32> = self.tokens[start..].iter().copied().collect();
-                for index in recent {
-                    if let Some(value) = logits.get_mut(index as usize) {
-                        *value = if *value > 0.0 {
-                            *value / penalty
-                        } else {
-                            *value * penalty
-                        };
-                    }
-                }
-            }
+            penalize(&mut logits, &self.tokens, &[], penalty);
         }
         if self.temperature <= 0.0 {
             return accel::argmax(&logits) as u32;
@@ -4003,8 +4071,7 @@ impl<'c, M: Deref<Target = GraphModel>> GraphStream<'c, M> {
                     .min();
                 if let Some(cut) = cut {
                     self.finish_reason = "stop";
-                    self.done = true;
-                    self.settle()?;
+                    self.finish()?;
                     let piece = self.pending[..cut].to_string();
                     self.pending.clear();
                     return Ok((!piece.is_empty()).then_some(piece));
@@ -4024,8 +4091,7 @@ impl<'c, M: Deref<Target = GraphModel>> GraphStream<'c, M> {
                 return Ok(Some(std::mem::take(&mut self.pending)));
             }
         }
-        self.done = true;
-        self.settle()?;
+        self.finish()?;
         if let Some(decoder) = self.decoder.as_mut() {
             self.pending.push_str(&decoder.flush());
         }

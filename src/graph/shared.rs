@@ -140,6 +140,8 @@ struct State {
     busy: bool,
     waiting: VecDeque<Job>,
     done: HashMap<u64, Job>,
+    /// Generaciones empezadas y sin terminar.
+    writing: HashSet<u64>,
     /// Generaciones del último lote que aún no han pedido el token siguiente.
     expected: HashSet<u64>,
     /// Lo que tardó el último lote.
@@ -194,7 +196,20 @@ pub(super) struct Seat {
 
 impl Drop for Seat {
     fn drop(&mut self) {
+        self.leave();
+    }
+}
+
+impl Seat {
+    /// `true` si no hay otra generación en marcha.
+    pub(super) fn alone(&self) -> bool {
+        self.batches.lock().writing.iter().all(|&seat| seat == self.id)
+    }
+
+    /// Deja el sitio: los demás no la esperan.
+    pub(super) fn leave(&self) {
         let mut state = self.batches.lock();
+        state.writing.remove(&self.id);
         state.expected.remove(&self.id);
         state.done.remove(&self.id);
         drop(state);
@@ -228,6 +243,7 @@ impl Seat {
         let batches = &*self.batches;
         let mut state = batches.lock();
         state.expected.remove(&self.id);
+        state.writing.insert(self.id);
         state.waiting.push_back(Job {
             seat: self.id,
             ids: ids.to_vec(),

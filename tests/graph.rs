@@ -2,7 +2,8 @@
 //! da lo mismo que un paso por token, y el núcleo nativo (int8 y caché `f16`) no
 //! depende de los hilos ni de la CPU y se parece al de referencia. Una caché
 //! guardada en un fichero sigue donde estaba, y ni proponer tokens, ni recordar
-//! conversaciones, ni calcular varias a la vez cambian lo que se escribe.
+//! conversaciones, ni calcular varias a la vez, ni un modelo borrador cambian lo que se
+//! escribe.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,6 +21,12 @@ const VOCAB: usize = 48;
 struct Tiny {
     /// El fichero de pesos que dice tener.
     file: Option<PathBuf>,
+    /// Otros pesos.
+    seed: u64,
+    /// Con una salida mayor, casi toda la probabilidad va a un token.
+    sure: bool,
+    /// Bloques de más, que suman cero: el mismo resultado, más despacio.
+    idle: usize,
 }
 
 fn shape(name: &str) -> Vec<usize> {
@@ -34,14 +41,20 @@ fn shape(name: &str) -> Vec<usize> {
 }
 
 /// Bloques Q8_0: una escala `f16` de 2^-10 y 32 valores pseudoaleatorios.
-fn blocks(name: &str) -> Vec<u8> {
+fn blocks(name: &str, tiny: &Tiny) -> Vec<u8> {
     let mut state = name
         .bytes()
-        .fold(17u64, |s, b| s.wrapping_mul(31).wrapping_add(b as u64));
+        .fold(17 + tiny.seed, |s, b| s.wrapping_mul(31).wrapping_add(b as u64));
     let count = shape(name).iter().product::<usize>() / 32;
+    let block = name.strip_prefix('b').and_then(|rest| rest.split_once('.'));
+    let block = block.and_then(|(block, part)| Some((block.parse::<usize>().ok()?, part)));
+    if matches!(block, Some((2.., "o" | "down"))) {
+        return vec![0; count * 34];
+    }
     let mut out = Vec::with_capacity(count * 34);
     for _ in 0..count {
-        out.extend(0x1400u16.to_le_bytes());
+        let scale = if tiny.sure && name == "head" { 0x2400u16 } else { 0x1400 };
+        out.extend(scale.to_le_bytes());
         for _ in 0..32 {
             state = state
                 .wrapping_mul(6364136223846793005)
@@ -58,7 +71,7 @@ impl TensorStore for Tiny {
     }
     fn names(&self) -> Vec<String> {
         let mut names: Vec<String> = ["embed", "head", "norm"].map(String::from).into();
-        for block in 0..2 {
+        for block in 0..2 + self.idle {
             names.extend(["norm", "q", "k", "v", "o", "gate", "up", "down"].map(|part| format!("b{block}.{part}")));
         }
         names
@@ -77,12 +90,12 @@ impl TensorStore for Tiny {
         if size.len() == 1 {
             return Ok(vec![1.0; size[0]]);
         }
-        let values = blocks(name);
+        let values = blocks(name, self);
         let values = values.chunks_exact(34).flat_map(|b| b[2..].iter());
         Ok(values.map(|&v| v as i8 as f64 / 1024.0).collect())
     }
     fn matrix_source(&self, name: &str) -> GraphResult<MatrixSource> {
-        Ok(MatrixSource::Parts(vec![MatrixPart::Owned(blocks(name))]))
+        Ok(MatrixSource::Parts(vec![MatrixPart::Owned(blocks(name, self))]))
     }
     fn row_reads(&self, _name: &str) -> bool {
         true
@@ -91,7 +104,7 @@ impl TensorStore for Tiny {
         Ok(self.values(name)?[index * HIDDEN..(index + 1) * HIDDEN].to_vec())
     }
     fn raw(&self, name: &str) -> GraphResult<Vec<u8>> {
-        Ok(blocks(name))
+        Ok(blocks(name, self))
     }
     fn parameter_count(&self) -> usize {
         0
@@ -141,7 +154,8 @@ fn model_with(store: Tiny, name: &str, threads: usize, simd: &str, options: Grap
         backend: Some(Arc::new(Accel::with_options(name, accel).unwrap())),
         ..options
     };
-    GraphModel::new(Json::parse(SPEC).unwrap(), Box::new(store), None, None, &options).unwrap()
+    let spec = SPEC.replace("\"count\": 2", &format!("\"count\": {}", 2 + store.idle));
+    GraphModel::new(Json::parse(&spec).unwrap(), Box::new(store), None, None, &options).unwrap()
 }
 
 /// Los logits tras `ids`, con prefill por lotes o paso a paso.
@@ -232,6 +246,7 @@ fn a_saved_cache_continues_where_it_was() {
     let load = |name: &str| {
         let store = Tiny {
             file: Some(weights.clone()),
+            ..Tiny::default()
         };
         model_from(store, name, 2, "auto")
     };
@@ -501,4 +516,98 @@ fn simultaneous_generations_give_the_same_text() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         });
     }
+}
+
+#[test]
+fn a_draft_model_does_not_change_the_text() {
+    let prompt = ids(30);
+    let load = |seed: u64, idle: usize, name: &str| {
+        let options = GraphModelOptions {
+            lookup: Some(0),
+            ..GraphModelOptions::default()
+        };
+        let store = Tiny {
+            seed,
+            sure: true,
+            idle,
+            ..Tiny::default()
+        };
+        Arc::new(model_with(store, name, 2, "auto", options))
+    };
+    for name in ["native", "reference"] {
+        let model = load(0, 8, name);
+        let run = |options: &GenerateOptions| {
+            let mut cache = model.new_cache();
+            let mut stream = GraphModel::stream_ids(&*model, prompt.clone(), Some(&mut cache), options).unwrap();
+            stream.text().unwrap();
+            assert!(stream.accepted_tokens <= stream.proposed_tokens);
+            let counts = (stream.proposed_tokens, stream.accepted_tokens);
+            let result = (stream.tokens().to_vec(), stream.finish_reason, stream.completion_tokens);
+            // Las propuestas sin usar no se quedan en la caché.
+            assert_eq!(cache.common_prefix(&result.0), cache.length);
+            assert!(cache.length + 1 >= result.0.len());
+            (result, counts)
+        };
+        // Uno que acierta siempre y otro que no tiene nada que ver.
+        let (twin, stranger) = (load(0, 0, name), load(9, 0, name));
+        let mut accepted = 0;
+        for (temperature, repeat_penalty) in [(0.0, 1.0), (0.0, 1.1), (0.8, 1.0)] {
+            for max_tokens in [1, 2, 9, 100] {
+                let options = GenerateOptions {
+                    max_tokens: Some(max_tokens),
+                    temperature: Some(temperature),
+                    repeat_penalty: Some(repeat_penalty),
+                    seed: Some(3),
+                    ..GenerateOptions::default()
+                };
+                model.set_draft(None).unwrap();
+                let (expected, none) = run(&options);
+                assert_eq!(none, (0, 0));
+                for draft in [&twin, &stranger] {
+                    model.set_draft(Some(draft.clone())).unwrap();
+                    let (got, counts) = run(&options);
+                    assert_eq!(
+                        got, expected,
+                        "{name} temperature={temperature} max_tokens={max_tokens}"
+                    );
+                    accepted += counts.1;
+                }
+            }
+        }
+        assert!(accepted > 0, "{name}");
+
+        // Si el borrador se cierra, el modelo sigue solo.
+        let options = greedy(40);
+        let expected = run(&options).0;
+        twin.close();
+        model.set_draft(Some(twin)).unwrap();
+        assert_eq!(run(&options), (expected, (0, 0)));
+    }
+}
+
+#[test]
+fn a_draft_model_works_with_simultaneous_generations() {
+    let (plain, model) = (model("native", 2, "auto"), model("native", 2, "auto"));
+    model
+        .set_draft(Some(Arc::new(self::model("native", 2, "auto"))))
+        .unwrap();
+    let options = |k: usize| GenerateOptions {
+        temperature: Some(if k % 2 == 0 { 0.0 } else { 0.7 }),
+        seed: Some(k as i64),
+        ..greedy(60)
+    };
+    let prompt = |k: usize| ids(20 + 9 * k);
+    let alone: Vec<Vec<u32>> = (0..4).map(|k| write(&plain, &prompt(k), &options(k)).0).collect();
+    std::thread::scope(|scope| {
+        for (k, expected) in alone.iter().enumerate() {
+            let (model, prompt, options) = (&model, prompt(k), options(k));
+            scope.spawn(move || {
+                for _ in 0..4 {
+                    assert_eq!(&write(model, &prompt, &options).0, expected, "{k}");
+                }
+            });
+        }
+    });
+    model.close();
+    assert!(model.draft().is_none());
 }

@@ -1693,7 +1693,9 @@ impl ModelStore {
     /// Un [`LanguageModel`] de un modelo guardado (cacheado por id; [`unload`](Self::unload) lo suelta).
     ///
     /// Los `wsbuilder.bytelm` corren con [`NativeBackend`]; los grafos y los
-    /// GGUF (tal cual, sin convertir) con [`LanguageModel::from_graph`].
+    /// GGUF (tal cual, sin convertir) con [`LanguageModel::from_graph`]. Si hay guardado
+    /// otro mucho más pequeño con el mismo vocabulario, este lo usa de borrador
+    /// ([`GraphModel::set_draft`]): el texto es el mismo y se escribe antes.
     /// `NotImplementedError` para un modelo que ningún backend ejecuta.
     pub fn load(&self, model_id: &str, options: &LoadOptions) -> LlmResult<Arc<LanguageModel>> {
         let mut loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
@@ -1703,11 +1705,41 @@ impl ModelStore {
         let record = self.get(model_id)?;
         let model = match &self.loader {
             Some(loader) => loader(&record, options)?,
+            None if GRAPH_FORMATS.contains(&record.format.as_str()) => {
+                let model = graph_model(&record.path(), options)?;
+                self.find_draft(&record, &model);
+                graph_language_model(model, options, Some(&record.id))
+            }
             None => native_loader(&record, options)?,
         };
         let model = Arc::new(model);
         loaded.insert(model_id.to_string(), model.clone());
         Ok(model)
+    }
+
+    /// Da a `model`, el de `record`, el borrador más pequeño que sirva: uno guardado de la
+    /// misma arquitectura, con el mismo vocabulario y una cuarta parte de su tamaño o menos.
+    fn find_draft(&self, record: &ModelRecord, model: &GraphModel) {
+        let architecture = record.summary.get("architecture");
+        let mut small: Vec<ModelRecord> = self.list();
+        small.retain(|other| {
+            GRAPH_FORMATS.contains(&other.format.as_str())
+                && other.size <= record.size / DRAFT_SHARE
+                && other.summary.get("architecture") == architecture
+        });
+        small.sort_by_key(|other| other.size);
+        let options = GraphModelOptions {
+            backend: Some(model.accel().clone()),
+            max_context: Some(model.max_context),
+            ..GraphModelOptions::default()
+        };
+        for other in small {
+            // Solo sirve para ir más deprisa: si uno no se puede usar, se prueba otro.
+            let draft = GraphModel::load(other.path(), &options);
+            if draft.is_ok_and(|draft| model.set_draft(Some(Arc::new(draft))).is_ok()) {
+                return;
+            }
+        }
     }
 
     /// Guarda un modelo ([`ByteLanguageModel`], [`NeuralNetwork`]) en el almacén.
@@ -1749,11 +1781,29 @@ impl ModelStore {
     }
 }
 
+/// Formatos que ejecuta [`GraphModel`].
+const GRAPH_FORMATS: [&str; 2] = ["graph", "gguf"];
+/// Cuántas veces menor tiene que ser un borrador para compensar.
+const DRAFT_SHARE: u64 = 4;
+
+fn graph_model(path: &Path, options: &LoadOptions) -> LlmResult<GraphModel> {
+    let options = GraphModelOptions {
+        max_context: options.max_context,
+        accel: options.accel.clone(),
+        ..GraphModelOptions::default()
+    };
+    Ok(GraphModel::load(path, &options)?)
+}
+
+fn graph_language_model(model: GraphModel, options: &LoadOptions, name: Option<&str>) -> LanguageModel {
+    let model_name = model.name.clone();
+    let backend = GraphBackend::new(Arc::new(model), options.defaults.clone());
+    LanguageModel::new(Box::new(backend), Some(name.unwrap_or(&model_name)))
+}
+
+/// Carga un modelo que no ejecuta [`GraphModel`].
 fn native_loader(record: &ModelRecord, options: &LoadOptions) -> LlmResult<LanguageModel> {
     let architecture = record.summary.get("architecture").cloned().unwrap_or(Json::Null);
-    if record.format == "graph" || record.format == "gguf" {
-        return LanguageModel::from_graph(record.path(), options, Some(&record.id));
-    }
     if WEIGHT_FORMATS.contains(&record.format.as_str()) {
         return Err(LlmError::NotImplemented(format!(
             "{} is a {} weights file (architecture {}); a lone safetensors file has no config or tokenizer \
@@ -2226,15 +2276,11 @@ impl LanguageModel {
 
     /// Un grafo (`model.json`, su directorio o un `.gguf`) ejecutado por [`GraphModel`].
     pub fn from_graph(path: impl AsRef<Path>, options: &LoadOptions, name: Option<&str>) -> LlmResult<LanguageModel> {
-        let graph_options = GraphModelOptions {
-            max_context: options.max_context,
-            accel: options.accel.clone(),
-            ..GraphModelOptions::default()
-        };
-        let model = GraphModel::load(path, &graph_options)?;
-        let model_name = model.name.clone();
-        let backend = GraphBackend::new(Arc::new(model), options.defaults.clone());
-        Ok(LanguageModel::new(Box::new(backend), Some(name.unwrap_or(&model_name))))
+        Ok(graph_language_model(
+            graph_model(path.as_ref(), options)?,
+            options,
+            name,
+        ))
     }
 
     /// Un servidor con la API de OpenAI.
@@ -3137,5 +3183,61 @@ mod tests {
             value.py_dumps(true),
             "{\"content\": \"\\u00f1\\ud83d\\ude00\", \"n\": [1, null]}"
         );
+    }
+    #[test]
+    fn a_small_stored_model_is_the_draft() {
+        /// Un grafo mínimo: la matriz de entrada y la de salida.
+        fn add(store: &ModelStore, id: &str, vocab: usize, size: u64, architecture: &str) -> ModelRecord {
+            let directory = store.root.join(id);
+            fs::create_dir_all(&directory).unwrap();
+            let values = vec![0.5f64; vocab * 4];
+            let mut weights = ModelWriter::new(Some(architecture), Some(id));
+            for name in ["embed", "head"] {
+                weights
+                    .add_tensor(name, &values, Some(&[vocab, 4]), "F32", "base64")
+                    .unwrap();
+            }
+            weights.write(directory.join("w.ndjson")).unwrap();
+            let spec = format!(
+                r#"{{"format": "wsbuilder-graph", "version": 1, "name": "{id}", "weights": "w.ndjson",
+                "config": {{"context_length": 64}}, "generation": {{}}, "graph": {{"embed": {{"weight": "embed"}},
+                "blocks": {{"count": 1, "ops": [{{"op": "silu", "in": ["x"], "out": "x"}}]}},
+                "head": {{"ops": [{{"op": "linear", "in": ["x"], "out": "logits", "weight": "head"}}]}}}}}}"#
+            );
+            fs::write(directory.join("model.json"), spec).unwrap();
+            let manifest = obj!(
+                "id" => id, "filename" => "model.json", "format" => "graph", "size" => size,
+                "summary" => obj!("architecture" => architecture)
+            );
+            fs::write(directory.join(MANIFEST), manifest.dump()).unwrap();
+            store.get(id).unwrap()
+        }
+        let root = std::env::temp_dir().join(format!("wsbuilder-draft-{}", random_hex()));
+        let store = ModelStore::new(Some(&root)).unwrap();
+        let big = add(&store, "big", 8, 1000, "tiny");
+        let draft = || {
+            let model = graph_model(&big.path(), &LoadOptions::default()).unwrap();
+            store.find_draft(&big, &model);
+            model.draft().map(|draft| draft.name.clone())
+        };
+        assert_eq!(draft(), None);
+        // Otro vocabulario, otra arquitectura o demasiado grande.
+        add(&store, "words", 9, 10, "tiny");
+        add(&store, "other", 8, 10, "else");
+        add(&store, "close", 8, 251, "tiny");
+        assert_eq!(draft(), None);
+        add(&store, "quarter", 8, 250, "tiny");
+        assert_eq!(draft().as_deref(), Some("quarter"));
+        add(&store, "tenth", 8, 100, "tiny");
+        assert_eq!(draft().as_deref(), Some("tenth"));
+        // A mano, el vocabulario distinto es un error.
+        let load = |id: &str| graph_model(&store.get(id).unwrap().path(), &LoadOptions::default()).unwrap();
+        let error = load("big").set_draft(Some(Arc::new(load("words")))).unwrap_err();
+        assert_eq!(error.to_string(), "the draft model 'words' has another vocabulary");
+        // Y se carga igual desde fuera.
+        let model = store.load("big", &LoadOptions::default()).unwrap();
+        assert_eq!(model.name, "big");
+        store.close();
+        fs::remove_dir_all(&root).unwrap();
     }
 }

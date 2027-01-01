@@ -600,6 +600,14 @@ install_llm(&mut app, Some(almacen.into()), LlmRoutes::default())?;  // /api/llm
   repiten partes del texto se comprueban por lotes, sin cambiar el resultado
   (`GraphModelOptions::lookup`), y `GraphModelOptions::duty` intercala pausas
   para que el equipo se caliente menos.
+- **Modelo borrador** (`graph.rs`, `llm.rs`): un modelo pequeño escribe por delante y
+  el grande comprueba varios tokens en un lote; el texto es el mismo. Se mide mientras
+  se escribe, y el borrador se aparta si no compensa. `ModelStore::load` lo pone solo si
+  hay guardado otro de la misma arquitectura y vocabulario que ocupe la cuarta parte o
+  menos; a mano, con `GraphModel::set_draft`. Con Qwen3 8B y 0.6B (`Q4_K_M`, 4 núcleos
+  con AVX-512) el código sale hasta 1,7 veces más rápido y la prosa, entre 1,1 y 1,2;
+  con 4B, el código entre 1,2 y 1,4 y la prosa casi igual. Ocupa además la memoria del pequeño. `examples/llm_bench.rs` lo mide
+  en tu equipo.
 - **GGUF** (`graph_convert.rs`): un `.gguf` se ejecuta tal cual, proyectado
   en memoria y precargado en la caché de páginas, o se convierte al formato
   de grafo (F32/F16/BF16, cuantizados byte a byte).
