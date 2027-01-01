@@ -1,7 +1,8 @@
 //! El motor de grafos con un modelo diminuto en memoria: el prefill por lotes
-//! da lo mismo que un paso por token, y el modo `fast` (int8 y caché `f16`) no
-//! depende de los hilos ni de AVX2 y se parece al exacto. Una caché guardada en
-//! un fichero sigue donde estaba, y proponer tokens no cambia lo que se escribe.
+//! da lo mismo que un paso por token, y el núcleo nativo (int8 y caché `f16`) no
+//! depende de los hilos ni de la CPU y se parece al de referencia. Una caché
+//! guardada en un fichero sigue donde estaba, y ni proponer tokens, ni recordar
+//! conversaciones, ni calcular varias a la vez cambian lo que se escribe.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -122,27 +123,19 @@ const SPEC: &str = r#"{"format": "wsbuilder-graph", "version": 1, "weights": "w"
 "head": {"ops": [{"op": "rms_norm", "in": ["x"], "out": "x", "weight": "norm", "eps": 1e-6},
  {"op": "linear", "in": ["x"], "out": "logits", "weight": "head"}]}}}"#;
 
-fn model(name: &str, fast: bool, threads: usize, simd: &str) -> GraphModel {
-    model_from(Tiny::default(), name, fast, threads, simd)
+fn model(name: &str, threads: usize, simd: &str) -> GraphModel {
+    model_from(Tiny::default(), name, threads, simd)
 }
 
-fn model_from(store: Tiny, name: &str, fast: bool, threads: usize, simd: &str) -> GraphModel {
-    model_with(store, name, fast, threads, simd, GraphModelOptions::default())
+fn model_from(store: Tiny, name: &str, threads: usize, simd: &str) -> GraphModel {
+    model_with(store, name, threads, simd, GraphModelOptions::default())
 }
 
-fn model_with(
-    store: Tiny,
-    name: &str,
-    fast: bool,
-    threads: usize,
-    simd: &str,
-    options: GraphModelOptions,
-) -> GraphModel {
+fn model_with(store: Tiny, name: &str, threads: usize, simd: &str, options: GraphModelOptions) -> GraphModel {
     let accel = AccelOptions {
         threads: Some(threads),
         chunk_macs: Some(256),
         simd: Some(simd.into()),
-        fast: Some(fast),
     };
     let options = GraphModelOptions {
         backend: Some(Arc::new(Accel::with_options(name, accel).unwrap())),
@@ -173,13 +166,13 @@ fn ids(count: usize) -> Vec<u32> {
 fn prefill_matches_one_step_per_token() {
     // Más de un lote de prefill (32), y uno incompleto.
     let ids = ids(45);
-    for (name, fast) in [("native", false), ("native", true), ("reference", false)] {
-        let expected = logits(&model(name, fast, 1, "none"), &ids, false).0;
+    for name in ["native", "reference"] {
+        let expected = logits(&model(name, 1, "none"), &ids, false).0;
         assert!(expected.iter().all(|v| v.is_finite()) && expected.iter().any(|v| *v != expected[0]));
         for threads in [1, 4] {
             for simd in ["none", "auto"] {
-                let model = model(name, fast, threads, simd);
-                let ctx = format!("{name} fast={fast} threads={threads} simd={simd}");
+                let model = model(name, threads, simd);
+                let ctx = format!("{name} threads={threads} simd={simd}");
                 assert_eq!(logits(&model, &ids, true).0, expected, "{ctx} prefill");
                 assert_eq!(logits(&model, &ids, false).0, expected, "{ctx} steps");
             }
@@ -188,10 +181,10 @@ fn prefill_matches_one_step_per_token() {
 }
 
 #[test]
-fn the_fast_mode_stays_close_to_the_exact_one() {
+fn the_native_kernel_stays_close_to_the_reference() {
     let ids = ids(40);
-    let exact = logits(&model("native", false, 2, "auto"), &ids, true).0;
-    let fast = logits(&model("native", true, 2, "auto"), &ids, true).0;
+    let exact = logits(&model("reference", 2, "auto"), &ids, true).0;
+    let fast = logits(&model("native", 2, "auto"), &ids, true).0;
     let size = exact.iter().map(|v| v * v).sum::<f64>().sqrt();
     let error = exact
         .iter()
@@ -205,24 +198,24 @@ fn the_fast_mode_stays_close_to_the_exact_one() {
 #[test]
 fn a_cache_is_cut_and_reused() {
     let (first, second) = (ids(20), [ids(12), vec![3, 5, 9]].concat());
-    for fast in [false, true] {
-        let model = model("native", fast, 2, "auto");
+    for name in ["native", "reference"] {
+        let model = model(name, 2, "auto");
         let mut cache = logits(&model, &first, true).1;
         assert_eq!(cache.common_prefix(&second), 12);
         cache.truncate(12).unwrap();
         model.prefill(&second[12..14], &mut cache).unwrap();
         let reused = model.forward(second[14], 14, &mut cache).unwrap();
-        assert_eq!(reused, logits(&model, &second, true).0, "fast={fast}");
+        assert_eq!(reused, logits(&model, &second, true).0, "{name}");
         assert_eq!((cache.length, &cache.tokens), (15, &second));
         assert!(cache.truncate(16).is_err());
     }
 }
 
 #[test]
-fn a_cache_made_by_hand_works_in_both_modes() {
+fn a_cache_made_by_hand_works_with_both_kernels() {
     let ids = ids(10);
-    for fast in [false, true] {
-        let model = model("native", fast, 2, "auto");
+    for name in ["native", "reference"] {
+        let model = model(name, 2, "auto");
         let mut cache = GraphCache::new(&[2, 2], Some(&[16, 16])).unwrap();
         model.prefill(&ids, &mut cache).unwrap();
         assert_eq!(cache.length, 10);
@@ -236,29 +229,25 @@ fn a_saved_cache_continues_where_it_was() {
     std::fs::create_dir_all(&dir).unwrap();
     let (weights, saved) = (dir.join("weights"), dir.join("cache.kv"));
     std::fs::write(&weights, "uno").unwrap();
-    let load = |fast: bool| {
+    let load = |name: &str| {
         let store = Tiny {
             file: Some(weights.clone()),
         };
-        model_from(store, "native", fast, 2, "auto")
+        model_from(store, name, 2, "auto")
     };
     let ids = ids(41);
-    for fast in [false, true] {
-        let first = load(fast);
+    for name in ["native", "reference"] {
+        let first = load(name);
         let mut cache = first.new_cache();
         first.prefill(&ids[..40], &mut cache).unwrap();
         first.save_cache(&cache, &saved).unwrap();
         let expected = first.forward(ids[40], 40, &mut cache).unwrap();
 
         // Otro proceso: el modelo se vuelve a cargar.
-        let second = load(fast);
+        let second = load(name);
         let mut cache = second.load_cache(&saved).unwrap();
         assert_eq!((cache.length, &cache.tokens[..]), (40, &ids[..40]));
-        assert_eq!(
-            second.forward(ids[40], 40, &mut cache).unwrap(),
-            expected,
-            "fast={fast}"
-        );
+        assert_eq!(second.forward(ids[40], 40, &mut cache).unwrap(), expected, "{name}");
     }
     #[cfg(unix)]
     {
@@ -267,7 +256,7 @@ fn a_saved_cache_continues_where_it_was() {
     }
 
     let whole = std::fs::read(&saved).unwrap();
-    let model = load(true);
+    let model = load("native");
     let error = |model: &GraphModel| model.load_cache(&saved).unwrap_err().to_string();
     for cut in [0, 20, 60, whole.len() - 1] {
         std::fs::write(&saved, &whole[..cut]).unwrap();
@@ -282,9 +271,9 @@ fn a_saved_cache_continues_where_it_was() {
     std::fs::write(&saved, &whole).unwrap();
     assert!(model.load_cache(&saved).is_ok());
     std::fs::write(&weights, "otros pesos").unwrap();
-    assert!(error(&load(true)).contains("another model"));
+    assert!(error(&load("native")).contains("another model"));
     // Un modelo que no está en un fichero.
-    let memory = self::model("native", true, 1, "auto");
+    let memory = self::model("native", 1, "auto");
     assert!(memory.save_cache(&memory.new_cache(), &saved).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -292,15 +281,11 @@ fn a_saved_cache_continues_where_it_was() {
 #[test]
 fn a_batch_gives_the_logits_of_every_step() {
     let ids = ids(45);
-    for (name, fast) in [("native", false), ("native", true), ("reference", false)] {
-        let model = model(name, fast, 4, "auto");
+    for name in ["native", "reference"] {
+        let model = model(name, 4, "auto");
         let (mut steps, mut batch) = (model.new_cache(), model.new_cache());
         let expected: Vec<Vec<f64>> = (0..45).map(|i| model.forward(ids[i], i, &mut steps).unwrap()).collect();
-        assert_eq!(
-            model.forward_batch(&ids, &mut batch).unwrap(),
-            expected,
-            "{name} fast={fast}"
-        );
+        assert_eq!(model.forward_batch(&ids, &mut batch).unwrap(), expected, "{name}");
         assert_eq!((batch.length, &batch.tokens), (45, &ids));
         // Un id que no existe o demasiados tokens: la caché no cambia.
         assert!(model.forward_batch(&[1, VOCAB as u32], &mut batch).is_err());
@@ -314,13 +299,13 @@ fn proposing_tokens_does_not_change_the_text() {
     // Con frases repetidas en el prompt hay de dónde copiar.
     let prompt: Vec<u32> = ids(12).into_iter().cycle().take(36).collect();
     let mut accepted = 0;
-    for fast in [false, true] {
+    for name in ["native", "reference"] {
         let load = |lookup: usize| {
             let options = GraphModelOptions {
                 lookup: Some(lookup),
                 ..GraphModelOptions::default()
             };
-            model_with(Tiny::default(), "native", fast, 2, "auto", options)
+            model_with(Tiny::default(), name, 2, "auto", options)
         };
         let (plain, eager) = (load(0), load(8));
         for (temperature, repeat_penalty) in [(0.0, 1.0), (0.0, 1.1), (0.05, 1.0), (0.8, 1.0)] {
@@ -348,7 +333,7 @@ fn proposing_tokens_does_not_change_the_text() {
                 assert_eq!(none, (0, 0));
                 assert_eq!(
                     got, expected,
-                    "fast={fast} temperature={temperature} max_tokens={max_tokens}"
+                    "{name} temperature={temperature} max_tokens={max_tokens}"
                 );
                 assert!(counts.1 <= counts.0);
                 accepted += counts.1;
@@ -360,7 +345,7 @@ fn proposing_tokens_does_not_change_the_text() {
 
 #[test]
 fn reading_the_prompt_can_be_followed_and_cancelled() {
-    let model = model("native", true, 2, "auto");
+    let model = model("native", 2, "auto");
     let ids = ids(100);
     let mut cache = model.new_cache();
     let mut seen = Vec::new();
@@ -425,5 +410,95 @@ fn resting_does_not_change_the_results() {
     );
     for duty in [0.0, -1.0, 1.5, f64::NAN] {
         assert!(load(duty).is_err());
+    }
+}
+
+fn greedy(max_tokens: i64) -> GenerateOptions {
+    GenerateOptions {
+        max_tokens: Some(max_tokens),
+        temperature: Some(0.0),
+        ..GenerateOptions::default()
+    }
+}
+
+/// Los tokens de una generación sin caché propia y las posiciones que ya tenía
+/// el modelo.
+fn write(model: &GraphModel, prompt: &[u32], options: &GenerateOptions) -> (Vec<u32>, usize) {
+    let mut stream = GraphModel::stream_ids(model, prompt.to_vec(), None, options).unwrap();
+    stream.text().unwrap();
+    (stream.tokens().to_vec(), stream.cached_tokens)
+}
+
+#[test]
+fn a_model_remembers_its_conversations() {
+    let fresh = |prompt: &[u32]| write(&model("native", 2, "auto"), prompt, &greedy(5)).0;
+    let model = model("native", 2, "auto");
+    let (first, used) = write(&model, &ids(100), &greedy(5));
+    assert_eq!((used, &first), (0, &fresh(&ids(100))));
+    // El turno siguiente: solo se lee lo nuevo (el último token escrito no llegó
+    // a pasar por el modelo).
+    let next = [first.clone(), vec![9, 4, 7]].concat();
+    let (second, used) = write(&model, &next, &greedy(5));
+    assert_eq!((used, &second), (104, &fresh(&next)));
+    // Otra conversación con el mismo principio copia esa parte y no estropea la
+    // primera.
+    let other = [&ids(30)[..], &[40, 41, 42]].concat();
+    let (third, used) = write(&model, &other, &greedy(5));
+    assert_eq!((used, &third), (30, &fresh(&other)));
+    let again = [second, vec![1]].concat();
+    assert_eq!(write(&model, &again, &greedy(5)), (fresh(&again), again.len() - 2));
+    // Un prompt repetido entero vuelve a calcular solo su última posición.
+    assert_eq!(write(&model, &again, &greedy(5)), (fresh(&again), again.len() - 1));
+    // Entre todas caben en un contexto (256): las más antiguas se olvidan.
+    for start in 1..5u32 {
+        let long: Vec<u32> = (0..200).map(|i| (start * 5 + i * 11) % VOCAB as u32).collect();
+        assert_eq!(write(&model, &long, &greedy(5)).0, fresh(&long));
+    }
+    assert_eq!(write(&model, &again, &greedy(5)).1, 0);
+    // Cerrado, ya no recuerda ni escribe.
+    model.close();
+    assert!(GraphModel::stream_ids(&model, ids(20), None, &greedy(5))
+        .unwrap()
+        .text()
+        .is_err());
+}
+
+#[test]
+fn simultaneous_generations_give_the_same_text() {
+    let prompts: Vec<Vec<u32>> = (0..6u32)
+        .map(|k| {
+            (0..30 + 25 * k)
+                .map(|i| (k * 13 + i * (k + 3)) % VOCAB as u32)
+                .collect()
+        })
+        .collect();
+    let options = |k: usize| GenerateOptions {
+        temperature: Some(if k % 2 == 0 { 0.0 } else { 0.7 }),
+        seed: Some(k as i64),
+        ..greedy(20 + 10 * k as i64)
+    };
+    for name in ["native", "reference"] {
+        let alone: Vec<Vec<u32>> = prompts
+            .iter()
+            .enumerate()
+            .map(|(k, prompt)| write(&model(name, 2, "auto"), prompt, &options(k)).0)
+            .collect();
+        let shared = model(name, 2, "auto");
+        std::thread::scope(|scope| {
+            for (k, (prompt, expected)) in prompts.iter().zip(&alone).enumerate() {
+                let (shared, options) = (&shared, options(k));
+                scope.spawn(move || {
+                    for _ in 0..3 {
+                        assert_eq!(&write(shared, prompt, &options).0, expected, "{name} {k}");
+                    }
+                });
+            }
+            // Una que se para a medias y otra que se cancela no detienen al resto.
+            let mut idle = GraphModel::stream_ids(&shared, ids(40), None, &greedy(50)).unwrap();
+            assert!(idle.read_prompt(|_, _| true).unwrap());
+            let mut cancelled = GraphModel::stream_ids(&shared, ids(150), None, &greedy(50)).unwrap();
+            assert!(!cancelled.read_prompt(|read, _| read < 64).unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        });
     }
 }

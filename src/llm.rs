@@ -1026,8 +1026,6 @@ impl fmt::Display for ModelRecord {
 pub struct LoadOptions {
     pub accel: Option<String>,
     pub max_context: Option<usize>,
-    /// El modo int8 inexacto (solo gguf y grafos).
-    pub fast: Option<bool>,
     pub defaults: GenerateOptions,
 }
 
@@ -1774,9 +1772,6 @@ fn native_loader(record: &ModelRecord, options: &LoadOptions) -> LlmResult<Langu
             architecture.py_repr()
         )));
     }
-    if options.fast == Some(true) {
-        return value("fast applies to gguf and graph models only");
-    }
     Ok(LanguageModel::new(
         Box::new(NativeBackend::load(record.path(), options.defaults.clone())?),
         Some(&record.id),
@@ -2215,9 +2210,6 @@ impl LanguageModel {
                 py_repr(&path_text(path))
             ));
         }
-        if options.fast == Some(true) {
-            return value("fast applies to gguf and graph models only");
-        }
         Ok(LanguageModel::new(
             Box::new(NativeBackend::load(path, options.defaults.clone())?),
             Some(&name),
@@ -2237,7 +2229,6 @@ impl LanguageModel {
         let graph_options = GraphModelOptions {
             max_context: options.max_context,
             accel: options.accel.clone(),
-            fast: options.fast,
             ..GraphModelOptions::default()
         };
         let model = GraphModel::load(path, &graph_options)?;

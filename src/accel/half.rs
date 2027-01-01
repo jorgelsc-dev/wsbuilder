@@ -1,4 +1,4 @@
-//! La caché KV en `f16` y la atención del modo rápido.
+//! La caché KV en `f16` y su atención, para `native`.
 //!
 //! Un trozo del prompt son muchas consultas sobre las mismas claves: se pasan a
 //! `f32` una vez, de [`CHUNK`] en [`CHUNK`] posiciones para que no salgan de la
@@ -8,7 +8,7 @@
 
 use super::{fast_softmax, half_to_f32, AttendScratch, Attention, KvValue, Query, Simd};
 
-/// Un `f16`: la caché del modo rápido.
+/// Un `f16`: lo que guarda la caché de `native`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
 pub(crate) struct Half(pub(crate) u16);

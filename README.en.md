@@ -584,11 +584,17 @@ install_llm(&mut app, Some(store.into()), LlmRoutes::default())?;  // /api/llm/*
   number of threads and on any CPU. There are kernels for x86-64 (AVX-512 VNNI,
   AVX2 and SSE4.1), for 64-bit ARM (NEON and `dotprod`) and one in plain Rust for
   the rest; `examples/accel_bench.rs` compares them on your machine without any
-  model. The `fast` mode (int8, like llama.cpp; `GraphModelOptions { fast: Some(true), .. }` or
-  `WSBUILDER_ACCEL_FAST=1`) is optional: it approximates the products, keeps
-  the KV cache in `f16`, is four to five times faster and uses less CPU
-  (`examples/llm_bench.rs` measures it). One thread per physical core is used
+  model. There are no modes to choose: quantized matrices are always multiplied in
+  int8, with more bits where the input has outliers, the others in `f32`, and the KV
+  cache is kept in `f16`. `examples/llm_bench.rs` measures the speed with a model, and
+  `examples/llm_check.rs` how far it is from the `reference` kernel, which does the
+  exact arithmetic and is only meant for checking. One thread per physical core is used
   by default, leaving out the small ones if there are two sizes; `AccelOptions::threads` asks for another number.
+- **Several conversations** (`graph.rs`): a `GraphModel` remembers the latest ones, so
+  each turn only reads what is new, and those writing at the same time from several
+  threads are computed in one batch. The text is the same as on their own. What is
+  remembered takes at most as much as one conversation of `max_context` tokens and is
+  released by `close`.
 - **Long prompts and heat** (`graph.rs`): `GraphStream::read_prompt` follows the
   reading of the prompt and can cancel it; `GraphModel::save_cache` and
   `load_cache` keep what was already read in a file. While writing, tokens that

@@ -1,5 +1,6 @@
-//! Núcleos de `accel` (nativo, modo rápido y referencia) frente a resultados
-//! de referencia guardados en `tests/data/accel`, bit a bit.
+//! Núcleos de `accel` frente a resultados guardados en `tests/data/accel`: el de
+//! referencia y el int8, bit a bit; el de las matrices sin cuantizar, frente a
+//! los productos en `f64`.
 
 mod common;
 
@@ -8,13 +9,12 @@ use wsbuilder::accel::{Accel, AccelOptions, Matrix};
 use wsbuilder::crypto::base64_decode;
 use wsbuilder::json::Json;
 
-fn backend(name: &str, fast: bool, threads: usize) -> Accel {
+fn backend(name: &str, threads: usize) -> Accel {
     Accel::with_options(
         name,
         AccelOptions {
             threads: Some(threads),
             chunk_macs: Some(256),
-            fast: Some(fast),
             ..AccelOptions::default()
         },
     )
@@ -26,9 +26,8 @@ fn kernels_match_reference_results() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/accel");
     let data = Json::parse(&std::fs::read_to_string(dir.join("accel.json")).unwrap()).unwrap();
     for threads in [1, 3] {
-        let native = backend("native", false, threads);
-        let fast = backend("native", true, threads);
-        let reference = backend("reference", false, threads);
+        let native = backend("native", threads);
+        let reference = backend("reference", threads);
         for case in data.get("cases").unwrap().as_array().unwrap() {
             let dtype = case.get("dtype").unwrap().as_str().unwrap();
             let rows = case.get("rows").unwrap().as_i64().unwrap() as usize;
@@ -44,26 +43,32 @@ fn kernels_match_reference_results() {
                 same_doubles(&matrix.row(3).unwrap(), &hexes(case.get("row3").unwrap())),
                 "{ctx} row"
             );
-            let got = native.matvec(&matrix, &x, Some(&bias)).unwrap();
-            assert!(same_doubles(&got, &hexes(case.get("native").unwrap())), "{ctx} native");
             let got = reference.matvec(&matrix, &x, Some(&bias)).unwrap();
             assert!(
                 same_doubles(&got, &hexes(case.get("reference").unwrap())),
                 "{ctx} reference"
             );
-            for (label, accel) in [("native_batch", &native), ("reference_batch", &reference)] {
-                let got = accel.matmul(&matrix, &refs, None).unwrap();
-                for (g, e) in got.iter().zip(case.get(label).unwrap().as_array().unwrap()) {
-                    assert!(same_doubles(g, &hexes(e)), "{ctx} {label}");
-                }
+            let got = reference.matmul(&matrix, &refs, None).unwrap();
+            for (g, e) in got.iter().zip(case.get("reference_batch").unwrap().as_array().unwrap()) {
+                assert!(same_doubles(g, &hexes(e)), "{ctx} reference_batch");
             }
-            if let Some(expected) = case.get("fast") {
-                let got = fast.matvec(&matrix, &x, Some(&bias)).unwrap();
-                assert!(same_doubles(&got, &hexes(expected)), "{ctx} fast {got:?}");
-                let got = fast.matmul(&matrix, &refs, None).unwrap();
-                for (g, e) in got.iter().zip(case.get("fast_batch").unwrap().as_array().unwrap()) {
-                    assert!(same_doubles(g, &hexes(e)), "{ctx} fast_batch");
-                }
+            // Las cuantizadas, en int8; F64, en `f64`; las demás, en `f32`.
+            let quantized = case.get("fast").is_some();
+            let close = |got: &[f64], expected: &[f64]| match dtype {
+                _ if quantized => same_doubles(got, expected),
+                "F64" => same_doubles(got, expected),
+                _ => got.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-5),
+            };
+            let (one, many) = if quantized {
+                ("fast", "fast_batch")
+            } else {
+                ("native", "native_batch")
+            };
+            let got = native.matvec(&matrix, &x, Some(&bias)).unwrap();
+            assert!(close(&got, &hexes(case.get(one).unwrap())), "{ctx} native {got:?}");
+            let got = native.matmul(&matrix, &refs, None).unwrap();
+            for (g, e) in got.iter().zip(case.get(many).unwrap().as_array().unwrap()) {
+                assert!(close(g, &hexes(e)), "{ctx} native_batch");
             }
         }
         let attention = data.get("attention").unwrap();

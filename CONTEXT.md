@@ -75,16 +75,19 @@ src/bpe.rs        BPETokenizer (tokenizer.json, GGUF gpt2), pre-tokenizadores a 
 src/spm.rs        SentencePieceTokenizer (GGUF llama), orden de fusion de llama.cpp
 src/ia_lm.rs      ByteLanguageModel, sample_token, NativeBackend, submit_lm_training_task
 src/accel.rs      Matrix (F32/F64/F16/BF16/ggml por partes, mmap), Accel (Native/Reference, pool de hilos,
-                  modo fast), kernels con orden de sumas fijo (mismos bits con cualquier numero de hilos y
+                  sin modos: cuantizadas en int8, F32/F16/BF16 en f32), kernels con orden de sumas fijo (mismos bits con cualquier numero de hilos y
                   cualquier nivel SIMD: avx512, avx2, sse4, dotprod, neon, none). accel/int8.rs: entrada en
                   int8, formatos ggml y producto de una fila (trait Int8, una impl por CPU). accel/panel.rs:
                   varios vectores con 16 filas entrelazadas (AVX2 y AVX-512 VNNI en asm!, por la MSRV).
-                  accel/half.rs: cache KV en f16 y atencion fast por lotes de consultas. accel/narrow.rs:
+                  accel/float.rs: F32/F16/BF16 en f32.
+                  accel/half.rs: cache KV en f16 y su atencion por lotes de consultas. accel/narrow.rs:
                   coma flotante con registros de 128 bits (SSE y NEON)
 src/graph.rs      read_graph_spec, GraphTokenizer, TensorStore, compilador de ops (fusiones), GraphCache
-                  (f64; f16 en modo fast; se guarda en un fichero: graph/saved.rs),
+                  (f16; f64 con reference; se guarda en un fichero: graph/saved.rs),
                   plantillas de chat, GraphModel (prefill por lotes y cancelable, forward_batch, duty),
-                  GraphStream (propone tokens repetidos: Lookup, mismo texto), GraphBackend
+                  GraphStream (propone tokens repetidos: Lookup, mismo texto), GraphBackend.
+                  graph/shared.rs: conversaciones ya leidas (Conversations) y lotes de las generaciones
+                  simultaneas (Batches: la primera que llega calcula los de todas)
 src/graph_convert.rs ARCHITECTURES, build_graph desde metadatos GGUF, convert_to_graph, GGUFWeights
                   (mmap + precarga con sendfile), open_gguf, graph_tensors
 src/models.rs     import_weights, import_gguf, import_model, Model (save atomico, graph, chat, import_weights)
@@ -110,8 +113,9 @@ tests/weights.rs  GGUF, safetensors y shards contra tests/data/weights
 tests/bpe.rs      pre-tokenizadores, encode/decode, errores y chat contra tests/data/bpe
 tests/spm.rs      SentencePiece contra tests/data/spm
 tests/ia_lm.rs    pesos, generacion y NDJSON bit a bit contra tests/data/ia_lm
-tests/accel.rs    kernels nativo, fast y de referencia bit a bit contra tests/data/accel
-tests/graph.rs    modelo diminuto en memoria: prefill por lotes = paso a paso, fast ~ exacto, cache
+tests/accel.rs    kernel de referencia y nativo contra tests/data/accel (claves fast = int8 nativo, bit a bit)
+tests/graph.rs    modelo diminuto en memoria: prefill por lotes = paso a paso, nativo ~ referencia, cache,
+                  conversaciones recordadas y simultaneas = una a una
 tests/llm.rs      hub HTTP local (descargas, redirecciones, Range), almacen, backend OpenAI falso, rutas
 tests/pqc.rs      ML-KEM y ML-DSA contra vectores ACVP del NIST (tests/data/; MLKEM_ACVP y
                   MLDSA_ACVP=juego completo) y claves/tokens/sellos guardados (pqc_vectors.txt)
@@ -224,9 +228,18 @@ SECURITY.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, CHANGELOG.md (Keep a Changelog
 - Pool de `accel`: quien llama cierra el trabajo al quedarse sin bloques y solo
   espera a los hilos que se unieron; estos esperan despiertos 40 us antes de
   dormirse. Un token son cientos de productos de decenas de microsegundos.
-- Modo fast: dentro de cada bloque ggml las sumas son enteras y cada bloque va a
+- Productos en int8: dentro de cada bloque ggml las sumas son enteras y cada bloque va a
   la suma parcial `b & 3`. Eso es lo que permite cambiar de nucleo (por filas,
   entrelazado, cualquier nivel SIMD) sin cambiar los bits; todos deben respetarlo.
+- Entrada en int8 (`Q8Activations`): casi todo el error de un modelo viene de redondear
+  la entrada, y de los bloques con un valor mucho mayor que los demas. En esos, cada 32
+  valores llevan su escala (1, 2, 4 u 8 veces la del bloque) y los grupos atipicos una
+  segunda parte con tres bits mas. `8 * 127 * 63 * 128 * 256` cabe en un i32: no subir
+  esos limites. Los bloques sin atipicos siguen el camino simple. Tras tocar esto,
+  medir con `examples/llm_check.rs` (calidad) y `llm_bench.rs` (velocidad).
+- Generaciones simultaneas: un lote no cambia los bits de nadie, y una cache solo la
+  toca quien la tiene. Nada de esto puede fallar si otra generacion se cancela o entra
+  en panico (ver las pruebas de `tests/graph.rs`).
 - Nucleos SIMD: los intrinsecos van en funciones `#[inline(always)]` o macros, no en
   cierres (no se integran en una funcion `#[target_feature]`). Las precargas se
   reparten bloque a bloque, no fila a fila. Para probar los de ARM desde x86-64:
