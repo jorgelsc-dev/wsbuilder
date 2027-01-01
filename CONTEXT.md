@@ -75,9 +75,12 @@ src/bpe.rs        BPETokenizer (tokenizer.json, GGUF gpt2), pre-tokenizadores a 
 src/spm.rs        SentencePieceTokenizer (GGUF llama), orden de fusion de llama.cpp
 src/ia_lm.rs      ByteLanguageModel, sample_token, NativeBackend, submit_lm_training_task
 src/accel.rs      Matrix (F32/F64/F16/BF16/ggml por partes, mmap), Accel (Native/Reference, pool de hilos,
-                  fast int8 con AVX2), kernels con orden de sumas fijo (mismos bits con cualquier numero
-                  de hilos y cualquier nivel SIMD). accel/panel.rs: productos fast con 16 filas entrelazadas
-                  (AVX2 y AVX-512 VNNI en asm!, por la MSRV)
+                  modo fast), kernels con orden de sumas fijo (mismos bits con cualquier numero de hilos y
+                  cualquier nivel SIMD: avx512, avx2, sse4, dotprod, neon, none). accel/int8.rs: entrada en
+                  int8, formatos ggml y producto de una fila (trait Int8, una impl por CPU). accel/panel.rs:
+                  varios vectores con 16 filas entrelazadas (AVX2 y AVX-512 VNNI en asm!, por la MSRV).
+                  accel/half.rs: cache KV en f16 y atencion fast por lotes de consultas. accel/narrow.rs:
+                  coma flotante con registros de 128 bits (SSE y NEON)
 src/graph.rs      read_graph_spec, GraphTokenizer, TensorStore, compilador de ops (fusiones), GraphCache
                   (f64; f16 en modo fast; se guarda en un fichero: graph/saved.rs),
                   plantillas de chat, GraphModel (prefill por lotes y cancelable, forward_batch, duty),
@@ -223,7 +226,11 @@ SECURITY.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, CHANGELOG.md (Keep a Changelog
   dormirse. Un token son cientos de productos de decenas de microsegundos.
 - Modo fast: dentro de cada bloque ggml las sumas son enteras y cada bloque va a
   la suma parcial `b & 3`. Eso es lo que permite cambiar de nucleo (por filas,
-  entrelazado, AVX2, AVX-512) sin cambiar los bits; todos deben respetarlo.
+  entrelazado, cualquier nivel SIMD) sin cambiar los bits; todos deben respetarlo.
+- Nucleos SIMD: los intrinsecos van en funciones `#[inline(always)]` o macros, no en
+  cierres (no se integran en una funcion `#[target_feature]`). Las precargas se
+  reparten bloque a bloque, no fila a fila. Para probar los de ARM desde x86-64:
+  `cargo test --target aarch64-unknown-linux-gnu` con `qemu-aarch64` de runner.
 - `sample_token` solo ordena los ids que pueden salir (`sample_few`) y, si no
   puede asegurar que el resultado es el de ordenar todo, ordena todo.
 - Tokenizadores: sin crate de regex, cada regex de division es un analizador

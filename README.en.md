@@ -581,12 +581,14 @@ install_llm(&mut app, Some(store.into()), LlmRoutes::default())?;  // /api/llm/*
 - **Algebra** (`accel.rs`): F32/F16/BF16 matrices and ggml blocks
   (`Q4_0`…`Q8_0`, `Q2_K`…`Q6_K`) without dequantizing, multiplied by rows in a
   thread pool with a fixed summation order: the result is the same with any
-  number of threads and with AVX-512, AVX2 or neither. The `fast` mode (int8, like
-  llama.cpp; `GraphModelOptions { fast: Some(true), .. }` or
+  number of threads and on any CPU. There are kernels for x86-64 (AVX-512 VNNI,
+  AVX2 and SSE4.1), for 64-bit ARM (NEON and `dotprod`) and one in plain Rust for
+  the rest; `examples/accel_bench.rs` compares them on your machine without any
+  model. The `fast` mode (int8, like llama.cpp; `GraphModelOptions { fast: Some(true), .. }` or
   `WSBUILDER_ACCEL_FAST=1`) is optional: it approximates the products, keeps
   the KV cache in `f16`, is four to five times faster and uses less CPU
   (`examples/llm_bench.rs` measures it). One thread per physical core is used
-  by default; `AccelOptions::threads` asks for another number.
+  by default, leaving out the small ones if there are two sizes; `AccelOptions::threads` asks for another number.
 - **Long prompts and heat** (`graph.rs`): `GraphStream::read_prompt` follows the
   reading of the prompt and can cancel it; `GraphModel::save_cache` and
   `load_cache` keep what was already read in a file. While writing, tokens that

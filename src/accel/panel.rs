@@ -5,10 +5,10 @@
 //!
 //! Hay un panel para los bloques de 256 pesos ([`Panel`]) y otro para los de 32
 //! ([`SmallPanel`]). Entrelazar los primeros cuesta más o menos lo que un
-//! producto, así que compensa a partir de dos vectores (leer un prompt o
-//! comprobar una propuesta); los segundos, siempre. Las sumas de cada bloque son
-//! enteras y las de coma flotante llevan el orden de `dot_row_k` y `dot_row_32`:
-//! los bits son los mismos.
+//! producto, así que los paneles se usan a partir de dos vectores (leer un prompt
+//! o comprobar una propuesta). Las sumas de cada bloque son enteras y las de coma
+//! flotante llevan el orden de [`Row::dot`](super::int8::Row::dot): los bits son
+//! los mismos.
 //!
 //! Hay dos versiones de las sumas enteras: AVX2 y AVX-512 con VNNI. La segunda
 //! va en ensamblador porque Rust 1.75 no tiene estables sus intrínsecos, y solo
@@ -18,7 +18,8 @@
 use std::arch::asm;
 use std::arch::x86_64::*;
 
-use super::{prefetch, read_u16, unpack_row, Matrix, MatrixDtype, Q8Activations, QBlock, Simd};
+use super::int8::{prefetch, unpack_k, unpack_small, Q8Activations, QBlock};
+use super::{half_to_f32, read_u16, Matrix, MatrixDtype, Simd};
 
 /// Filas de un panel.
 pub(super) const ROWS: usize = 16;
@@ -108,9 +109,8 @@ impl<'a> Panel<'a> {
             .all(|x| x.q.len() == cols && x.d.len() == count && x.bsum.len() == 16 * count));
         for r in 0..held {
             let row = self.matrix.row_data(first + r);
-            prefetch(row);
             let blocks = &mut self.blocks[r * count..(r + 1) * count];
-            unpack_row(true, dtype, row, blocks, &mut self.w[r * cols..(r + 1) * cols]);
+            unpack_k(self.simd, dtype, row, blocks, &mut self.w[r * cols..(r + 1) * cols]);
         }
         self.acc.fill([[0.0; ROWS]; 4]);
         for b in 0..count {
@@ -166,7 +166,7 @@ impl<'a> Panel<'a> {
         }
         for r in 0..ROWS {
             let scales = &self.blocks[r * count + b];
-            (block.d[r], block.m[r]) = (scales.d as f64, scales.m as f64);
+            (block.d[r], block.m[r]) = (half_to_f32(scales.d) as f64, half_to_f32(scales.m) as f64);
         }
     }
 
@@ -496,7 +496,7 @@ impl<'a> SmallPanel<'a> {
                     w.copy_from_slice(&data[2..34]);
                 }
             } else {
-                unpack_row(true, dtype, row, &mut [], w);
+                unpack_small(self.simd, dtype, row, w);
             }
             for (data, d) in row.chunks_exact(bytes).zip(self.d.chunks_exact_mut(ROWS)) {
                 d[r] = read_u16(data, 0);

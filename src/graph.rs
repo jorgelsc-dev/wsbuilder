@@ -1403,7 +1403,7 @@ impl Op {
             }
             Op::Add { a, b, out } => env[*out] = accel::add(&env[*a], &env[*b]),
             Op::Mul { a, b, out } => env[*out] = accel::mul(&env[*a], &env[*b]),
-            Op::Swiglu { a, b, out } => env[*out] = accel::swiglu(&env[*a], &env[*b]),
+            Op::Swiglu { a, b, out } => env[*out] = accel.swiglu(&env[*a], &env[*b]),
             Op::Unary { src, out, kind } => env[*out] = kind.apply(&env[*src]),
             Op::Split { src, bounds } => {
                 let x = env[*src].clone();
@@ -1532,7 +1532,7 @@ impl Moe {
         let gate = accel.matvec(&matrices[0], x, None)?;
         let up = accel.matvec(&matrices[1], x, None)?;
         let gated = if self.silu {
-            accel::swiglu(&gate, &up)
+            accel.swiglu(&gate, &up)
         } else {
             gate.iter().zip(&up).map(|(&a, b)| gelu_value(a) * b).collect()
         };

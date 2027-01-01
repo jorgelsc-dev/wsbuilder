@@ -56,6 +56,34 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  # Los núcleos de `accel` para ARM de 64 bits, en una CPU de verdad: que den los
+  # mismos bits que el código portable, y cuánto rinde cada nivel.
+  arm:
+    name: accel en ARM
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain estable
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Tests de accel y del grafo
+        run: cargo test --release --lib --test accel --test graph
+      - name: Rendimiento por nivel SIMD
+        run: |
+          {
+            echo "## Productos en ARM"
+            echo
+            lscpu | grep -E 'Model name|^CPU\(s\)' | sed 's/^/- /'
+            echo
+            cargo run --release --example accel_bench -- fast 4
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
   msrv:
     name: MSRV 1.75
     runs-on: ubuntu-latest
