@@ -5,10 +5,10 @@
 //!
 //! Hay un panel para los bloques de 256 pesos ([`Panel`]) y otro para los de 32
 //! ([`SmallPanel`]). Entrelazar los primeros cuesta más o menos lo que un
-//! producto, así que compensa a partir de dos vectores (leer un prompt o
-//! comprobar una propuesta); los segundos, siempre. Las sumas de cada bloque son
-//! enteras y las de coma flotante llevan el orden de `dot_row_k` y `dot_row_32`:
-//! los bits son los mismos.
+//! producto, así que los paneles se usan a partir de dos vectores (leer un prompt
+//! o comprobar una propuesta). Las sumas de cada bloque son enteras y las de coma
+//! flotante llevan el orden de [`Row::dot`](super::int8::Row::dot): los bits son
+//! los mismos.
 //!
 //! Hay dos versiones de las sumas enteras: AVX2 y AVX-512 con VNNI. La segunda
 //! va en ensamblador porque Rust 1.75 no tiene estables sus intrínsecos, y solo

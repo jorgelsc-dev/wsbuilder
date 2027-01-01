@@ -152,7 +152,7 @@ unsafe fn k_scales<I: Int8, const BITS: usize>(data: &[u8], p: &mut QBlock) {
             // Restar 32 a seis bits es invertir el sexto y extender el signo.
             let signed = |v: u64| {
                 let v = v ^ all(32);
-                v | (v & all(32)) * 6
+                v | ((v & all(32)) * 6)
             };
             let scales = [signed(first), signed(second)];
             I::widen::<0>(scales, &mut p.sc);

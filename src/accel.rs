@@ -9,7 +9,7 @@
 //!   `j & 7`; Q4_0 alterna las mitades de cada bloque) que se combinan como
 //!   `((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7))`. La atención suma
 //!   de izquierda a derecha. Sin FMA: Rust nunca contrae `a * b + c`, así
-//!   que las versiones AVX2 (las mismas operaciones en el mismo orden) dan los
+//!   que las versiones SIMD (las mismas operaciones en el mismo orden) dan los
 //!   mismos bits.
 //! * `reference` (y `process`): la referencia, un producto escalar con la
 //!   suma compensada de Neumaier ([`py_sum`]) y una atención sin agrupar.
@@ -64,7 +64,7 @@ pub const ENV_SIMD: &str = "WSBUILDER_ACCEL_SIMD";
 pub const ENV_FAST: &str = "WSBUILDER_ACCEL_FAST";
 /// Niveles SIMD: todos dan los mismos dobles; `auto` elige el mejor de la CPU.
 /// En x86-64, `avx512` (con VNNI), `avx2` y `sse4`; en ARM de 64 bits, `dotprod`
-/// y `neon`. `avx512` y `dotprod` solo cambian los productos del modo rápido.
+/// y `neon`. `avx512` y `dotprod` solo cambian el modo rápido.
 pub const SIMD_LEVELS: &[&str] = &["auto", "avx512", "avx2", "sse4", "dotprod", "neon", "none"];
 /// Multiplicaciones por bloque de trabajo del pool.
 pub const NATIVE_CHUNK_MACS: usize = 1 << 14;
@@ -451,14 +451,25 @@ unsafe fn decode_wide_avx2(simd: Simd, dtype: MatrixDtype, row: &[u8], out: &mut
 /// los pesos que desempaqueta el modo rápido: el compilador las vectoriza.
 #[inline(always)]
 fn decode_wide(simd: Simd, dtype: MatrixDtype, row: &[u8], out: &mut [f64], scratch: &mut DecodeScratch) {
-    /// `(w - zero) * factor`, y `+ offset` si lo hay, de unos pesos.
+    /// `(w - zero) * factor`, y `+ offset` si lo hay, de unos pesos: de 16 en 16,
+    /// para que el compilador no tenga que preguntarse cuántos son.
     #[inline(always)]
     fn affine(w: &[u8], signed: bool, zero: i32, factor: f64, offset: Option<f64>, out: &mut [f64]) {
-        let all = w.iter().zip(out);
-        match offset {
-            Some(offset) => all.for_each(|(&w, out)| *out = ((w as i32 - zero) as f64 * factor + offset) as f32 as f64),
-            None if signed => all.for_each(|(&w, out)| *out = (w as i8 as i32 as f64 * factor) as f32 as f64),
-            None => all.for_each(|(&w, out)| *out = ((w as i32 - zero) as f64 * factor) as f32 as f64),
+        for (w, out) in w.chunks_exact(16).zip(out.chunks_exact_mut(16)) {
+            let (Ok(w), Ok(out)) = (<&[u8; 16]>::try_from(w), <&mut [f64; 16]>::try_from(out)) else {
+                continue;
+            };
+            let mut value = [0.0f64; 16];
+            for (value, &w) in value.iter_mut().zip(w) {
+                let w = if signed { w as i8 as i32 } else { w as i32 - zero };
+                *value = w as f64 * factor;
+            }
+            if let Some(offset) = offset {
+                value.iter_mut().for_each(|value| *value += offset);
+            }
+            for (out, value) in out.iter_mut().zip(value) {
+                *out = value as f32 as f64;
+            }
         }
     }
     let (size, bytes) = dtype.block();
@@ -971,29 +982,81 @@ fn split_rows(values: Vec<f64>, width: usize) -> Vec<Vec<f64>> {
 /// Hilos por defecto: los núcleos que puede usar el proceso, como mucho 32.
 ///
 /// Dos hilos del mismo núcleo (SMT) comparten sus unidades de cálculo y su
-/// acceso a la memoria: el segundo gasta casi lo mismo y adelanta poco.
+/// acceso a la memoria: el segundo gasta casi lo mismo y adelanta poco. Y si la
+/// CPU tiene núcleos grandes y pequeños, solo cuentan los grandes: cada producto
+/// espera al último hilo, y los pequeños llegan tarde.
 pub fn default_threads() -> usize {
     let allowed = std::thread::available_parallelism().map_or(1, |n| n.get());
     static CORES: OnceLock<Option<usize>> = OnceLock::new();
-    let cores = CORES.get_or_init(|| physical_cores(std::path::Path::new("/sys/devices/system/cpu")));
+    let cores = CORES
+        .get_or_init(|| fast_cores_macos().or_else(|| fast_cores(std::path::Path::new("/sys/devices/system/cpu"))));
     cores.map_or(allowed, |cores| allowed.min(cores)).clamp(1, MAX_THREADS)
 }
 
-/// Núcleos físicos según la carpeta `cpu` de Linux, si los dice.
-fn physical_cores(root: &std::path::Path) -> Option<usize> {
-    let mut cores = std::collections::HashSet::new();
+/// Núcleos físicos rápidos según la carpeta `cpu` de Linux, si los dice: los que
+/// llegan a dos tercios de la capacidad del mayor.
+fn fast_cores(root: &std::path::Path) -> Option<usize> {
+    let mut cpus = Vec::new();
     for entry in std::fs::read_dir(root).ok()?.flatten() {
         let name = entry.file_name();
         let number = name.to_str().and_then(|name| name.strip_prefix("cpu"));
         if number.map_or(true, |n| n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit())) {
             continue;
         }
-        // Una CPU apagada no tiene `topology`.
-        if let Ok(siblings) = std::fs::read_to_string(entry.path().join("topology/thread_siblings_list")) {
-            cores.insert(siblings.trim().to_string());
+        let read = |file: &str| std::fs::read_to_string(entry.path().join(file)).ok();
+        // Una CPU apagada no tiene `topology`, y si todas son iguales puede no
+        // haber `cpu_capacity`.
+        if let Some(siblings) = read("topology/thread_siblings_list") {
+            let capacity = read("cpu_capacity").and_then(|v| v.trim().parse::<u64>().ok());
+            cpus.push((siblings.trim().to_string(), capacity));
         }
     }
+    let largest = cpus.iter().filter_map(|(_, capacity)| *capacity).max().unwrap_or(0);
+    let fast = |capacity: Option<u64>| capacity.map_or(true, |c| c.saturating_mul(3) >= largest.saturating_mul(2));
+    let cores: std::collections::HashSet<String> = cpus
+        .into_iter()
+        .filter(|(_, capacity)| fast(*capacity))
+        .map(|(siblings, _)| siblings)
+        .collect();
     (!cores.is_empty()).then_some(cores.len())
+}
+
+/// Núcleos de rendimiento de un Mac.
+#[cfg(target_os = "macos")]
+fn fast_cores_macos() -> Option<usize> {
+    use std::ffi::{c_char, c_int, c_void};
+    extern "C" {
+        fn sysctlbyname(
+            name: *const c_char,
+            old: *mut c_void,
+            old_len: *mut usize,
+            new: *mut c_void,
+            new_len: usize,
+        ) -> c_int;
+    }
+    // `perflevel0` es el nivel más rápido; los Mac de Intel no lo tienen.
+    for name in ["hw.perflevel0.physicalcpu\0", "hw.physicalcpu\0"] {
+        let (mut value, mut size) = (0 as c_int, std::mem::size_of::<c_int>());
+        // SAFETY: el nombre acaba en cero y `value` tiene los `size` bytes.
+        let status = unsafe {
+            sysctlbyname(
+                name.as_ptr().cast(),
+                std::ptr::addr_of_mut!(value).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if status == 0 && value > 0 {
+            return usize::try_from(value).ok();
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn fast_cores_macos() -> Option<usize> {
+    None
 }
 
 fn env_choice(name: &str) -> Option<String> {
@@ -2439,7 +2502,7 @@ mod tests {
     }
 
     #[test]
-    fn smt_siblings_count_as_one_core() {
+    fn only_fast_physical_cores_count() {
         let root = std::env::temp_dir().join(format!("wsb-cpus-{}", std::process::id()));
         for (cpu, siblings) in [
             ("cpu0", "0-1\n"),
@@ -2452,10 +2515,17 @@ mod tests {
             std::fs::write(dir.join("thread_siblings_list"), siblings).unwrap();
         }
         std::fs::create_dir_all(root.join("cpu3")).unwrap();
-        let cores = physical_cores(&root);
+        let cores = fast_cores(&root);
+        // Con capacidades, los núcleos pequeños no cuentan.
+        std::fs::write(root.join("cpu0/cpu_capacity"), "1024\n").unwrap();
+        std::fs::write(root.join("cpu1/cpu_capacity"), "1024\n").unwrap();
+        std::fs::write(root.join("cpu2/cpu_capacity"), "800\n").unwrap();
+        let close = fast_cores(&root);
+        std::fs::write(root.join("cpu2/cpu_capacity"), "380\n").unwrap();
+        let small = fast_cores(&root);
         std::fs::remove_dir_all(&root).unwrap();
-        assert_eq!(cores, Some(2));
-        assert_eq!(physical_cores(&root), None);
+        assert_eq!((cores, close, small), (Some(2), Some(2), Some(1)));
+        assert_eq!(fast_cores(&root), None);
         assert!((1..=MAX_THREADS).contains(&default_threads()));
     }
 
