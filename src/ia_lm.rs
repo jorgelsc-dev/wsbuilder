@@ -165,9 +165,18 @@ pub fn sample_token(probabilities: &mut [f64], rng: &mut PyRandom, options: &Sam
         }
         return best;
     }
+    let power = 1.0 / options.temperature;
+    if let Some(choice) = sample_few(probabilities, power, rng, options) {
+        return choice;
+    }
+    sample_all(probabilities, power, rng, options)
+}
+
+/// [`sample_token`] con `temperature > 0`, ordenando todo el vocabulario.
+fn sample_all(probabilities: &[f64], power: f64, rng: &mut PyRandom, options: &SampleOptions) -> usize {
+    let count = probabilities.len();
     let powered;
     let probabilities: &[f64] = if options.temperature != 1.0 {
-        let power = 1.0 / options.temperature;
         powered = probabilities
             .iter()
             .map(|&p| if p > 0.0 { p.powf(power) } else { 0.0 })
@@ -186,8 +195,19 @@ pub fn sample_token(probabilities: &mut [f64], rng: &mut PyRandom, options: &Sam
     if let Some(top_k) = options.top_k.filter(|k| *k != 0) {
         ranked.truncate(top_k.max(1) as usize);
     }
+    sample_ranked(ranked, |t| probabilities[t], rng, options)
+}
+
+/// El final de [`sample_token`]: el corte de `top_p` y el sorteo entre los ids
+/// `ranked`, de más a menos probables.
+fn sample_ranked(
+    mut ranked: Vec<usize>,
+    probability: impl Fn(usize) -> f64,
+    rng: &mut PyRandom,
+    options: &SampleOptions,
+) -> usize {
     if let Some(top_p) = options.top_p.filter(|p| 0.0 < *p && *p < 1.0) {
-        let mut total = py_sum(ranked.iter().map(|&t| probabilities[t]));
+        let mut total = py_sum(ranked.iter().map(|&t| probability(t)));
         if total == 0.0 {
             total = 1.0;
         }
@@ -195,14 +215,14 @@ pub fn sample_token(probabilities: &mut [f64], rng: &mut PyRandom, options: &Sam
         let mut running = 0.0;
         for &token in &ranked {
             kept.push(token);
-            running += probabilities[token] / total;
+            running += probability(token) / total;
             if running >= top_p {
                 break;
             }
         }
         ranked = kept;
     }
-    let weights: Vec<f64> = ranked.iter().map(|&t| probabilities[t]).collect();
+    let weights: Vec<f64> = ranked.iter().map(|&t| probability(t)).collect();
     if py_sum(weights.iter().copied()).partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
         return ranked[0];
     }
@@ -210,6 +230,103 @@ pub fn sample_token(probabilities: &mut [f64], rng: &mut PyRandom, options: &Sam
         Some(index) => ranked[index],
         None => ranked[0],
     }
+}
+
+/// Vocabulario a partir del cual [`sample_few`] sale a cuenta.
+const FEW_MIN_VOCAB: usize = 1024;
+/// Partes de la probabilidad mayor por debajo de las que un id solo se acota:
+/// se prueba la siguiente si con la anterior no se puede decidir.
+const FEW_FLOORS: [f64; 3] = [1e-4, 1e-6, 1e-8];
+/// Margen relativo de las comparaciones de [`sample_few`], muy por encima del
+/// error de redondeo de sumar todo un vocabulario.
+const FEW_MARGIN: f64 = 1e-9;
+
+/// [`sample_token`] con `temperature > 0` sin elevar ni ordenar todo el
+/// vocabulario: solo los ids que pueden salir. Da el mismo id y deja `rng`
+/// igual; `None` (sin tocar `rng`) si no se puede asegurar.
+fn sample_few(probabilities: &[f64], power: f64, rng: &mut PyRandom, options: &SampleOptions) -> Option<usize> {
+    let count = probabilities.len();
+    if count < FEW_MIN_VOCAB || !(1e-3..=1e3).contains(&power) {
+        return None;
+    }
+    let raise = |p: f64| if power == 1.0 { p } else { p.powf(power) };
+    // Los ids de probabilidad >= `floor`, ya elevada y de mayor a menor; los
+    // empates, por id, como en una ordenación estable.
+    let rank = |floor: f64| {
+        let mut ranked: Vec<(f64, usize)> = probabilities
+            .iter()
+            .enumerate()
+            .filter(|(_, &p)| p >= floor)
+            .map(|(id, &p)| (raise(p), id))
+            .collect();
+        ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        ranked
+    };
+    let mut peak = 0.0f64;
+    for &p in probabilities {
+        if !(0.0..=f64::MAX).contains(&p) {
+            return None;
+        }
+        peak = peak.max(p);
+    }
+    if let Some(top_k) = options.top_k.filter(|k| *k != 0) {
+        let top_k = top_k.max(1) as usize;
+        if top_k >= count {
+            return None;
+        }
+        let mut values = probabilities.to_vec();
+        let last = *values.select_nth_unstable_by(top_k - 1, |a, b| b.total_cmp(a)).1;
+        // Uno bastante menor que el último no puede adelantarlo al redondear,
+        // salvo que la potencia se quede sin precisión.
+        if raise(last) < 1e-290 {
+            return None;
+        }
+        let mut ranked = rank(last * (1.0 - 1e-6));
+        ranked.truncate(top_k);
+        let ids = (0..ranked.len()).collect();
+        return Some(ranked[sample_ranked(ids, |t| ranked[t].0, rng, options)].1);
+    }
+    let highest = raise(peak);
+    if power < 1.0 || highest < 1e-290 {
+        return None;
+    }
+    let top_p = options.top_p.filter(|p| 0.0 < *p && *p < 1.0);
+    let mut ahead = rng.clone();
+    let part = top_p.unwrap_or_else(|| ahead.random());
+    for share in FEW_FLOORS {
+        let floor = peak * share;
+        let ranked = rank(floor);
+        let held: f64 = ranked.iter().map(|(p, _)| p).sum();
+        // Lo que falta, como mucho: si p / peak <= share y power >= 1,
+        // (p / peak)^power <= p / peak * share^(power - 1).
+        let rest: f64 = probabilities.iter().map(|&p| if p < floor { p } else { 0.0 }).sum();
+        let rest = rest / peak * share.powf(power - 1.0) * highest;
+        let low = part * held * (1.0 - FEW_MARGIN);
+        let high = part * (held + rest) * (1.0 + FEW_MARGIN);
+        // Dónde llega la suma a esa parte del total, si no depende de lo que falta.
+        let mut running = 0.0;
+        let mut first = None;
+        for (index, (p, _)) in ranked.iter().enumerate() {
+            running += p;
+            if running < low {
+                continue;
+            }
+            let first = *first.get_or_insert(index);
+            if running < high {
+                continue;
+            }
+            if first != index {
+                break;
+            }
+            if top_p.is_some() {
+                let weights: Vec<f64> = ranked[..=index].iter().map(|(p, _)| *p).collect();
+                return Some(ranked[rng.choice_weighted(&weights).unwrap_or(0)].1);
+            }
+            *rng = ahead;
+            return Some(ranked[index].1);
+        }
+    }
+    None
 }
 
 /// Una época del historial de entrenamiento.
@@ -1142,5 +1259,44 @@ mod tests {
         std::fs::remove_file(&path).ok();
         assert_eq!(copy.generate("ab", &greedy).unwrap(), text);
         assert_eq!(copy.parameter_count(), model.parameter_count());
+    }
+    #[test]
+    fn sampling_a_few_ids_matches_sampling_them_all() {
+        let mut rng = PyRandom::from_seed(7);
+        let (mut few, mut total) = (0, 0);
+        // Repartos concentrados y planos, con empates y con ceros.
+        for spread in [0.0, 0.5, 3.0, 12.0, 400.0] {
+            let scores: Vec<f64> = (0..4000).map(|_| (spread * rng.random() * 8.0).round() / 8.0).collect();
+            let probabilities = crate::accel::softmax(&scores);
+            for temperature in [0.05, 0.3, 0.8, 1.0, 1.7] {
+                for top_k in [None, Some(0), Some(1), Some(40), Some(3999), Some(9000)] {
+                    for top_p in [None, Some(0.1), Some(0.5), Some(0.95), Some(1.0)] {
+                        let options = SampleOptions {
+                            temperature,
+                            top_k,
+                            top_p,
+                            ..SampleOptions::default()
+                        };
+                        let power = 1.0 / temperature;
+                        for _ in 0..3 {
+                            let mut other = rng.clone();
+                            let chosen = sample_few(&probabilities, power, &mut other, &options);
+                            let expected = sample_all(&probabilities, power, &mut rng, &options);
+                            total += 1;
+                            if let Some(chosen) = chosen {
+                                few += 1;
+                                assert_eq!(chosen, expected, "{spread} {temperature} {top_k:?} {top_p:?}");
+                                assert_eq!(other.random().to_bits(), rng.clone().random().to_bits());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(few * 2 > total, "{few} of {total}");
+        // Con un `NaN` o un infinito no se adelanta nada.
+        let mut bad = vec![1.0; 4000];
+        bad[7] = f64::NAN;
+        assert_eq!(sample_few(&bad, 1.0, &mut rng, &SampleOptions::default()), None);
     }
 }

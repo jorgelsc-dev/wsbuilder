@@ -76,7 +76,8 @@ src/spm.rs        SentencePieceTokenizer (GGUF llama), orden de fusion de llama.
 src/ia_lm.rs      ByteLanguageModel, sample_token, NativeBackend, submit_lm_training_task
 src/accel.rs      Matrix (F32/F64/F16/BF16/ggml por partes, mmap), Accel (Native/Reference, pool de hilos,
                   fast int8 con AVX2), kernels con orden de sumas fijo (mismos bits con cualquier numero
-                  de hilos y con o sin AVX2)
+                  de hilos y cualquier nivel SIMD). accel/panel.rs: productos fast con 16 filas entrelazadas
+                  (AVX2 y AVX-512 VNNI en asm!, por la MSRV)
 src/graph.rs      read_graph_spec, GraphTokenizer, TensorStore, compilador de ops (fusiones), GraphCache
                   (f64; f16 en modo fast; se guarda en un fichero: graph/saved.rs),
                   plantillas de chat, GraphModel (prefill por lotes y cancelable, forward_batch, duty),
@@ -217,6 +218,14 @@ SECURITY.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, CHANGELOG.md (Keep a Changelog
   `PyRandom`; floats en JSON con `py_float_repr` (digitos mas cortos, empate
   al par). Cambiar el orden de una suma cambia los bits: si es a proposito,
   hay que regenerar los datos de referencia.
+- Pool de `accel`: quien llama cierra el trabajo al quedarse sin bloques y solo
+  espera a los hilos que se unieron; estos esperan despiertos 40 us antes de
+  dormirse. Un token son cientos de productos de decenas de microsegundos.
+- Modo fast: dentro de cada bloque ggml las sumas son enteras y cada bloque va a
+  la suma parcial `b & 3`. Eso es lo que permite cambiar de nucleo (por filas,
+  entrelazado, AVX2, AVX-512) sin cambiar los bits; todos deben respetarlo.
+- `sample_token` solo ordena los ids que pueden salir (`sample_few`) y, si no
+  puede asegurar que el resultado es el de ordenar todo, ordena todo.
 - Tokenizadores: sin crate de regex, cada regex de division es un analizador
   a mano que reproduce el orden de alternativas y el backtracking; cualquier
   cambio se valida con `tests/bpe.rs`. El decodificador UTF-8 incremental
