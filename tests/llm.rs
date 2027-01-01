@@ -839,15 +839,6 @@ fn stored_networks_and_byte_models_load_back() {
         .map(Result::unwrap)
         .collect();
     assert_eq!(streamed, expected);
-    let options = LoadOptions {
-        fast: Some(true),
-        ..LoadOptions::default()
-    };
-    store.unload(&record.id);
-    assert_eq!(
-        store.load(&record.id, &options).unwrap_err().to_string(),
-        "fast applies to gguf and graph models only"
-    );
 }
 
 #[test]

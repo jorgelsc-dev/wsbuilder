@@ -1,29 +1,22 @@
 //! Álgebra del motor de grafos: productos matriz-vector, atención y
 //! operaciones elemento a elemento, en Rust y con hilos propios.
 //!
-//! Dos núcleos, cada uno con resultados exactos y reproducibles:
+//! Dos núcleos:
 //!
-//! * `native` (y `auto`): el rápido. Cada peso pasa a su
-//!   valor exacto (`f32`, o `f64` en F64) y se multiplica por la entrada en
-//!   `f64` con **ocho sumas parciales** por fila (el valor `j` va a la suma
-//!   `j & 7`; Q4_0 alterna las mitades de cada bloque) que se combinan como
-//!   `((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7))`. La atención suma
-//!   de izquierda a derecha. Sin FMA: Rust nunca contrae `a * b + c`, así
-//!   que las versiones SIMD (las mismas operaciones en el mismo orden) dan los
-//!   mismos bits.
-//! * `reference` (y `process`): la referencia, un producto escalar con la
-//!   suma compensada de Neumaier ([`py_sum`]) y una atención sin agrupar.
+//! * `native` (y `auto`): el rápido. Las matrices cuantizadas se multiplican
+//!   como en llama.cpp: la entrada pasa a int8 por bloques y los productos son
+//!   sumas enteras escaladas (≈1e-3 de error relativo). Las de F32, F16 y BF16,
+//!   en `f32` (≈1e-6), y las de F64, en `f64` con ocho sumas parciales. Las
+//!   sumas tienen un orden fijo y Rust nunca contrae `a * b + c`: los resultados
+//!   son los mismos dobles con cualquier número de hilos y nivel SIMD. La caché
+//!   KV del grafo guarda `f16`.
+//! * `reference` (y `process`): la referencia con la que se comprueba el otro,
+//!   decenas de veces más lenta. Cada peso pasa a su valor exacto, el producto
+//!   escalar lleva la suma compensada de Neumaier ([`py_sum`]) y la caché KV
+//!   guarda `f64`.
 //!
 //! Las operaciones elemento a elemento ([`rms_norm`], [`rope`]...) son las
 //! mismas para los dos núcleos.
-//!
-//! `fast` (solo `native`, o `$WSBUILDER_ACCEL_FAST=1`) multiplica las
-//! matrices cuantizadas en bloques como llama.cpp: la entrada pasa a int8
-//! por bloques y los productos son sumas enteras escaladas. Más rápido y ya
-//! no idéntico a la referencia (≈1e-3 de error relativo), pero los mismos
-//! dobles con cualquier número de hilos y nivel SIMD: las sumas dentro de
-//! cada bloque son enteras y las de coma flotante tienen un orden fijo. En
-//! este modo la caché KV del grafo guarda `f16` en lugar de `f64`.
 //!
 //! Las matrices guardan los bytes de su fichero (F32, F64, F16, BF16, Q8_0,
 //! Q4_0, Q4_1, Q5_0, Q5_1, Q2_K..Q6_K) o, para un GGUF proyectado en memoria,
@@ -41,6 +34,7 @@ use crate::ia::{py_max, py_sum};
 use crate::json::Json;
 use crate::weights::{self, Mapping};
 
+mod float;
 mod half;
 mod int8;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -51,24 +45,19 @@ mod panel;
 pub(crate) use half::Half;
 use int8::{Q8Activations, Row};
 
-/// Filas que se decodifican y multiplican juntas en el núcleo exacto.
-const TILE: usize = 4;
-
 /// Nombres de backend que acepta [`create_backend`].
 pub const ACCEL_BACKENDS: &[&str] = &["auto", "native", "process", "reference"];
 /// Variable de entorno con el backend por defecto.
 pub const ENV_ACCEL: &str = "WSBUILDER_ACCEL";
 /// Variable de entorno con el nivel SIMD (uno de [`SIMD_LEVELS`]).
 pub const ENV_SIMD: &str = "WSBUILDER_ACCEL_SIMD";
-/// Variable de entorno del modo rápido (`1`/`true`/`yes`/`on`).
-pub const ENV_FAST: &str = "WSBUILDER_ACCEL_FAST";
 /// Niveles SIMD: todos dan los mismos dobles; `auto` elige el mejor de la CPU.
 /// En x86-64, `avx512` (con VNNI), `avx2` y `sse4`; en ARM de 64 bits, `dotprod`
-/// y `neon`. `avx512` y `dotprod` solo cambian el modo rápido.
+/// y `neon`. El núcleo de referencia no los usa.
 pub const SIMD_LEVELS: &[&str] = &["auto", "avx512", "avx2", "sse4", "dotprod", "neon", "none"];
-/// Multiplicaciones por bloque de trabajo del pool.
+/// Multiplicaciones por bloque de trabajo de los productos exactos y la atención.
 pub const NATIVE_CHUNK_MACS: usize = 1 << 14;
-/// Multiplicaciones por bloque de trabajo de los productos del modo rápido, que
+/// Multiplicaciones por bloque de trabajo de los productos rápidos: el pool
 /// hace decenas por nanosegundo.
 pub const FAST_CHUNK_MACS: usize = 1 << 17;
 /// Posiciones que crece de una vez cada fila de la caché KV.
@@ -418,105 +407,6 @@ fn read_u16(bytes: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([bytes[at], bytes[at + 1]])
 }
 
-/// Búferes de [`decode`].
-#[derive(Default)]
-struct DecodeScratch {
-    values: Vec<f32>,
-    w: Vec<u8>,
-    blocks: Vec<int8::QBlock>,
-}
-
-/// [`decode_row`] con las instrucciones de la CPU: los mismos valores.
-fn decode(simd: Simd, dtype: MatrixDtype, row: &[u8], out: &mut [f64], scratch: &mut DecodeScratch) {
-    let plain = matches!(dtype, MatrixDtype::F32 | MatrixDtype::F64 | MatrixDtype::BF16);
-    if simd == Simd::None || plain {
-        return decode_row(dtype, row, out.len(), out, &mut scratch.values);
-    }
-    #[cfg(target_arch = "x86_64")]
-    if simd >= Simd::Avx2 {
-        // SAFETY: la CPU tiene AVX2 (comprobado al crear el backend).
-        return unsafe { decode_wide_avx2(simd, dtype, row, out, scratch) };
-    }
-    decode_wide(simd, dtype, row, out, scratch)
-}
-
-/// [`decode_wide`] compilado con AVX2.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn decode_wide_avx2(simd: Simd, dtype: MatrixDtype, row: &[u8], out: &mut [f64], scratch: &mut DecodeScratch) {
-    decode_wide(simd, dtype, row, out, scratch)
-}
-
-/// Las cuentas de [`weights::dequantize`] en `f64`, redondeadas a `f32`, sobre
-/// los pesos que desempaqueta el modo rápido: el compilador las vectoriza.
-#[inline(always)]
-fn decode_wide(simd: Simd, dtype: MatrixDtype, row: &[u8], out: &mut [f64], scratch: &mut DecodeScratch) {
-    /// `(w - zero) * factor`, y `+ offset` si lo hay, de unos pesos: de 16 en 16,
-    /// para que el compilador no tenga que preguntarse cuántos son.
-    #[inline(always)]
-    fn affine(w: &[u8], signed: bool, zero: i32, factor: f64, offset: Option<f64>, out: &mut [f64]) {
-        for (w, out) in w.chunks_exact(16).zip(out.chunks_exact_mut(16)) {
-            let (Ok(w), Ok(out)) = (<&[u8; 16]>::try_from(w), <&mut [f64; 16]>::try_from(out)) else {
-                continue;
-            };
-            let mut value = [0.0f64; 16];
-            for (value, &w) in value.iter_mut().zip(w) {
-                let w = if signed { w as i8 as i32 } else { w as i32 - zero };
-                *value = w as f64 * factor;
-            }
-            if let Some(offset) = offset {
-                value.iter_mut().for_each(|value| *value += offset);
-            }
-            for (out, value) in out.iter_mut().zip(value) {
-                *out = value as f32 as f64;
-            }
-        }
-    }
-    let (size, bytes) = dtype.block();
-    assert!(out.len() % size == 0 && row.len() == out.len() / size * bytes);
-    if dtype == MatrixDtype::F16 {
-        for (slot, half) in out.iter_mut().zip(row.chunks_exact(2)) {
-            *slot = half_to_f32(u16::from_le_bytes([half[0], half[1]])) as f64;
-        }
-        return;
-    }
-    let half = |data: &[u8], at: usize| half_to_f32(read_u16(data, at)) as f64;
-    if dtype == MatrixDtype::Q8_0 {
-        for (data, out) in row.chunks_exact(bytes).zip(out.chunks_exact_mut(size)) {
-            int8::prefetch(data);
-            affine(&data[2..], true, 0, half(data, 0), None, out);
-        }
-        return;
-    }
-    scratch.w.resize(out.len(), 0);
-    if size == 32 {
-        int8::unpack_small(simd, dtype, row, &mut scratch.w);
-        let minimum = matches!(dtype, MatrixDtype::Q4_1 | MatrixDtype::Q5_1);
-        let blocks = row.chunks_exact(bytes).zip(scratch.w.chunks_exact(size));
-        for ((data, w), out) in blocks.zip(out.chunks_exact_mut(size)) {
-            int8::prefetch(data);
-            let offset = minimum.then(|| half(data, 2));
-            affine(w, !minimum, 0, half(data, 0), offset, out);
-        }
-        return;
-    }
-    scratch.blocks.resize(out.len() / size, int8::QBlock::default());
-    int8::unpack_k(simd, dtype, row, &mut scratch.blocks, &mut scratch.w);
-    let zero = match dtype {
-        MatrixDtype::Q6_K => 32,
-        MatrixDtype::Q3_K => 4,
-        _ => 0,
-    };
-    let blocks = scratch.blocks.iter().zip(scratch.w.chunks_exact(size));
-    for ((p, w), out) in blocks.zip(out.chunks_exact_mut(size)) {
-        let (d, m) = (half_to_f32(p.d) as f64, half_to_f32(p.m) as f64);
-        for (s, (w, out)) in w.chunks_exact(16).zip(out.chunks_exact_mut(16)).enumerate() {
-            let offset = (!p.fold).then(|| -(m * p.mn[s] as f64));
-            affine(w, false, zero, d * p.sc[s] as f64, offset, out);
-        }
-    }
-}
-
 /// Los valores exactos de una fila (en `f64`).
 fn decode_row(dtype: MatrixDtype, row: &[u8], cols: usize, out: &mut [f64], scratch: &mut Vec<f32>) {
     match dtype {
@@ -557,10 +447,10 @@ fn sum8(acc: &[f64; 8]) -> f64 {
     ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
 }
 
-/// Producto escalar del núcleo nativo: el valor `j` a la suma `j & 7`; la cola
+/// Producto escalar del núcleo nativo en F64: el valor `j` a la suma `j & 7`; la cola
 /// (filas de longitud no múltiplo de 8) a la suma 0.
 #[inline(always)]
-fn dot8_body(w: &[f64], x: &[f64]) -> f64 {
+fn dot8(w: &[f64], x: &[f64]) -> f64 {
     let mut acc = [0.0f64; 8];
     let full = w.len() / 8 * 8;
     for (wc, xc) in w[..full].chunks_exact(8).zip(x[..full].chunks_exact(8)) {
@@ -570,19 +460,6 @@ fn dot8_body(w: &[f64], x: &[f64]) -> f64 {
     }
     for j in full..w.len() {
         acc[0] += w[j] * x[j];
-    }
-    sum8(&acc)
-}
-
-/// `dot_q4_0`: en cada bloque de 32, el valor `k` y luego `k + 16` a la suma `k & 7`.
-#[inline(always)]
-fn dot_q4_0_body(w: &[f64], x: &[f64]) -> f64 {
-    let mut acc = [0.0f64; 8];
-    for (wb, xb) in w.chunks_exact(32).zip(x.chunks_exact(32)) {
-        for k in 0..16 {
-            acc[k & 7] += wb[k] * xb[k];
-            acc[k & 7] += wb[k + 16] * xb[k + 16];
-        }
     }
     sum8(&acc)
 }
@@ -640,15 +517,6 @@ impl Simd {
         })
     }
 
-    /// El nivel que usan las cuentas en coma flotante.
-    fn floats(self) -> Simd {
-        match self {
-            Simd::Avx512 => Simd::Avx2,
-            Simd::Dotprod => Simd::Neon,
-            _ => self,
-        }
-    }
-
     fn name(self) -> &'static str {
         match self {
             Simd::None => "none",
@@ -664,91 +532,10 @@ impl Simd {
 /// Núcleo de los productos.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kernel {
-    /// Ocho sumas parciales.
+    /// El rápido: int8 o `f32`.
     Native,
     /// Producto escalar con suma compensada (Neumaier).
     Reference,
-}
-
-#[derive(Clone, Copy)]
-struct Dot {
-    kernel: Kernel,
-    q4_0: bool,
-    simd: Simd,
-}
-
-impl Dot {
-    fn apply(self, w: &[f64], x: &[f64]) -> f64 {
-        match self.kernel {
-            Kernel::Reference => py_sum(w.iter().zip(x).map(|(a, b)| a * b)),
-            Kernel::Native if self.q4_0 => dot_q4_0_body(w, x),
-            Kernel::Native => dot8_body(w, x),
-        }
-    }
-
-    /// El producto de las `held` primeras filas de `w` (todas seguidas) por `x`.
-    fn rows(self, w: &[f64], held: usize, x: &[f64]) -> [f64; TILE] {
-        let cols = x.len();
-        #[cfg(target_arch = "x86_64")]
-        if self.simd >= Simd::Avx2 && self.kernel == Kernel::Native && cols > 0 {
-            // SAFETY: la CPU tiene AVX2 (comprobado al crear el backend).
-            return unsafe {
-                if self.q4_0 {
-                    dot_rows_avx2::<true>(w, x)
-                } else {
-                    dot_rows_avx2::<false>(w, x)
-                }
-            };
-        }
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        if self.simd != Simd::None && self.kernel == Kernel::Native && cols > 0 {
-            return narrow::dot_rows(self.q4_0, w, x);
-        }
-        let mut out = [0.0; TILE];
-        for (slot, row) in out.iter_mut().zip(w.chunks_exact(cols.max(1))).take(held) {
-            *slot = self.apply(row, x);
-        }
-        out
-    }
-}
-
-/// [`dot8_body`] (o [`dot_q4_0_body`] si `Q4_0`) de [`TILE`] filas a la vez: una
-/// suma tarda varios ciclos y mientras tanto avanzan las demás filas. Las
-/// mismas ocho sumas por fila, en el mismo orden.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn dot_rows_avx2<const Q4_0: bool>(w: &[f64], x: &[f64]) -> [f64; TILE] {
-    use std::arch::x86_64::*;
-    let cols = x.len();
-    assert!(w.len() == TILE * cols && (!Q4_0 || cols % 32 == 0));
-    let mut acc = [(_mm256_setzero_pd(), _mm256_setzero_pd()); TILE];
-    let full = cols / 8 * 8;
-    for k in 0..full / 8 {
-        // Q4_0 alterna las dos mitades de cada bloque de 32.
-        let at = 8 * if Q4_0 { (k & !3) + [0, 2, 1, 3][k & 3] } else { k };
-        // SAFETY: `at + 8 <= cols`, y `w` tiene TILE filas de `cols` valores.
-        let (first, second) = (
-            _mm256_loadu_pd(x.as_ptr().add(at)),
-            _mm256_loadu_pd(x.as_ptr().add(at + 4)),
-        );
-        for (r, (low, high)) in acc.iter_mut().enumerate() {
-            let row = w.as_ptr().add(r * cols + at);
-            *low = _mm256_add_pd(*low, _mm256_mul_pd(_mm256_loadu_pd(row), first));
-            *high = _mm256_add_pd(*high, _mm256_mul_pd(_mm256_loadu_pd(row.add(4)), second));
-        }
-    }
-    let mut out = [0.0; TILE];
-    for (r, (slot, (low, high))) in out.iter_mut().zip(acc).enumerate() {
-        let mut lanes = [0.0f64; 8];
-        // SAFETY: cada mitad de `lanes` tiene cuatro `f64`.
-        _mm256_storeu_pd(lanes.as_mut_ptr(), low);
-        _mm256_storeu_pd(lanes.as_mut_ptr().add(4), high);
-        for j in full..cols {
-            lanes[0] += w[r * cols + j] * x[j];
-        }
-        *slot = sum8(&lanes);
-    }
-    out
 }
 
 // ------------------------------------------------------------ pool de hilos
@@ -1063,22 +850,6 @@ fn env_choice(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-/// `fast` pedido: `None` lee `$WSBUILDER_ACCEL_FAST` (apagado por defecto).
-pub fn requested_fast(fast: Option<bool>) -> AccelResult<bool> {
-    if let Some(value) = fast {
-        return Ok(value);
-    }
-    let value = std::env::var(ENV_FAST).unwrap_or_default().trim().to_lowercase();
-    match value.as_str() {
-        "1" | "true" | "yes" | "on" => Ok(true),
-        "" | "0" | "false" | "no" | "off" => Ok(false),
-        _ => value_err(format!(
-            "{ENV_FAST} must be one of 1, true, yes, on, 0, false, no, off, not {}",
-            crate::unicode::py_repr(&value)
-        )),
-    }
-}
-
 fn requested_name(name: Option<&str>) -> AccelResult<String> {
     let name = name
         .map(str::to_string)
@@ -1116,20 +887,17 @@ fn requested_simd(simd: Option<&str>) -> AccelResult<String> {
 pub struct AccelOptions {
     /// Hilos (por defecto [`default_threads`]).
     pub threads: Option<usize>,
-    /// Multiplicaciones por bloque de trabajo (por defecto [`NATIVE_CHUNK_MACS`] y,
-    /// en los productos del modo rápido, [`FAST_CHUNK_MACS`]).
+    /// Multiplicaciones por bloque de trabajo (por defecto [`FAST_CHUNK_MACS`] en
+    /// los productos rápidos y [`NATIVE_CHUNK_MACS`] en lo demás).
     pub chunk_macs: Option<usize>,
     /// Uno de [`SIMD_LEVELS`] (por defecto `$WSBUILDER_ACCEL_SIMD` o `auto`).
     pub simd: Option<String>,
-    /// Modo rápido int8 (`None`: `$WSBUILDER_ACCEL_FAST`).
-    pub fast: Option<bool>,
 }
 
 /// Un backend de álgebra: núcleo, hilos y modo.
 pub struct Accel {
     name: &'static str,
     kernel: Kernel,
-    fast: bool,
     simd: Simd,
     chunk_macs: usize,
     fast_chunk_macs: usize,
@@ -1139,28 +907,18 @@ pub struct Accel {
 
 impl fmt::Debug for Accel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "<Accel {} threads={} fast={}>", self.name, self.threads, self.fast)
+        write!(f, "<Accel {} threads={}>", self.name, self.threads)
     }
 }
 
 /// Un backend por nombre: `auto` (por defecto o `$WSBUILDER_ACCEL`),
 /// `native`, `process` o `reference`.
-///
-/// `fast` pide el modo int8, que solo tiene `native` (`auto` lo usa como
-/// `native`); `reference` y `process` lo rechazan con `ValueError`.
-pub fn create_backend(name: Option<&str>, threads: Option<usize>, fast: Option<bool>) -> AccelResult<Accel> {
-    let name = requested_name(name)?;
-    if let Some(true) = fast {
-        if name == "reference" || name == "process" {
-            return value_err(format!("fast needs the native backend, not '{name}'"));
-        }
-    }
+pub fn create_backend(name: Option<&str>, threads: Option<usize>) -> AccelResult<Accel> {
     let options = AccelOptions {
         threads,
-        fast,
         ..AccelOptions::default()
     };
-    Accel::with_options(&name, options)
+    Accel::with_options(&requested_name(name)?, options)
 }
 
 impl Accel {
@@ -1171,14 +929,7 @@ impl Accel {
 
     /// El backend `reference` (el núcleo de referencia).
     pub fn reference() -> Accel {
-        Accel::with_options(
-            "reference",
-            AccelOptions {
-                fast: Some(false),
-                ..AccelOptions::default()
-            },
-        )
-        .expect("reference backend")
+        Accel::with_options("reference", AccelOptions::default()).expect("reference backend")
     }
 
     /// Un backend por nombre con `options`.
@@ -1188,14 +939,6 @@ impl Accel {
             "reference" => ("reference", Kernel::Reference),
             "process" => ("process", Kernel::Reference),
             _ => ("native", Kernel::Native),
-        };
-        let fast = if kernel == Kernel::Native {
-            requested_fast(options.fast)?
-        } else {
-            if options.fast == Some(true) {
-                return value_err(format!("fast needs the native backend, not '{label}'"));
-            }
-            false
         };
         let simd = requested_simd(options.simd.as_deref())?;
         let simd = match simd.as_str() {
@@ -1228,7 +971,6 @@ impl Accel {
         Ok(Accel {
             name: label,
             kernel,
-            fast,
             simd,
             chunk_macs: options.chunk_macs.unwrap_or(NATIVE_CHUNK_MACS).max(1),
             fast_chunk_macs: options.chunk_macs.unwrap_or(FAST_CHUNK_MACS).max(1),
@@ -1247,11 +989,6 @@ impl Accel {
         self.kernel
     }
 
-    /// `true` si los productos cuantizados usan el modo int8.
-    pub fn fast(&self) -> bool {
-        self.fast
-    }
-
     /// Hilos que trabajan en cada producto.
     pub fn threads(&self) -> usize {
         self.threads
@@ -1260,8 +997,7 @@ impl Accel {
     /// Nivel SIMD en uso (uno de [`SIMD_LEVELS`]): los resultados no cambian.
     pub fn simd(&self) -> &'static str {
         match self.kernel {
-            Kernel::Native if self.fast => self.simd.name(),
-            Kernel::Native => self.simd.floats().name(),
+            Kernel::Native => self.simd.name(),
             Kernel::Reference => "none",
         }
     }
@@ -1272,7 +1008,6 @@ impl Accel {
             "name" => self.name,
             "threads" => self.threads as i64,
             "simd" => self.simd(),
-            "fast" => self.fast,
             "vector_ops" => Json::Array(VECTOR_OPS.iter().map(|&op| Json::from(op)).collect()),
         )
     }
@@ -1282,14 +1017,6 @@ impl Accel {
         match &self.pool {
             Some(pool) if blocks > 1 => pool.run(blocks - 1, job),
             _ => job(),
-        }
-    }
-
-    fn dot(&self, dtype: MatrixDtype) -> Dot {
-        Dot {
-            kernel: self.kernel,
-            q4_0: dtype == MatrixDtype::Q4_0,
-            simd: self.simd,
         }
     }
 
@@ -1333,10 +1060,10 @@ impl Accel {
         out
     }
 
-    /// [`swiglu`] con la precisión del backend: en el modo rápido, con una
-    /// exponencial propia (error relativo menor que 1e-12).
+    /// [`swiglu`] con la exponencial propia del núcleo nativo (error relativo
+    /// menor que 1e-12) o la exacta del de referencia.
     pub fn swiglu(&self, a: &[f64], b: &[f64]) -> Vec<f64> {
-        if !self.fast {
+        if self.kernel == Kernel::Reference {
             return swiglu(a, b);
         }
         let mut out = vec![0.0; a.len().min(b.len())];
@@ -1361,7 +1088,7 @@ impl Accel {
         Ok(out.pop().unwrap_or_default())
     }
 
-    /// `matvec` de cada vector de `xs`: cada fila se decodifica una vez para
+    /// `matvec` de cada vector de `xs`: cada fila se lee una vez para
     /// todos y cada resultado es el de `matvec`, bit a bit.
     pub fn matmul(&self, matrix: &Matrix, xs: &[&[f64]], bias: Option<&[f64]>) -> AccelResult<Vec<Vec<f64>>> {
         let (rows, cols) = (matrix.rows, matrix.cols);
@@ -1378,43 +1105,12 @@ impl Accel {
         if xs.is_empty() {
             return Ok(Vec::new());
         }
-        let count = xs.len();
-        let mut out = vec![0.0f64; rows * count];
-        if self.fast && matrix.dtype.quantized() {
-            self.fast_product(matrix, xs, bias, &mut out);
-        } else {
-            let dot = self.dot(matrix.dtype);
-            let block_rows = (self.chunk_macs / (cols * count).max(1)).max(1).next_multiple_of(TILE);
-            let blocks = rows.div_ceil(block_rows);
-            let next = AtomicUsize::new(0);
-            let target = OutPtr(out.as_mut_ptr());
-            let job = || {
-                let mut decoded = vec![0.0f64; TILE * cols];
-                let mut scratch = DecodeScratch::default();
-                loop {
-                    let block = next.fetch_add(1, Ordering::Relaxed);
-                    if block >= blocks {
-                        break;
-                    }
-                    let end = rows.min((block + 1) * block_rows);
-                    for first in (block * block_rows..end).step_by(TILE) {
-                        let held = TILE.min(end - first);
-                        for (r, out) in decoded.chunks_exact_mut(cols.max(1)).enumerate().take(held) {
-                            let row = matrix.row_data(first + r);
-                            decode(dot.simd, matrix.dtype, row, out, &mut scratch);
-                        }
-                        for (v, x) in xs.iter().enumerate() {
-                            let values = dot.rows(&decoded, held, x);
-                            for (r, value) in (first..first + held).zip(values) {
-                                let value = bias.map_or(value, |b| value + b[r]);
-                                // SAFETY: la fila r de cada vector solo la escribe este bloque.
-                                unsafe { target.write(v * rows + r, value) };
-                            }
-                        }
-                    }
-                }
-            };
-            self.parallel(blocks, &job);
+        let mut out = vec![0.0f64; rows * xs.len()];
+        let fast = self.kernel == Kernel::Native && cols > 0;
+        match matrix.dtype {
+            kind if fast && kind.quantized() => self.int8_product(matrix, xs, bias, &mut out),
+            kind if fast && kind != MatrixDtype::F64 => self.float_product(matrix, xs, bias, &mut out),
+            _ => self.exact_product(matrix, xs, bias, &mut out),
         }
         Ok(split_rows(out, rows))
     }
@@ -1638,74 +1334,114 @@ impl Accel {
         Ok(())
     }
 
-    // -------------------------------------------------------- modo rápido
+    // -------------------------------------------------------- productos
 
-    fn fast_product(&self, matrix: &Matrix, xs: &[&[f64]], bias: Option<&[f64]>, out: &mut [f64]) {
-        let (rows, cols) = (matrix.rows, matrix.cols);
-        let size = matrix.dtype.block().0;
-        let (count, simd) = (xs.len(), self.simd);
-        let mut acts: Vec<Q8Activations> = xs.iter().map(|_| Q8Activations::default()).collect();
-        self.for_each(&mut acts, |v, act| *act = Q8Activations::new(simd, xs[v], size));
-        #[cfg(target_arch = "x86_64")]
-        let woven = simd >= Simd::Avx2 && count > 1;
-        #[cfg(not(target_arch = "x86_64"))]
-        let woven = false;
-        // Grupos enteros de filas.
-        let group = if woven { 16 } else { 1 };
-        let block_rows = (self.fast_chunk_macs / (cols * count).max(1))
-            .max(1)
-            .next_multiple_of(group);
+    /// Llama a `work(primera fila, filas)` con todas las filas de una matriz, de
+    /// `group` en `group` y en bloques de unas `macs` multiplicaciones que se
+    /// reparten los hilos; `worker` prepara el trabajo de cada uno.
+    fn share_rows<W: FnMut(usize, usize)>(
+        &self,
+        rows: usize,
+        row_macs: usize,
+        macs: usize,
+        group: usize,
+        worker: impl Fn() -> W + Sync,
+    ) {
+        let block_rows = (macs / row_macs.max(1)).max(1).next_multiple_of(group);
         let blocks = rows.div_ceil(block_rows);
         let next = AtomicUsize::new(0);
-        let target = OutPtr(out.as_mut_ptr());
-        let acts = &acts;
-        let put = |v: usize, r: usize, value: f64| {
-            let value = bias.map_or(value, |b| value + b[r]);
-            // SAFETY: la fila r de cada vector solo la escribe un bloque.
-            unsafe { target.write(v * rows + r, value) };
-        };
-        #[cfg(target_arch = "x86_64")]
-        if woven {
-            // Llama a `multiply(primera fila, filas)` con cada grupo de filas.
-            let share = |multiply: &mut dyn FnMut(usize, usize)| loop {
+        self.parallel(blocks, &|| {
+            let mut work = worker();
+            loop {
                 let block = next.fetch_add(1, Ordering::Relaxed);
                 if block >= blocks {
                     break;
                 }
                 let end = rows.min((block + 1) * block_rows);
-                for first in (block * block_rows..end).step_by(panel::ROWS) {
-                    multiply(first, panel::ROWS.min(end - first));
+                for first in (block * block_rows..end).step_by(group) {
+                    work(first, group.min(end - first));
                 }
-            };
-            self.parallel(blocks, &|| {
-                if size == 32 {
-                    let mut panel = panel::SmallPanel::new(matrix, self.simd, acts);
-                    share(&mut |first, held| panel.multiply(first, held, put));
-                } else {
-                    let mut panel = panel::Panel::new(matrix, self.simd, count);
-                    share(&mut |first, held| panel.multiply(first, held, acts, put));
+            }
+        });
+    }
+
+    /// El producto del núcleo de referencia, y el de las matrices F64.
+    fn exact_product(&self, matrix: &Matrix, xs: &[&[f64]], bias: Option<&[f64]>, out: &mut [f64]) {
+        let (rows, cols) = (matrix.rows, matrix.cols);
+        let target = OutPtr(out.as_mut_ptr());
+        self.share_rows(rows, cols * xs.len(), self.chunk_macs, 1, || {
+            let (mut row, mut scratch) = (vec![0.0f64; cols], Vec::new());
+            let target = &target;
+            move |r, _| {
+                decode_row(matrix.dtype, matrix.row_data(r), cols, &mut row, &mut scratch);
+                for (v, x) in xs.iter().enumerate() {
+                    let value = match self.kernel {
+                        Kernel::Reference => py_sum(row.iter().zip(*x).map(|(a, b)| a * b)),
+                        Kernel::Native => dot8(&row, x),
+                    };
+                    // SAFETY: la fila r de cada vector solo la escribe un bloque.
+                    unsafe { target.write(v * rows + r, bias.map_or(value, |b| value + b[r])) };
                 }
-            });
+            }
+        });
+    }
+
+    /// El producto en `f32` de las matrices sin cuantizar.
+    fn float_product(&self, matrix: &Matrix, xs: &[&[f64]], bias: Option<&[f64]>, out: &mut [f64]) {
+        let rows = matrix.rows;
+        let xs: Vec<Vec<f32>> = xs.iter().map(|x| x.iter().map(|&v| v as f32).collect()).collect();
+        let target = OutPtr(out.as_mut_ptr());
+        let put = |v: usize, r: usize, value: f64| {
+            // SAFETY: la fila r de cada vector solo la escribe un bloque.
+            unsafe { target.write(v * rows + r, bias.map_or(value, |b| value + b[r])) };
+        };
+        let (row_macs, put, xs) = (matrix.cols * xs.len(), &put, &xs);
+        self.share_rows(rows, row_macs, self.fast_chunk_macs, float::RUN, || {
+            let mut held = float::Rows::default();
+            move |first, count| held.multiply(matrix, self.simd, first, count, xs, put)
+        });
+    }
+
+    /// El producto en int8 de las matrices cuantizadas.
+    fn int8_product(&self, matrix: &Matrix, xs: &[&[f64]], bias: Option<&[f64]>, out: &mut [f64]) {
+        let (rows, cols) = (matrix.rows, matrix.cols);
+        let size = matrix.dtype.block().0;
+        let (count, simd) = (xs.len(), self.simd);
+        let mut acts: Vec<Q8Activations> = xs.iter().map(|_| Q8Activations::default()).collect();
+        self.for_each(&mut acts, |v, act| *act = Q8Activations::new(simd, xs[v], size));
+        let target = OutPtr(out.as_mut_ptr());
+        let put = |v: usize, r: usize, value: f64| {
+            // SAFETY: la fila r de cada vector solo la escribe un bloque.
+            unsafe { target.write(v * rows + r, bias.map_or(value, |b| value + b[r])) };
+        };
+        let (row_macs, put, acts) = (cols * count, &put, &acts);
+        #[cfg(target_arch = "x86_64")]
+        if simd >= Simd::Avx2 && count > 1 {
+            if size == 32 {
+                self.share_rows(rows, row_macs, self.fast_chunk_macs, panel::ROWS, || {
+                    let mut panel = panel::SmallPanel::new(matrix, simd, acts);
+                    move |first, held| panel.multiply(first, held, put)
+                });
+            } else {
+                self.share_rows(rows, row_macs, self.fast_chunk_macs, panel::ROWS, || {
+                    let mut panel = panel::Panel::new(matrix, simd, count);
+                    move |first, held| panel.multiply(first, held, acts, put)
+                });
+            }
             return;
         }
-        let job = || loop {
-            let block = next.fetch_add(1, Ordering::Relaxed);
-            if block >= blocks {
-                break;
-            }
-            let end = rows.min((block + 1) * block_rows);
-            // Unas pocas filas por cada vector: con muchos, así no hay que volver
-            // a traer la entrada a la caché en cada fila.
-            for first in (block * block_rows..end).step_by(8) {
+        // Unas pocas filas por cada vector: con muchos, así no hay que volver a
+        // traer la entrada a la caché en cada fila.
+        self.share_rows(rows, row_macs, self.fast_chunk_macs, 8, || {
+            move |first, held| {
                 for (v, act) in acts.iter().enumerate() {
-                    for r in first..end.min(first + 8) {
+                    for r in first..first + held {
                         let (dtype, data) = (matrix.dtype, matrix.row_data(r));
                         put(v, r, Row { dtype, data }.dot(simd, act));
                     }
                 }
             }
-        };
-        self.parallel(blocks, &job);
+        });
     }
 }
 
@@ -2122,7 +1858,6 @@ mod tests {
             "native",
             AccelOptions {
                 threads: Some(1),
-                fast: Some(false),
                 ..AccelOptions::default()
             },
         )
@@ -2132,7 +1867,6 @@ mod tests {
             AccelOptions {
                 threads: Some(4),
                 chunk_macs: Some(64),
-                fast: Some(false),
                 ..AccelOptions::default()
             },
         )
@@ -2191,7 +1925,7 @@ mod tests {
     }
 
     #[test]
-    fn fast_products_do_not_depend_on_simd() {
+    fn int8_products_do_not_depend_on_simd() {
         let mut seed = 11;
         // 21 filas: un panel entero y otro incompleto.
         let rows = 21;
@@ -2199,7 +1933,6 @@ mod tests {
             let options = AccelOptions {
                 threads: Some(2),
                 simd: Some(simd.into()),
-                fast: Some(true),
                 ..AccelOptions::default()
             };
             Accel::with_options("native", options).unwrap()
@@ -2251,53 +1984,62 @@ mod tests {
     }
 
     #[test]
-    fn exact_products_do_not_depend_on_simd() {
+    fn every_format_is_close_to_the_reference() {
         let mut seed = 17;
         let (rows, cols) = (7, 768);
         for kind in MatrixDtype::ALL {
             let dtype = kind.name();
-            // Bytes al azar; los `NaN` e infinitos de las escalas, fuera.
-            let mut data: Vec<u8> = (0..rows * kind.row_bytes(cols).unwrap())
-                .map(|_| (lcg(&mut seed) * 128.0) as i32 as u8)
-                .collect();
             let (_, bytes) = kind.block();
-            for block in data.chunks_exact_mut(bytes) {
-                match kind {
-                    MatrixDtype::F32 | MatrixDtype::F64 | MatrixDtype::BF16 => block[bytes - 1] &= 0xbf,
-                    _ => {
+            let data: Vec<u8> = match kind {
+                MatrixDtype::F32 => (0..rows * cols)
+                    .flat_map(|_| (lcg(&mut seed) as f32).to_le_bytes())
+                    .collect(),
+                MatrixDtype::F64 => (0..rows * cols).flat_map(|_| lcg(&mut seed).to_le_bytes()).collect(),
+                _ => {
+                    // Bytes al azar, con escalas de un mismo tamaño.
+                    let mut data: Vec<u8> = (0..rows * kind.row_bytes(cols).unwrap())
+                        .map(|_| (lcg(&mut seed) * 128.0) as i32 as u8)
+                        .collect();
+                    for block in data.chunks_exact_mut(bytes) {
                         for at in [0, 2, 80, 82, 108, 208] {
                             if at + 2 <= bytes {
-                                block[at + 1] &= 0xbf;
+                                block[at + 1] = block[at + 1] & 0x83 | 0x38;
                             }
                         }
                     }
+                    data
                 }
-            }
+            };
             let matrix = Matrix::from_bytes(rows, cols, dtype, data).unwrap();
-            let x: Vec<f64> = (0..cols).map(|_| lcg(&mut seed)).collect();
-            let run = |simd: &str| {
+            let xs: Vec<Vec<f64>> = (0..3).map(|_| (0..cols).map(|_| lcg(&mut seed)).collect()).collect();
+            let xs: Vec<&[f64]> = xs.iter().map(Vec::as_slice).collect();
+            let exact = Accel::reference().matmul(&matrix, &xs, None).unwrap();
+            let run = |level: Simd, xs: &[&[f64]]| {
                 let options = AccelOptions {
                     threads: Some(2),
-                    simd: Some(simd.into()),
-                    fast: Some(false),
+                    simd: Some(level.name().into()),
                     ..AccelOptions::default()
                 };
                 let accel = Accel::with_options("native", options).unwrap();
-                accel.matmul(&matrix, &[&x, &x], None).unwrap()
+                accel.matmul(&matrix, xs, None).unwrap()
             };
-            let plain = run("none");
+            let plain = run(Simd::None, &xs);
             for level in levels() {
-                assert_eq!(plain, run(level.name()), "{dtype} {level:?}");
+                assert_eq!(plain, run(level, &xs), "{dtype} {level:?}");
+                assert_eq!(plain[1..2], run(level, &xs[1..2]), "{dtype} {level:?}");
             }
-            let (mut slow, mut quick) = (vec![0.0; cols], vec![0.0; cols]);
-            for r in 0..rows {
-                let row = matrix.row_data(r);
-                decode(Simd::None, kind, row, &mut slow, &mut DecodeScratch::default());
-                for level in levels() {
-                    decode(level, kind, row, &mut quick, &mut DecodeScratch::default());
-                    for (a, b) in slow.iter().zip(&quick) {
-                        assert_eq!(a.to_bits(), b.to_bits(), "{dtype} {level:?}");
-                    }
+            // El error de cada producto, frente al tamaño de la fila y del vector.
+            let limit = match kind {
+                MatrixDtype::F64 => 1e-15,
+                MatrixDtype::F32 | MatrixDtype::F16 | MatrixDtype::BF16 => 2e-7,
+                _ => 1e-3,
+            };
+            let norm = |v: &[f64]| v.iter().map(|v| v * v).sum::<f64>().sqrt();
+            for (x, (got, want)) in xs.iter().zip(plain.iter().zip(&exact)) {
+                for r in 0..rows {
+                    let size = norm(&matrix.row(r).unwrap()) * norm(x);
+                    let error = (got[r] - want[r]).abs() / size;
+                    assert!(error < limit, "{dtype} {r}: {error:e}");
                 }
             }
         }
@@ -2333,7 +2075,6 @@ mod tests {
                         threads: Some(threads),
                         chunk_macs: Some(1),
                         simd: Some(simd.into()),
-                        fast: Some(true),
                     };
                     let accel = Accel::with_options("native", options).unwrap();
                     accel
@@ -2490,7 +2231,6 @@ mod tests {
             let options = AccelOptions {
                 threads: Some(1),
                 simd: Some(level.name().into()),
-                fast: Some(true),
                 ..AccelOptions::default()
             };
             let accel = Accel::with_options("native", options).unwrap();

@@ -48,6 +48,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 mod saved;
+mod shared;
 
 use crate::accel::{self, Accel, AccelError, Half, Matrix, MatrixPart};
 use crate::bpe::{BPETokenizer, BpeOverrides, ChatOptions, EncodeOptions, TokenizerError, Utf8StreamDecoder};
@@ -872,9 +873,9 @@ type Angles = Arc<(Vec<f64>, Vec<f64>)>;
 /// Filas de claves y de valores de una atención, una por cabeza KV.
 #[derive(Clone, Debug)]
 enum SlotRows {
-    /// Exactas, para los núcleos `native` y `reference`.
+    /// Exactas, para `reference`.
     F64(Vec<Vec<f64>>, Vec<Vec<f64>>),
-    /// La cuarta parte de memoria, para el modo `fast`.
+    /// La cuarta parte de memoria, para `native`.
     F16(Vec<Vec<Half>>, Vec<Vec<Half>>),
 }
 
@@ -1084,8 +1085,8 @@ static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 /// `length` cuenta las posiciones guardadas y `tokens` sus ids. Una llamada
 /// cuyo prompt empieza por los mismos ids reutiliza esas posiciones
 /// ([`common_prefix`](Self::common_prefix), [`truncate`](Self::truncate)).
-/// Una caché es de una secuencia (una conversación). La de un modelo en modo
-/// `fast` guarda `f16`; las demás, `f64`. Se puede guardar en un fichero:
+/// Una caché es de una secuencia (una conversación). La de `reference`
+/// guarda `f64`; las demás, `f16`. Se puede guardar en un fichero:
 /// [`GraphModel::save_cache`].
 #[derive(Clone, Debug, Default)]
 pub struct GraphCache {
@@ -1137,6 +1138,26 @@ impl GraphCache {
         }
         self.tokens.truncate(length);
         self.length = length;
+    }
+
+    /// Una copia de las primeras `length` posiciones.
+    fn fork(&self, length: usize) -> GraphCache {
+        fn part<T: Copy>(rows: &[Vec<T>], length: usize, held: usize) -> Vec<Vec<T>> {
+            let size = |row: &Vec<T>| row.len() / held.max(1) * length;
+            rows.iter().map(|row| row[..size(row)].to_vec()).collect()
+        }
+        let (length, held) = (length.min(self.length), self.length);
+        let copy = |rows: &SlotRows| match rows {
+            SlotRows::F64(k, v) => SlotRows::F64(part(k, length, held), part(v, length, held)),
+            SlotRows::F16(k, v) => SlotRows::F16(part(k, length, held), part(v, length, held)),
+        };
+        GraphCache {
+            slots: self.slots.iter().map(copy).collect(),
+            head_dims: self.head_dims.clone(),
+            length,
+            tokens: self.tokens[..length].to_vec(),
+            owner: self.owner,
+        }
     }
 
     fn layout(&self) -> (Vec<usize>, Option<&Vec<usize>>) {
@@ -1309,48 +1330,16 @@ impl Unary {
     }
 }
 
-struct Ctx<'a> {
-    accel: &'a Accel,
+/// Los tokens que una secuencia pasa en un lote, tras los de su caché.
+struct Turn<'a> {
+    ids: &'a [u32],
     cache: &'a mut GraphCache,
+    want_logits: bool,
 }
 
 impl Op {
     fn batched(&self) -> bool {
         matches!(self, Op::Linear { .. } | Op::Fused { .. } | Op::Attention { .. })
-    }
-
-    fn run(&self, env: &mut [Vec<f64>], position: usize, ctx: &mut Ctx<'_>) -> GraphResult<()> {
-        let accel = ctx.accel;
-        let Op::Attention {
-            q,
-            k,
-            v,
-            out,
-            heads,
-            kv_heads,
-            head_dim,
-            scale,
-            window,
-            softcap,
-            slot,
-        } = self
-        else {
-            return self.run_local(env, position, accel);
-        };
-        let start = window.map_or(0, |w| (position + 1).saturating_sub(w));
-        macro_rules! attend {
-            ($keys:expr, $values:expr) => {{
-                accel.append_rows($keys, $values, &[&env[*k]], &[&env[*v]], *kv_heads, *head_dim)?;
-                accel.attend_rows(
-                    &env[*q], $keys, $values, *heads, *kv_heads, *head_dim, start, *scale, *softcap,
-                )?
-            }};
-        }
-        env[*out] = match &mut ctx.cache.slots[*slot] {
-            SlotRows::F64(keys, values) => attend!(keys, values),
-            SlotRows::F16(keys, values) => attend!(keys, values),
-        };
-        Ok(())
     }
 
     /// Las operaciones que no tocan la caché: con entornos distintos se pueden
@@ -1428,8 +1417,13 @@ impl Op {
         Ok(())
     }
 
-    fn run_batch(&self, envs: &mut [Vec<Vec<f64>>], positions: &[usize], ctx: &mut Ctx<'_>) -> GraphResult<()> {
-        let accel = ctx.accel;
+    fn run_batch(
+        &self,
+        envs: &mut [Vec<Vec<f64>>],
+        positions: &[usize],
+        turns: &mut [Turn<'_>],
+        accel: &Accel,
+    ) -> GraphResult<()> {
         match self {
             Op::Linear { src, out, matrix, bias } => {
                 let inputs: Vec<&[f64]> = envs.iter().map(|env| env[*src].as_slice()).collect();
@@ -1465,33 +1459,39 @@ impl Op {
                 softcap,
                 slot,
             } => {
-                let ks: Vec<&[f64]> = envs.iter().map(|env| env[*k].as_slice()).collect();
-                let vs: Vec<&[f64]> = envs.iter().map(|env| env[*v].as_slice()).collect();
-                let starts: Vec<usize> = positions
-                    .iter()
-                    .map(|&p| window.map_or(0, |w| (p + 1).saturating_sub(w)))
-                    .collect();
-                let lengths: Vec<usize> = positions.iter().map(|p| p + 1).collect();
-                let qs: Vec<&[f64]> = envs.iter().map(|env| env[*q].as_slice()).collect();
-                macro_rules! attend {
-                    ($keys:expr, $values:expr) => {{
-                        accel.append_rows($keys, $values, &ks, &vs, *kv_heads, *head_dim)?;
-                        accel.attend_batch_rows(
-                            &qs, $keys, $values, *heads, *kv_heads, *head_dim, &starts, &lengths, *scale, *softcap,
-                        )?
-                    }};
-                }
-                let results = match &mut ctx.cache.slots[*slot] {
-                    SlotRows::F64(keys, values) => attend!(keys, values),
-                    SlotRows::F16(keys, values) => attend!(keys, values),
-                };
-                for (env, result) in envs.iter_mut().zip(results) {
-                    env[*out] = result;
+                let mut from = 0;
+                // Cada secuencia, con su caché.
+                for turn in turns {
+                    let to = from + turn.ids.len();
+                    let (envs, positions) = (&mut envs[from..to], &positions[from..to]);
+                    from = to;
+                    let inputs = |slot: usize| -> Vec<&[f64]> { envs.iter().map(|env| env[slot].as_slice()).collect() };
+                    let (qs, ks, vs) = (inputs(*q), inputs(*k), inputs(*v));
+                    let starts: Vec<usize> = positions
+                        .iter()
+                        .map(|&p| window.map_or(0, |w| (p + 1).saturating_sub(w)))
+                        .collect();
+                    let lengths: Vec<usize> = positions.iter().map(|p| p + 1).collect();
+                    macro_rules! attend {
+                        ($keys:expr, $values:expr) => {{
+                            accel.append_rows($keys, $values, &ks, &vs, *kv_heads, *head_dim)?;
+                            accel.attend_batch_rows(
+                                &qs, $keys, $values, *heads, *kv_heads, *head_dim, &starts, &lengths, *scale, *softcap,
+                            )?
+                        }};
+                    }
+                    let results = match &mut turn.cache.slots[*slot] {
+                        SlotRows::F64(keys, values) => attend!(keys, values),
+                        SlotRows::F16(keys, values) => attend!(keys, values),
+                    };
+                    for (env, result) in envs.iter_mut().zip(results) {
+                        env[*out] = result;
+                    }
                 }
             }
             _ => {
                 for (env, &position) in envs.iter_mut().zip(positions) {
-                    self.run(env, position, ctx)?;
+                    self.run_local(env, position, accel)?;
                 }
             }
         }
@@ -1511,16 +1511,22 @@ fn run_group(ops: &[Op], envs: &mut [Vec<Vec<f64>>], positions: &[usize], accel:
 
 /// Ejecuta `ops` para un lote de tokens: las que se reparten por filas, una vez
 /// para todos, y las demás, cada token en un hilo.
-fn run_ops(ops: &[Op], envs: &mut [Vec<Vec<f64>>], positions: &[usize], ctx: &mut Ctx<'_>) -> GraphResult<()> {
+fn run_ops(
+    ops: &[Op],
+    envs: &mut [Vec<Vec<f64>>],
+    positions: &[usize],
+    turns: &mut [Turn<'_>],
+    accel: &Accel,
+) -> GraphResult<()> {
     let mut rest = ops;
     while let Some((op, tail)) = rest.split_first() {
         if op.batched() {
-            op.run_batch(envs, positions, ctx)?;
+            op.run_batch(envs, positions, turns, accel)?;
             rest = tail;
         } else {
             let count = rest.iter().take_while(|op| !op.batched()).count();
             let (group, tail) = rest.split_at(count);
-            run_group(group, envs, positions, ctx.accel)?;
+            run_group(group, envs, positions, accel)?;
             rest = tail;
         }
     }
@@ -2847,9 +2853,6 @@ pub struct GraphModelOptions {
     pub backend: Option<Arc<Accel>>,
     /// `false` no fusiona las operaciones `linear` consecutivas.
     pub no_fuse: bool,
-    /// Modo int8, aproximado y más rápido, con la caché KV en `f16` (`None`
-    /// sigue a `$WSBUILDER_ACCEL_FAST`).
-    pub fast: Option<bool>,
     /// Tokens como mucho que se proponen de una vez al escribir, copiados de lo
     /// que siguió antes a las mismas palabras (por defecto [`DEFAULT_LOOKUP`];
     /// 0 lo apaga). El modelo los comprueba en un lote: el texto es el mismo y
@@ -2913,6 +2916,8 @@ pub struct GraphModel {
     stop_ids: HashSet<u32>,
     blocked_ids: Vec<usize>,
     owner: u64,
+    conversations: Arc<shared::Conversations>,
+    batches: Arc<shared::Batches>,
     lookup: usize,
     /// Segundos de pausa por segundo de cálculo.
     rest: f64,
@@ -2936,14 +2941,6 @@ impl fmt::Display for GraphModel {
             self.architecture.as_deref().unwrap_or("None"),
             self.vocab_size
         )
-    }
-}
-
-fn py_bool(value: bool) -> &'static str {
-    if value {
-        "True"
-    } else {
-        "False"
     }
 }
 
@@ -3079,19 +3076,8 @@ impl GraphModel {
         options: &GraphModelOptions,
     ) -> GraphResult<GraphModel> {
         let accel = match &options.backend {
-            Some(backend) => {
-                if let Some(fast) = options.fast {
-                    if accel::requested_fast(Some(fast))? != backend.fast() {
-                        return value_err(format!(
-                            "fast={} does not match the backend given (its fast is {}); create the backend with the mode wanted",
-                            py_bool(fast),
-                            py_bool(backend.fast())
-                        ));
-                    }
-                }
-                backend.clone()
-            }
-            None => Arc::new(accel::create_backend(options.accel.as_deref(), None, options.fast)?),
+            Some(backend) => backend.clone(),
+            None => Arc::new(accel::create_backend(options.accel.as_deref(), None)?),
         };
         let rest = match options.duty {
             None => 0.0,
@@ -3135,6 +3121,8 @@ impl GraphModel {
             stop_ids: HashSet::new(),
             blocked_ids: Vec::new(),
             owner: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
+            conversations: Arc::default(),
+            batches: Arc::default(),
             lookup: options.lookup.unwrap_or(DEFAULT_LOOKUP),
             rest,
             worked: AtomicU64::new(0),
@@ -3188,11 +3176,6 @@ impl GraphModel {
     /// El backend de álgebra.
     pub fn accel(&self) -> &Arc<Accel> {
         &self.accel
-    }
-
-    /// `true` si los productos usan el modo int8 inexacto.
-    pub fn fast(&self) -> bool {
-        self.accel.fast()
     }
 
     /// Los tensores del modelo.
@@ -3258,7 +3241,7 @@ impl GraphModel {
 
     /// Una [`GraphCache`] vacía para una secuencia de este modelo.
     pub fn new_cache(&self) -> GraphCache {
-        self.cache_with(self.accel.fast())
+        self.cache_with(self.accel.kernel() == accel::Kernel::Native)
     }
 
     fn cache_with(&self, half: bool) -> GraphCache {
@@ -3323,56 +3306,6 @@ impl GraphModel {
         env
     }
 
-    fn step(
-        &self,
-        token_id: u32,
-        position: usize,
-        cache: &mut GraphCache,
-        want_logits: bool,
-    ) -> GraphResult<Option<Vec<f64>>> {
-        let compiled = self.live()?;
-        if position != cache.length {
-            return value_err(format!(
-                "position {position} does not follow the cache ({} tokens)",
-                cache.length
-            ));
-        }
-        if position >= self.max_context {
-            return value_err(format!(
-                "the sequence exceeds max_context ({} tokens)",
-                self.max_context
-            ));
-        }
-        let mut x = self.embedding(token_id, &compiled)?;
-        let accel = self.accel.as_ref();
-        let result = (|| {
-            let mut ctx = Ctx { accel, cache };
-            for ops in &compiled.blocks {
-                let started = Instant::now();
-                let mut env = GraphModel::env(&compiled, x);
-                for op in ops {
-                    op.run(&mut env, position, &mut ctx)?;
-                }
-                x = std::mem::take(&mut env[0]);
-                self.pause(started);
-            }
-            ctx.cache.length += 1;
-            ctx.cache.tokens.push(token_id);
-            if !want_logits {
-                return Ok(None);
-            }
-            let mut env = GraphModel::env(&compiled, x);
-            for op in &compiled.head {
-                op.run(&mut env, position, &mut ctx)?;
-            }
-            Ok(Some(std::mem::take(&mut env[compiled.logits])))
-        })();
-        if result.is_err() {
-            cache.trim(position, Some(&self.attention_dims));
-        }
-        result
-    }
-
     /// Descansa lo que toca por el trabajo hecho desde `started`, cuando se
     /// juntan [`WORK_SPELL`] de trabajo.
     fn pause(&self, started: Instant) {
@@ -3391,6 +3324,8 @@ impl GraphModel {
     /// un paso por token, bit a bit, de [`PREFILL_BATCH`] en
     /// [`PREFILL_BATCH`] (las operaciones `linear` y `attention` corren una
     /// vez por lote).
+    ///
+    /// Una generación no lo necesita: lee su prompt ella misma.
     pub fn prefill(&self, token_ids: &[u32], cache: &mut GraphCache) -> GraphResult<()> {
         self.prefill_with(token_ids, cache, |_, _| true).map(drop)
     }
@@ -3409,10 +3344,8 @@ impl GraphModel {
         self.check_batch(token_ids, cache)?;
         let mut read = 0;
         for chunk in token_ids.chunks(PREFILL_BATCH.max(1)) {
-            if self
-                .pass(chunk, cache, false, &mut || progress(read, token_ids.len()))?
-                .is_none()
-            {
+            let mut go = || progress(read, token_ids.len());
+            if self.pass_one(chunk, cache, false, &mut go)?.is_none() {
                 return Ok(false);
             }
             read += chunk.len();
@@ -3427,7 +3360,7 @@ impl GraphModel {
         let start = cache.length;
         let mut logits = Vec::with_capacity(token_ids.len());
         for chunk in token_ids.chunks(PREFILL_BATCH.max(1)) {
-            match self.pass(chunk, cache, true, &mut || true) {
+            match self.pass_one(chunk, cache, true, &mut || true) {
                 Ok(part) => logits.extend(part.unwrap_or_default()),
                 Err(error) => {
                     cache.trim(start, Some(&self.attention_dims));
@@ -3448,52 +3381,76 @@ impl GraphModel {
         token_ids.iter().try_for_each(|&token_id| self.check_token(token_id))
     }
 
-    /// Un lote: los logits de cada token (vacíos sin `want_logits`), o `None`
-    /// si `go` devuelve `false` antes de algún bloque. Entonces, o si falla, la
-    /// caché queda como estaba.
-    fn pass(
+    /// [`pass`](Self::pass) de una sola secuencia.
+    fn pass_one(
         &self,
-        chunk: &[u32],
+        ids: &[u32],
         cache: &mut GraphCache,
         want_logits: bool,
         go: &mut dyn FnMut() -> bool,
     ) -> GraphResult<Option<Vec<Vec<f64>>>> {
+        let mut turns = [Turn {
+            ids,
+            cache,
+            want_logits,
+        }];
+        let result = self.pass(&mut turns, go)?;
+        Ok(result.map(|mut logits| logits.pop().unwrap_or_default()))
+    }
+
+    /// Un lote: por secuencia, los logits de cada token (ninguno sin
+    /// `want_logits`), o `None` si `go` devuelve `false` antes de algún bloque.
+    /// Entonces, o si falla, las cachés quedan como estaban.
+    fn pass(&self, turns: &mut [Turn<'_>], go: &mut dyn FnMut() -> bool) -> GraphResult<Option<Vec<Vec<Vec<f64>>>>> {
         let compiled = self.live()?;
         let accel = self.accel.as_ref();
-        let start = cache.length;
-        let positions: Vec<usize> = (start..start + chunk.len()).collect();
+        let positions: Vec<usize> = turns
+            .iter()
+            .flat_map(|turn| turn.cache.length..turn.cache.length + turn.ids.len())
+            .collect();
         let result = (|| {
-            let mut xs = chunk
-                .iter()
+            let ids = turns.iter().flat_map(|turn| turn.ids);
+            let mut xs = ids
                 .map(|&id| self.embedding(id, &compiled))
                 .collect::<GraphResult<Vec<_>>>()?;
-            let mut ctx = Ctx {
-                accel,
-                cache: &mut *cache,
-            };
             for ops in &compiled.blocks {
                 if !go() {
                     return Ok(None);
                 }
                 let started = Instant::now();
                 let mut envs: Vec<_> = xs.into_iter().map(|x| GraphModel::env(&compiled, x)).collect();
-                run_ops(ops, &mut envs, &positions, &mut ctx)?;
+                run_ops(ops, &mut envs, &positions, turns, accel)?;
                 xs = envs.into_iter().map(|mut env| std::mem::take(&mut env[0])).collect();
                 self.pause(started);
             }
-            if !want_logits {
-                return Ok(Some(Vec::new()));
+            // Solo las posiciones cuyos logits se piden: la cabeza es la matriz mayor.
+            let wanted = turns.iter().flat_map(|turn| turn.ids.iter().map(|_| turn.want_logits));
+            let (mut envs, mut places) = (Vec::new(), Vec::new());
+            for ((x, &position), wanted) in xs.into_iter().zip(&positions).zip(wanted) {
+                if wanted {
+                    envs.push(GraphModel::env(&compiled, x));
+                    places.push(position);
+                }
             }
-            let mut envs: Vec<_> = xs.into_iter().map(|x| GraphModel::env(&compiled, x)).collect();
-            run_ops(&compiled.head, &mut envs, &positions, &mut ctx)?;
-            let logits = envs.iter_mut().map(|env| std::mem::take(&mut env[compiled.logits]));
-            Ok(Some(logits.collect()))
+            if !envs.is_empty() {
+                run_ops(&compiled.head, &mut envs, &places, turns, accel)?;
+            }
+            let mut logits = envs.iter_mut().map(|env| std::mem::take(&mut env[compiled.logits]));
+            let counts = turns
+                .iter()
+                .map(|turn| if turn.want_logits { turn.ids.len() } else { 0 });
+            Ok(Some(
+                counts.map(|count| logits.by_ref().take(count).collect()).collect(),
+            ))
         })();
-        if matches!(result, Ok(Some(_))) {
-            cache.length += chunk.len();
-            cache.tokens.extend_from_slice(chunk);
-        } else {
-            cache.trim(start, Some(&self.attention_dims));
+        let done = matches!(result, Ok(Some(_)));
+        for turn in turns {
+            if done {
+                turn.cache.length += turn.ids.len();
+                turn.cache.tokens.extend_from_slice(turn.ids);
+            } else {
+                turn.cache.trim(turn.cache.length, Some(&self.attention_dims));
+            }
         }
         result
     }
@@ -3501,7 +3458,15 @@ impl GraphModel {
     /// Los logits del token que sigue a `token_id` en `position`
     /// (`position` debe ser `cache.length`).
     pub fn forward(&self, token_id: u32, position: usize, cache: &mut GraphCache) -> GraphResult<Vec<f64>> {
-        Ok(self.step(token_id, position, cache, true)?.unwrap_or_default())
+        if position != cache.length {
+            return value_err(format!(
+                "position {position} does not follow the cache ({} tokens)",
+                cache.length
+            ));
+        }
+        self.check_batch(&[token_id], cache)?;
+        let logits = self.pass_one(&[token_id], cache, true, &mut || true)?;
+        Ok(logits.and_then(|mut logits| logits.pop()).unwrap_or_default())
     }
 
     // -- texto ---------------------------------------------------------
@@ -3569,10 +3534,14 @@ impl GraphModel {
 
     /// Genera a partir de unos ids: un iterador de trozos de texto.
     ///
-    /// `cache` (una [`new_cache`](Self::new_cache) de este modelo) lleva la
-    /// caché de una llamada a la siguiente: se reutilizan las posiciones en
-    /// que el prompt empieza como los tokens guardados. El texto es el mismo
-    /// que sin ella, bit a bit.
+    /// Las posiciones en que el prompt empieza como una generación anterior no se
+    /// vuelven a leer: el modelo guarda las últimas conversaciones, que entre
+    /// todas ocupan como mucho lo que una de `max_context` tokens. `cache` (una
+    /// [`new_cache`](Self::new_cache) de este modelo) usa en su lugar la de quien
+    /// llama.
+    ///
+    /// Las generaciones que coinciden, en varios hilos, se calculan en un mismo
+    /// lote. El texto es siempre el mismo que sin nada de esto, bit a bit.
     pub fn stream_ids<'c, M: Deref<Target = GraphModel>>(
         model: M,
         prompt_ids: Vec<u32>,
@@ -3580,12 +3549,11 @@ impl GraphModel {
         options: &GenerateOptions,
     ) -> GraphResult<GraphStream<'c, M>> {
         let options = model.options(options);
-        GraphStream::new(
-            model,
-            prompt_ids,
-            cache.map_or(CacheSlot::Owned(None), CacheSlot::Borrowed),
-            &options,
-        )
+        let cache = match cache {
+            Some(cache) => CacheSlot::Borrowed(cache),
+            None => CacheSlot::Pooled(shared::Pooled::new(&model)),
+        };
+        GraphStream::new(model, prompt_ids, cache, &options)
     }
 
     /// Trozos de texto que continúan `prompt` (ver [`stream_ids`](Self::stream_ids)).
@@ -3641,6 +3609,7 @@ impl GraphModel {
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
         self.compiled.write().unwrap_or_else(|e| e.into_inner()).take();
+        self.conversations.close();
         if self.owns_store {
             self.store.close();
         }
@@ -3676,10 +3645,10 @@ impl Default for GraphChatOptions {
     }
 }
 
-/// La caché de una generación: prestada o propia.
-pub enum CacheSlot<'c> {
-    /// Propia (`None` hasta crearla).
-    Owned(Option<GraphCache>),
+/// La caché de una generación.
+enum CacheSlot<'c> {
+    /// De las que guarda el modelo.
+    Pooled(shared::Pooled),
     /// La de quien llama.
     Borrowed(&'c mut GraphCache),
 }
@@ -3687,7 +3656,7 @@ pub enum CacheSlot<'c> {
 impl CacheSlot<'_> {
     fn get(&mut self) -> &mut GraphCache {
         match self {
-            CacheSlot::Owned(cache) => cache.as_mut().expect("the cache is created first"),
+            CacheSlot::Pooled(cache) => cache.get(),
             CacheSlot::Borrowed(cache) => cache,
         }
     }
@@ -3699,6 +3668,7 @@ impl CacheSlot<'_> {
 pub struct GraphStream<'c, M: Deref<Target = GraphModel>> {
     model: M,
     cache: CacheSlot<'c>,
+    seat: shared::Seat,
     prompt_ids: Vec<u32>,
     tokens: Vec<u32>,
     remaining: usize,
@@ -3792,7 +3762,7 @@ impl Lookup {
 }
 
 impl<'c, M: Deref<Target = GraphModel>> GraphStream<'c, M> {
-    fn new(model: M, prompt_ids: Vec<u32>, mut cache: CacheSlot<'c>, options: &GenerateOptions) -> GraphResult<Self> {
+    fn new(model: M, prompt_ids: Vec<u32>, cache: CacheSlot<'c>, options: &GenerateOptions) -> GraphResult<Self> {
         let max_tokens = options.max_tokens.unwrap_or(256);
         if max_tokens < 0 {
             return value_err("max_tokens must not be negative");
@@ -3814,12 +3784,9 @@ impl<'c, M: Deref<Target = GraphModel>> GraphStream<'c, M> {
         }
         if let CacheSlot::Borrowed(cache) = &cache {
             model.check_cache(cache)?;
-            for &token_id in &prompt_ids {
-                model.check_token(token_id)?;
-            }
         }
-        if let CacheSlot::Owned(slot) = &mut cache {
-            *slot = Some(model.new_cache());
+        for &token_id in &prompt_ids {
+            model.check_token(token_id)?;
         }
         let stops: Vec<String> = options
             .stop
@@ -3839,6 +3806,7 @@ impl<'c, M: Deref<Target = GraphModel>> GraphStream<'c, M> {
             prompt_tokens: prompt_ids.len(),
             tokens: prompt_ids.clone(),
             prompt_ids,
+            seat: shared::Seat::new(&model),
             model,
             cache,
             remaining: max_tokens as usize,
@@ -3906,19 +3874,24 @@ impl<'c, M: Deref<Target = GraphModel>> GraphStream<'c, M> {
     }
 
     /// Lee el prompt; `false` si se canceló.
-    fn start(&mut self, progress: impl FnMut(usize, usize) -> bool) -> GraphResult<bool> {
-        let model = &*self.model;
-        let owned = matches!(self.cache, CacheSlot::Owned(_));
+    fn start(&mut self, mut progress: impl FnMut(usize, usize) -> bool) -> GraphResult<bool> {
+        let ids = &self.prompt_ids;
+        if let CacheSlot::Pooled(pooled) = &mut self.cache {
+            pooled.find(ids);
+        }
         let cache = self.cache.get();
-        let reused = if owned {
-            0
-        } else {
-            cache.common_prefix(&self.prompt_ids).min(self.prompt_ids.len() - 1)
-        };
-        cache.truncate(reused)?;
-        self.cached_tokens = reused;
-        let end = self.prompt_ids.len() - 1;
-        model.prefill_with(&self.prompt_ids[reused..end], cache, progress)
+        let (held, end) = (cache.common_prefix(ids).min(ids.len() - 1), ids.len() - 1);
+        cache.truncate(held)?;
+        self.cached_tokens = held;
+        let (mut read, total) = (0, end - held);
+        for chunk in ids[held..end].chunks(PREFILL_BATCH) {
+            let mut go = || progress(read, total);
+            if self.seat.pass(&self.model, chunk, cache, false, &mut go)?.is_none() {
+                return Ok(false);
+            }
+            read += chunk.len();
+        }
+        Ok(progress(read, total))
     }
 
     /// Los logits que siguen al último token: los ya calculados, si era el
@@ -3941,13 +3914,12 @@ impl<'c, M: Deref<Target = GraphModel>> GraphStream<'c, M> {
         let limit = self.remaining.min(self.model.max_context - self.tokens.len());
         let draft = self.lookup.propose(&self.tokens, limit);
         let cache = self.cache.get();
-        if draft.is_empty() {
-            let position = cache.length;
-            return Ok(self.model.step(last, position, cache, true)?.unwrap_or_default());
+        if !draft.is_empty() {
+            (self.lookup_size, self.proposed_tokens) = (draft.len(), self.proposed_tokens + draft.len());
         }
-        (self.lookup_size, self.proposed_tokens) = (draft.len(), self.proposed_tokens + draft.len());
         let batch: Vec<u32> = std::iter::once(last).chain(draft.iter().copied()).collect();
-        let mut logits = self.model.forward_batch(&batch, cache)?.into_iter();
+        let logits = self.seat.pass(&self.model, &batch, cache, true, &mut || true)?;
+        let mut logits = logits.unwrap_or_default().into_iter();
         let first = logits.next().unwrap_or_default();
         self.ready = draft.into_iter().zip(logits).collect();
         Ok(first)
@@ -4081,7 +4053,8 @@ impl<M: Deref<Target = GraphModel>> Iterator for GraphStream<'_, M> {
 /// Un [`GraphModel`] como backend de `LanguageModel` (`crate::llm`).
 ///
 /// `defaults` son las opciones de generación de las llamadas que no las
-/// dan; `usage` cuenta tokens reales. Una caché va por llamada.
+/// dan; `usage` cuenta tokens reales. Sin `cache`, el modelo recuerda las últimas
+/// conversaciones (ver [`GraphModel::stream_ids`]).
 #[derive(Clone)]
 pub struct GraphBackend {
     pub model: Arc<GraphModel>,

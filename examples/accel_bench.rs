@@ -1,6 +1,6 @@
 //! Velocidad de los productos de matrices en esta CPU, sin necesidad de ningún
 //! modelo, con cada nivel SIMD que tenga:
-//! `cargo run --release --example accel_bench -- [fast|exact] [hilos] [formatos]`.
+//! `cargo run --release --example accel_bench -- [hilos] [formatos]`.
 //!
 //! `escribir` es un producto con un vector (un token nuevo) y `leer`, con 32
 //! (un trozo del prompt), en miles de millones de pesos por segundo.
@@ -17,13 +17,12 @@ const BATCH: usize = 32;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let fast = args.first().map_or(true, |mode| mode == "fast");
     let threads = args
-        .get(1)
+        .first()
         .map(|v| v.parse())
         .transpose()?
         .unwrap_or_else(default_threads);
-    let names = args.get(2).map_or("Q8_0,Q4_0,Q4_K,Q5_K,Q6_K", String::as_str);
+    let names = args.get(1).map_or("F16,Q8_0,Q4_0,Q4_K,Q5_K,Q6_K", String::as_str);
     let mut seed = 1u64;
     let mut random = || {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -49,7 +48,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let options = AccelOptions {
                 threads: Some(threads),
                 simd: Some(simd.into()),
-                fast: Some(fast),
                 ..AccelOptions::default()
             };
             // Los niveles que no tiene esta CPU.
@@ -68,6 +66,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("| {name} | {simd} | {:.1} | {:.1} |", speed(&xs[..1])?, speed(&xs)?);
         }
     }
-    println!("\n{threads} hilos, fast={fast}; miles de millones de pesos por segundo");
+    println!("\n{threads} hilos; miles de millones de pesos por segundo");
     Ok(())
 }
