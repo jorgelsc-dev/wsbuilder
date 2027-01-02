@@ -14,6 +14,7 @@ use wsbuilder::accel::{Accel, AccelOptions, MatrixPart};
 use wsbuilder::graph::{
     GraphCache, GraphChatOptions, GraphModel, GraphModelOptions, GraphResult, MatrixSource, TensorInfo, TensorStore,
 };
+use wsbuilder::graph_convert::convert_to_graph;
 use wsbuilder::ia_lm::GenerateOptions;
 use wsbuilder::json::Json;
 use wsbuilder::models::import_gguf;
@@ -632,8 +633,8 @@ const SEED_TOKENS: [&str; 8] = [
 ];
 
 /// Un GGUF de un bloque con pesos `F32`; cambian la arquitectura y el nombre de la norma
-/// de antes del MLP.
-fn tiny_gguf(arch: &str, pre: &str, ffn_norm: &str) -> Vec<u8> {
+/// de antes del MLP. Con `jinja`, lleva una plantilla de chat.
+fn tiny_gguf(arch: &str, pre: &str, ffn_norm: &str, jinja: Option<&str>) -> Vec<u8> {
     fn text(out: &mut Vec<u8>, value: &str) {
         out.extend((value.len() as u64).to_le_bytes());
         out.extend(value.as_bytes());
@@ -649,14 +650,20 @@ fn tiny_gguf(arch: &str, pre: &str, ffn_norm: &str) -> Vec<u8> {
         })
         .collect();
     tokens.extend(SEED_TOKENS.map(String::from));
+    if arch == "qwen3" {
+        tokens[256] = "<|im_start|>".into();
+        tokens[257] = "<|im_end|>".into();
+    }
     let vocab = tokens.len() as u64;
 
     let mut meta = Vec::new();
-    for (key, value) in [
+    let mut texts = vec![
         ("general.architecture", arch),
         ("tokenizer.ggml.model", "gpt2"),
         ("tokenizer.ggml.pre", pre),
-    ] {
+    ];
+    texts.extend(jinja.map(|jinja| ("tokenizer.chat_template", jinja)));
+    for &(key, value) in &texts {
         text(&mut meta, key);
         meta.extend(8u32.to_le_bytes());
         text(&mut meta, value);
@@ -694,8 +701,9 @@ fn tiny_gguf(arch: &str, pre: &str, ffn_norm: &str) -> Vec<u8> {
         meta.extend(kind.to_le_bytes());
     }
 
-    let tensors: [(&str, &[u64]); 15] = [
-        ("token_embd", &[32, vocab]),
+    let wide = [32, vocab];
+    let mut tensors: Vec<(&str, &[u64])> = vec![
+        ("token_embd", &wide),
         ("blk.0.attn_norm", &[32]),
         ("blk.0.attn_q", &[32, 32]),
         ("blk.0.attn_k", &[32, 16]),
@@ -709,11 +717,15 @@ fn tiny_gguf(arch: &str, pre: &str, ffn_norm: &str) -> Vec<u8> {
         ("blk.0.ffn_up", &[32, 48]),
         ("blk.0.ffn_down", &[48, 32]),
         ("output_norm", &[32]),
-        ("output", &[32, vocab]),
+        ("output", &wide),
     ];
+    if arch == "qwen3" {
+        tensors.retain(|(name, _)| !name.ends_with(".bias"));
+        tensors.extend([("blk.0.attn_q_norm", &[8u64][..]), ("blk.0.attn_k_norm", &[8])]);
+    }
     let (mut infos, mut data) = (Vec::new(), Vec::new());
     let mut state = 7u64;
-    for (name, shape) in tensors {
+    for &(name, shape) in &tensors {
         let name = if name.ends_with(".bias") {
             name.to_string()
         } else {
@@ -735,7 +747,7 @@ fn tiny_gguf(arch: &str, pre: &str, ffn_norm: &str) -> Vec<u8> {
     let mut out = b"GGUF".to_vec();
     out.extend(3u32.to_le_bytes());
     out.extend((tensors.len() as u64).to_le_bytes());
-    out.extend((3 + numbers.len() as u64 + 3).to_le_bytes());
+    out.extend(((texts.len() + numbers.len() + 3) as u64).to_le_bytes());
     out.extend(meta);
     out.extend(infos);
     out.resize(out.len().next_multiple_of(32), 0);
@@ -748,7 +760,7 @@ fn tiny_model(arch: &str, pre: &str, ffn_norm: &str) -> Arc<GraphModel> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let next = NEXT.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("rws-graph-{}-{next}.gguf", std::process::id()));
-    std::fs::write(&path, tiny_gguf(arch, pre, ffn_norm)).unwrap();
+    std::fs::write(&path, tiny_gguf(arch, pre, ffn_norm, None)).unwrap();
     let model = import_gguf(&path, None).unwrap();
     let graph = model.graph(&GraphModelOptions::default()).unwrap();
     std::fs::remove_file(&path).unwrap();
@@ -897,4 +909,35 @@ fn bad_tools_are_refused() {
     };
     let error = other.encode_chat_with(&"x".into(), &chat).unwrap_err();
     assert_eq!(error.to_string(), "the chatml chat template does not support tools");
+}
+
+/// El bloque de razonamiento vacío solo va en los modelos cuya plantilla lo usa.
+#[test]
+fn thinking_is_only_turned_off_where_the_template_can() {
+    let dir = std::env::temp_dir().join(format!("rws-graph-thinking-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("m.gguf");
+    let start = "<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n";
+    let closed = format!("{start}<think>\n\n</think>\n\n");
+    for (jinja, switch) in [
+        (None, true),
+        (Some("{%- if enable_thinking is false %}"), true),
+        (Some("{{- '<|im_start|>assistant\n' }}"), false),
+    ] {
+        std::fs::write(&path, tiny_gguf("qwen3", "qwen2", "blk.0.ffn_norm", jinja)).unwrap();
+        let options = GraphModelOptions::default();
+        let converted = convert_to_graph(&path, dir.join("graph"), None, None).unwrap();
+        // Lo mismo el GGUF que el modelo convertido.
+        for path in [&path, &converted] {
+            let model = GraphModel::load(path, &options).unwrap();
+            assert_eq!(model.thinking_switch(), switch);
+            let prompt = |thinking: bool| {
+                let ids = model.encode_chat(&"x".into(), thinking, None).unwrap();
+                model.tokenizer.as_ref().unwrap().decode(&ids, false).unwrap()
+            };
+            assert_eq!(prompt(true), start);
+            assert_eq!(prompt(false), if switch { &closed } else { start });
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

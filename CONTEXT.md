@@ -258,6 +258,9 @@ SECURITY.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, CHANGELOG.md (Keep a Changelog
   antes del MLP. Su pre-tokenizador no es el de Qwen2: los saltos de linea van aparte de
   los signos. Sin razonamiento, el prompt lleva ya escrito el bloque que el modelo escribe
   siempre, para que salga solo la respuesta.
+- `enable_thinking: false` solo cambia el prompt si la plantilla Jinja del modelo lo usa: los Qwen3
+  de 2507 y Coder no, y el bloque vacio los estropea (`config.thinking_switch`, que solo se escribe
+  si es `false`; los modelos convertidos antes no lo llevan).
 - Herramientas (`tools.rs`): el formato es el de la plantilla Jinja de cada modelo y se compara
   byte a byte (`tests/data/seed_oss_tools.json`, `qwen3_tools.json`). Las marcas de una llamada solo van como
   tokens de control si la llamada es de verdad; nombres, argumentos y resultados son texto. Seed-OSS

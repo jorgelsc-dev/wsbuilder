@@ -1015,6 +1015,15 @@ pub fn chat_template(
     template
 }
 
+/// Si la plantilla Jinja de un modelo no deja elegir si razona.
+///
+/// Los primeros Qwen3 sí; los de 2507 y Qwen3-Coder, no, y el bloque de razonamiento vacío
+/// con el que se apaga los confunde. Sin la plantilla se supone que deja.
+fn fixed_thinking(template: Option<&str>, jinja: Option<&Json>) -> bool {
+    let jinja = jinja.and_then(Json::as_str).unwrap_or("");
+    template == Some("qwen3") && !jinja.is_empty() && !jinja.contains("enable_thinking")
+}
+
 /// Escribe `data` como `json.dump(..., ensure_ascii=False, indent=1)` más un
 /// salto de línea, de forma atómica.
 pub(crate) fn write_json(path: &Path, data: &Json) -> GraphResult<()> {
@@ -1108,7 +1117,8 @@ fn spec(loaded: &Loaded, graph: Json, name: &str) -> GraphResult<Json> {
         Some(value) if value.truthy() => value.clone(),
         _ => Json::Null,
     };
-    let config = obj!(
+    let template = chat_template(&params.architecture, tokenizer, loaded.chat_jinja.as_ref());
+    let mut config = obj!(
         "vocab_size" => embed.shape[0],
         "hidden_size" => params.hidden,
         "num_layers" => params.layers,
@@ -1117,6 +1127,9 @@ fn spec(loaded: &Loaded, graph: Json, name: &str) -> GraphResult<Json> {
         "add_bos_token" => loaded.add_bos,
         "eos_token_ids" => Json::Array(eos.into_iter().map(Json::Int).collect()),
     );
+    if fixed_thinking(template, loaded.chat_jinja.as_ref()) {
+        config.set("thinking_switch", false);
+    }
     Ok(obj!(
         "format" => GRAPH_FORMAT,
         "version" => GRAPH_FORMAT_VERSION,
@@ -1124,7 +1137,7 @@ fn spec(loaded: &Loaded, graph: Json, name: &str) -> GraphResult<Json> {
         "architecture" => params.architecture.as_str(),
         "weights" => "weights.ndjson",
         "tokenizer" => obj!("type" => loaded.tokenizer_type, "file" => "tokenizer.json"),
-        "chat_template" => chat_template(&params.architecture, tokenizer, loaded.chat_jinja.as_ref()).map_or(Json::Null, Json::from),
+        "chat_template" => template.map_or(Json::Null, Json::from),
         "config" => config,
         "generation" => Json::object(),
         "graph" => graph,

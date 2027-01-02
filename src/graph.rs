@@ -489,8 +489,10 @@ pub fn read_graph_spec(path: impl AsRef<Path>) -> GraphResult<Json> {
         _ => return format_err("config.context_length must be a positive integer"),
     }
     id_or_none(config.get("bos_token_id"), "config.bos_token_id")?;
-    if !matches!(config.get("add_bos_token"), None | Some(Json::Bool(_))) {
-        return format_err("config.add_bos_token must be true or false");
+    for key in ["add_bos_token", "thinking_switch"] {
+        if !matches!(config.get(key), None | Some(Json::Bool(_))) {
+            return format_err(format!("config.{key} must be true or false"));
+        }
     }
     match config.get("eos_token_ids") {
         None => {}
@@ -3669,6 +3671,15 @@ impl GraphModel {
         self.encode_chat_with(messages, &chat)
     }
 
+    /// Si `enable_thinking` cambia algo: hay modelos que nunca razonan, o que siempre lo hacen.
+    /// En los demás la opción no tiene efecto.
+    ///
+    /// En Qwen3 depende del modelo: los de 2507 y Qwen3-Coder no dejan elegir.
+    pub fn thinking_switch(&self) -> bool {
+        matches!(self.chat_template.as_deref(), Some("qwen3" | "deepseek" | "seed-oss"))
+            && self.config.get("thinking_switch") != Some(&Json::Bool(false))
+    }
+
     /// Como [`encode_chat`](Self::encode_chat), con todas las opciones. Con las plantillas
     /// de [`TOOL_TEMPLATES`], los mensajes pueden llevar `tool_calls` y ser de rol `tool`.
     pub fn encode_chat_with(&self, messages: &Json, chat: &GraphChatOptions) -> GraphResult<Vec<u32>> {
@@ -3696,7 +3707,7 @@ impl GraphModel {
                 };
                 let options = ChatOptions {
                     add_generation_prompt: true,
-                    enable_thinking,
+                    enable_thinking: enable_thinking || !self.thinking_switch(),
                     system: system.map(str::to_string),
                     tools: chat.tools.clone(),
                 };
@@ -3826,6 +3837,7 @@ impl Drop for GraphModel {
 /// herramientas que puede pedir el modelo.
 #[derive(Clone, Debug)]
 pub struct GraphChatOptions {
+    /// Sin efecto en los modelos que no dejan elegir (ver [`GraphModel::thinking_switch`]).
     pub enable_thinking: bool,
     pub system: Option<String>,
     /// En el formato de OpenAI (ver [`crate::tools`]); solo con las plantillas de
