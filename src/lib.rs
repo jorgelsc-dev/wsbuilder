@@ -60,7 +60,7 @@
 //! | [`ia`], [`predicts`] | redes densas, estadistica con incertidumbre, regresion lineal |
 //! | [`ia_text`], [`ia_audio`] | tokens de bytes, rasgos de texto con hash, WAV PCM |
 //! | [`ndjson_model`], [`weights`] | modelos NDJSON, dtypes, decuantizacion ggml, safetensors y GGUF |
-//! | [`bpe`], [`spm`] | tokenizadores BPE (GPT-2/Qwen/Llama 3/Tekken) y SentencePiece |
+//! | [`bpe`], [`spm`] | tokenizadores BPE (GPT-2/Qwen/Llama 3/Tekken/Seed) y SentencePiece |
 //! | [`ia_lm`] | modelo de lenguaje de bytes, muestreo, `NativeBackend` |
 //! | [`accel`] | algebra de los LLM: matrices F32/F16/BF16/cuantizadas, kernels nativos y de referencia, int8 |
 //! | [`graph`] | motor de grafos `model.json`: fusiones, cache KV, plantillas de chat, `GraphModel`, `GraphBackend` |

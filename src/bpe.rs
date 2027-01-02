@@ -1,5 +1,5 @@
-//! Tokenizador BPE a nivel de byte compatible con GPT-2, Qwen2/Qwen3, Llama 3
-//! y Tekken (Mistral), sin dependencias.
+//! Tokenizador BPE a nivel de byte compatible con GPT-2, Qwen2/Qwen3, Llama 3,
+//! Tekken (Mistral) y Seed, sin dependencias.
 //!
 //! [`BPETokenizer`] lee `tokenizer.json` de Hugging Face y los metadatos
 //! `tokenizer.ggml.*` de GGUF. Las expresiones de división de esos
@@ -42,13 +42,19 @@ pub const TEKKEN_PATTERN: &str = concat!(
     r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*",
     r"|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 );
+/// Regex de Seed (Seed-OSS, Seed-Coder): la de Qwen2, pero los saltos de línea no se
+/// unen a los signos. Los `\r\n` son los caracteres, como en su `tokenizer.json`.
+pub const SEED_PATTERN: &str = concat!(
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1}",
+    "| ?[^\\s\\p{L}\\p{N}\r\n]+|\\s*[\r\n]+|\\s+(?!\\S)|\\s+"
+);
 
 /// Nombres de los pre-tokenizadores incorporados (`PRETOKENIZERS`).
-pub const PRETOKENIZERS: [&str; 4] = ["qwen2", "llama3", "gpt2", "tekken"];
+pub const PRETOKENIZERS: &[&str] = &["qwen2", "llama3", "gpt2", "tekken", "seed"];
 
 const NORMALIZATION_FORMS: [&str; 4] = ["NFC", "NFD", "NFKC", "NFKD"];
 /// `tokenizer.ggml.pre` de GGUF -> pre-tokenizador.
-const GGUF_PRE_NAMES: [(&str, &str); 7] = [
+const GGUF_PRE_NAMES: &[(&str, &str)] = &[
     ("qwen2", "qwen2"),
     // DeepSeek-R1 destilado en Qwen2.5: llama.cpp lo divide como Qwen2.
     ("deepseek-r1-qwen", "qwen2"),
@@ -57,6 +63,7 @@ const GGUF_PRE_NAMES: [(&str, &str); 7] = [
     ("gpt-2", "gpt2"),
     ("tekken", "tekken"),
     ("gpt2", "gpt2"),
+    ("seed-coder", "seed"),
 ];
 
 // ---------------------------------------------------------------------------
@@ -244,7 +251,7 @@ fn match_contraction(t: &[char], index: usize, ignore_case: bool) -> Option<usiz
     }
 }
 
-fn match_llama_style(t: &[char], index: usize, end: usize, max_digits: usize) -> usize {
+fn match_llama_style(t: &[char], index: usize, end: usize, max_digits: usize, newlines: bool) -> usize {
     let c = t[index];
     if c == '\'' {
         if let Some(stop) = match_contraction(&t[..end], index, true) {
@@ -263,7 +270,7 @@ fn match_llama_style(t: &[char], index: usize, end: usize, max_digits: usize) ->
     if kind == NUMBER {
         return run(t, index + 1, end.min(index + max_digits), NUMBER);
     }
-    // ' ?[^\s\p{L}\p{N}]+[\r\n]*'
+    // ' ?[^\s\p{L}\p{N}]+[\r\n]*', o sin los saltos de línea
     let start = if kind == OTHER {
         Some(index)
     } else if c == ' ' && index + 1 < end && char_class(t[index + 1]) == OTHER {
@@ -273,7 +280,7 @@ fn match_llama_style(t: &[char], index: usize, end: usize, max_digits: usize) ->
     };
     if let Some(start) = start {
         let mut stop = run(t, start + 1, end, OTHER);
-        while stop < end && is_newline(t[stop]) {
+        while newlines && stop < end && is_newline(t[stop]) {
             stop += 1;
         }
         return stop;
@@ -390,12 +397,12 @@ fn scan(text: &str, matcher: impl Fn(&[char], usize, usize) -> usize) -> Vec<Str
 
 /// Divide como la regex de Qwen2/Qwen3 ([`QWEN2_PATTERN`]), dígito a dígito.
 pub fn pretokenize_qwen2(text: &str) -> Vec<String> {
-    scan(text, |t, i, e| match_llama_style(t, i, e, 1))
+    scan(text, |t, i, e| match_llama_style(t, i, e, 1, true))
 }
 
 /// Divide como la regex de Llama 3 ([`LLAMA3_PATTERN`]), hasta 3 dígitos.
 pub fn pretokenize_llama3(text: &str) -> Vec<String> {
-    scan(text, |t, i, e| match_llama_style(t, i, e, 3))
+    scan(text, |t, i, e| match_llama_style(t, i, e, 3, true))
 }
 
 /// Divide como la regex Tekken de Mistral ([`TEKKEN_PATTERN`]).
@@ -408,16 +415,23 @@ pub fn pretokenize_gpt2(text: &str) -> Vec<String> {
     scan(text, match_gpt2)
 }
 
+/// Divide como la regex de Seed ([`SEED_PATTERN`]).
+pub fn pretokenize_seed(text: &str) -> Vec<String> {
+    scan(text, |t, i, e| match_llama_style(t, i, e, 1, false))
+}
+
 /// Función de pre-tokenización propia.
 pub type PretokenizeFn = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
 
 /// Pre-tokenizador de [`BPETokenizer`].
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum Pretokenizer {
     Qwen2,
     Llama3,
     Gpt2,
     Tekken,
+    Seed,
     /// `"none"`: el texto entero es una palabra.
     NoSplit,
     /// Función propia (no se puede escribir en `tokenizer.json`).
@@ -431,19 +445,20 @@ impl fmt::Debug for Pretokenizer {
 }
 
 impl Pretokenizer {
-    /// Por nombre: `qwen2`, `llama3`, `gpt2`, `tekken` o `none`.
+    /// Por nombre: `qwen2`, `llama3`, `gpt2`, `tekken`, `seed` o `none`.
     pub fn from_name(name: &str) -> TokenizerResult<Pretokenizer> {
         Ok(match name {
             "qwen2" => Pretokenizer::Qwen2,
             "llama3" => Pretokenizer::Llama3,
             "gpt2" => Pretokenizer::Gpt2,
             "tekken" => Pretokenizer::Tekken,
+            "seed" => Pretokenizer::Seed,
             "none" => Pretokenizer::NoSplit,
             _ => {
                 return value_err(format!(
                     "unknown pretokenizer {}; use one of {}",
                     py_repr(name),
-                    py_list(&["gpt2", "llama3", "qwen2", "tekken"])
+                    py_list(&["gpt2", "llama3", "qwen2", "seed", "tekken"])
                 ))
             }
         })
@@ -456,6 +471,7 @@ impl Pretokenizer {
             Pretokenizer::Llama3 => Some("llama3"),
             Pretokenizer::Gpt2 => Some("gpt2"),
             Pretokenizer::Tekken => Some("tekken"),
+            Pretokenizer::Seed => Some("seed"),
             Pretokenizer::NoSplit => Some("none"),
             Pretokenizer::Custom(_) => None,
         }
@@ -468,6 +484,7 @@ impl Pretokenizer {
             Pretokenizer::Llama3 => pretokenize_llama3(text),
             Pretokenizer::Gpt2 => pretokenize_gpt2(text),
             Pretokenizer::Tekken => pretokenize_tekken(text),
+            Pretokenizer::Seed => pretokenize_seed(text),
             Pretokenizer::NoSplit => vec![text.to_string()],
             Pretokenizer::Custom(func) => func(text),
         }
@@ -479,6 +496,7 @@ impl Pretokenizer {
             LLAMA3_PATTERN => Some(Pretokenizer::Llama3),
             GPT2_PATTERN => Some(Pretokenizer::Gpt2),
             TEKKEN_PATTERN => Some(Pretokenizer::Tekken),
+            SEED_PATTERN => Some(Pretokenizer::Seed),
             _ => None,
         }
     }
@@ -1431,6 +1449,7 @@ impl BPETokenizer {
             "qwen2" => Some(QWEN2_PATTERN),
             "llama3" => Some(LLAMA3_PATTERN),
             "tekken" => Some(TEKKEN_PATTERN),
+            "seed" => Some(SEED_PATTERN),
             _ => None,
         };
         let pre_tokenizer = match pattern {

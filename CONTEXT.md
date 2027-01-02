@@ -253,6 +253,10 @@ SECURITY.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, CHANGELOG.md (Keep a Changelog
 - IQ1 (`grids::ternary`): cada peso es -1, 0 o 1 mas o menos un octavo. En octavos es
   entero (`8 * g + 1` u `8 * g - 1`, hasta +-9), asi que el producto es exacto. La tabla da
   `8 * g + 8`. En IQ1_M la escala `f16` del bloque va repartida en cuatro trozos.
+- Seed-OSS: es un Llama con sesgo en q, k y v; su `post_attention_norm` es la norma de
+  antes del MLP. Su pre-tokenizador no es el de Qwen2: los saltos de linea van aparte de
+  los signos. Sin razonamiento, el prompt lleva ya escrito el bloque que el modelo escribe
+  siempre, para que salga solo la respuesta.
 - Generaciones simultaneas: un lote no cambia los bits de nadie, y una cache solo la
   toca quien la tiene. Nada de esto puede fallar si otra generacion se cancela o entra
   en panico (ver las pruebas de `tests/graph.rs`).
