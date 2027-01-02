@@ -83,6 +83,7 @@ impl Pair {
             matrix.dtype,
             MatrixDtype::Q4_K
                 | MatrixDtype::Q5_K
+                | MatrixDtype::IQ1_S
                 | MatrixDtype::IQ2_XXS
                 | MatrixDtype::IQ3_XXS
                 | MatrixDtype::IQ3_S
@@ -411,6 +412,8 @@ impl<'a> Panel<'a> {
             MatrixDtype::Q4_K => self.add_large::<MM, 4>(&rows),
             MatrixDtype::Q5_K => self.add_large::<MM, 5>(&rows),
             MatrixDtype::Q6_K => self.add_large::<MM, 6>(&rows),
+            MatrixDtype::IQ1_S => self.add_large::<MM, { grids::IQ1_S }>(&rows),
+            MatrixDtype::IQ1_M => self.add_large::<MM, { grids::IQ1_M }>(&rows),
             MatrixDtype::IQ2_XXS => self.add_large::<MM, { grids::IQ2_XXS }>(&rows),
             MatrixDtype::IQ2_XS => self.add_large::<MM, { grids::IQ2_XS }>(&rows),
             MatrixDtype::IQ2_S => self.add_large::<MM, { grids::IQ2_S }>(&rows),

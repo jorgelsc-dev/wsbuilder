@@ -60,11 +60,25 @@ fn readers_match_reference_results() {
 fn iq_blocks_match_the_reference_values() {
     for (dtype, size, values, first, hash) in [
         (
+            "IQ1_S",
+            50,
+            256,
+            [-0.94940185546875, -0.94940185546875, -0.94940185546875],
+            0x6af6_6935_cda9_58c2u64,
+        ),
+        (
+            "IQ1_M",
+            56,
+            256,
+            [0.3341064453125, 3.0069580078125, 0.3341064453125],
+            0xbab3_3138_ae37_b585,
+        ),
+        (
             "IQ2_XXS",
             66,
             256,
             [0.50634765625, 0.50634765625, 2.72161865234375],
-            0x2675_ecf2_5fd0_4615u64,
+            0x2675_ecf2_5fd0_4615,
         ),
         (
             "IQ2_XS",
@@ -111,8 +125,12 @@ fn iq_blocks_match_the_reference_values() {
     ] {
         let mut data: Vec<u8> = (0..64 * size).map(|k| (k * 167 + 13 + k / 7 * 29) as u8).collect();
         for block in data.chunks_exact_mut(size) {
-            // Una escala `f16` de un tamaño normal.
-            block[1] = block[1] & 0x83 | 0x38;
+            // Una escala `f16` de un tamaño normal. La de IQ1_M está repartida por los últimos
+            // bytes, con el exponente al final.
+            match dtype {
+                "IQ1_M" => block[55] = block[55] & 0x0f | 0x30,
+                _ => block[1] = block[1] & 0x83 | 0x38,
+            }
         }
         let TensorArray::F32(got) = convert(dtype, &data, 64 * values).unwrap() else {
             panic!("{dtype}")
