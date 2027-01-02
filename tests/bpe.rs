@@ -351,3 +351,19 @@ fn seed_splits_like_its_regex() {
     let read = BPETokenizer::from_json(&json, &BpeOverrides::default()).unwrap();
     assert_eq!(read.to_json().unwrap().dump(), json.dump());
 }
+
+/// Los textos de `qwen3_tools.json` los da la plantilla Jinja del modelo.
+#[test]
+fn qwen3_tools_follow_their_template() {
+    let cases = Json::parse(include_str!("data/qwen3_tools.json")).unwrap();
+    for case in cases.as_array().unwrap() {
+        let options = ChatOptions {
+            enable_thinking: case.get("thinking").unwrap().as_bool().unwrap(),
+            tools: case.get("tools").unwrap().as_array().unwrap().to_vec(),
+            ..ChatOptions::default()
+        };
+        let messages = case.get("messages").unwrap().as_array().unwrap();
+        let prompt = format_qwen3_chat(messages, &options).unwrap();
+        assert_eq!(prompt, case.get("text").unwrap().as_str().unwrap(), "{}", case.dump());
+    }
+}

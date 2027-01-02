@@ -38,12 +38,24 @@
 use crate::json::Json;
 
 /// Plantillas de chat cuyos modelos saben llamar a herramientas.
-pub const TOOL_TEMPLATES: &[&str] = &["seed-oss"];
+pub const TOOL_TEMPLATES: &[&str] = &["qwen3", "seed-oss"];
 
 pub(crate) const SEED_CALL: &str = "<seed:tool_call>";
 pub(crate) const SEED_CALL_END: &str = "</seed:tool_call>";
 pub(crate) const SEED_THINK: &str = "<seed:think>";
 pub(crate) const SEED_THINK_END: &str = "</seed:think>";
+pub(crate) const QWEN_CALL: &str = "<tool_call>";
+pub(crate) const QWEN_CALL_END: &str = "</tool_call>";
+pub(crate) const QWEN_THINK: &str = "<think>";
+pub(crate) const QWEN_THINK_END: &str = "</think>";
+/// Cómo le presenta la plantilla de Qwen3 las herramientas; detrás van en JSON, una por línea.
+pub(crate) const QWEN_TOOLS: &str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+     You are provided with function signatures within <tools></tools> XML tags:\n<tools>";
+/// Lo que sigue a las herramientas, hasta las marcas de una llamada.
+pub(crate) const QWEN_TOOLS_FORMAT: &str = "\n</tools>\n\nFor each function call, return a json object with function \
+     name and arguments within ";
+/// El ejemplo de llamada, entre sus marcas.
+pub(crate) const QWEN_TOOLS_EXAMPLE: &str = "\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n";
 const FUNCTION: &str = "<function=";
 const FUNCTION_END: &str = "</function>";
 const PARAMETER: &str = "<parameter=";
@@ -184,14 +196,34 @@ pub(crate) fn seed_tools(tools: &[Json]) -> String {
     out
 }
 
-/// Lo que va entre [`SEED_CALL`] y [`SEED_CALL_END`] al repetir una llamada del historial.
-pub(crate) fn seed_call(call: &Json) -> Result<String, String> {
+/// Una llamada del historial, con sus argumentos en un objeto.
+fn past_call(call: &Json) -> Result<ToolCall, String> {
     let call = ToolCall::from_json(call).ok_or("each tool call needs the name of its function")?;
-    let Json::Object(arguments) = &call.arguments else {
-        return Err(format!(
+    match call.arguments {
+        Json::Object(_) => Ok(call),
+        _ => Err(format!(
             "the arguments of the tool call {} must be a JSON object",
             Json::from(call.name.as_str()).py_repr()
-        ));
+        )),
+    }
+}
+
+/// Lo que va entre [`QWEN_CALL`] y [`QWEN_CALL_END`] al repetir una llamada del historial.
+pub(crate) fn qwen_call(call: &Json) -> Result<String, String> {
+    let call = past_call(call)?;
+    let arguments = call.arguments.py_dumps(false);
+    Ok(format!(
+        "\n{{\"name\": \"{}\", \"arguments\": {arguments}}}\n",
+        call.name
+    ))
+}
+
+/// Lo que va entre [`SEED_CALL`] y [`SEED_CALL_END`] al repetir una llamada del historial.
+pub(crate) fn seed_call(call: &Json) -> Result<String, String> {
+    let call = past_call(call)?;
+    let arguments = match &call.arguments {
+        Json::Object(arguments) => &arguments[..],
+        _ => &[],
     };
     let mut out = format!("\n{FUNCTION}{}>\n", call.name);
     for (name, value) in arguments {
@@ -203,6 +235,31 @@ pub(crate) fn seed_call(call: &Json) -> Result<String, String> {
     }
     Ok(out + FUNCTION_END + "\n")
 }
+
+/// Cómo marca un modelo sus llamadas y su razonamiento.
+struct Marks {
+    call: &'static str,
+    call_end: &'static str,
+    think: &'static str,
+    think_end: &'static str,
+    /// Las llamadas van en JSON, no en etiquetas.
+    json: bool,
+}
+
+const SEED_MARKS: Marks = Marks {
+    call: SEED_CALL,
+    call_end: SEED_CALL_END,
+    think: SEED_THINK,
+    think_end: SEED_THINK_END,
+    json: false,
+};
+const QWEN_MARKS: Marks = Marks {
+    call: QWEN_CALL,
+    call_end: QWEN_CALL_END,
+    think: QWEN_THINK,
+    think_end: QWEN_THINK_END,
+    json: true,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 enum State {
@@ -217,6 +274,7 @@ enum State {
 /// termina. Las que aparecen dentro del razonamiento no cuentan, y una mal escrita o a
 /// medias se queda como texto.
 pub struct ToolCallParser {
+    marks: &'static Marks,
     tools: Vec<Json>,
     buffer: String,
     /// Bytes de `buffer` en los que ya se buscó el final de la llamada.
@@ -228,7 +286,13 @@ pub struct ToolCallParser {
 impl ToolCallParser {
     /// Para un modelo con la plantilla de chat `template`; `None` si no llama a herramientas.
     pub fn new(template: &str, tools: &[Json]) -> Option<ToolCallParser> {
-        TOOL_TEMPLATES.contains(&template).then(|| ToolCallParser {
+        let marks = match template {
+            "qwen3" => &QWEN_MARKS,
+            "seed-oss" => &SEED_MARKS,
+            _ => return None,
+        };
+        Some(ToolCallParser {
+            marks,
             tools: tools.to_vec(),
             buffer: String::new(),
             scanned: 0,
@@ -278,12 +342,13 @@ impl ToolCallParser {
     }
 
     fn advance(&mut self, last: bool) -> Vec<ChatPiece> {
+        let marks = self.marks;
         let mut out = Vec::new();
         loop {
             let size = self.buffer.len();
             match self.state {
                 State::Text => {
-                    let (call, think) = (self.buffer.find(SEED_CALL), self.buffer.find(SEED_THINK));
+                    let (call, think) = (self.buffer.find(marks.call), self.buffer.find(marks.think));
                     match (call, think) {
                         (Some(at), think) if think.map_or(true, |think| at < think) => {
                             let text = self.buffer[..at].trim_end().len();
@@ -291,13 +356,13 @@ impl ToolCallParser {
                             self.state = State::Call;
                         }
                         (_, Some(at)) => {
-                            let end = at + SEED_THINK.len();
+                            let end = at + marks.think.len();
                             self.emit(end, end, &mut out);
                             self.state = State::Think;
                         }
                         _ => {
                             // Los espacios de antes de una llamada no son del texto: esperan.
-                            let known = size - held(&self.buffer, &[SEED_CALL, SEED_THINK]);
+                            let known = size - held(&self.buffer, &[marks.call, marks.think]);
                             let text = match last {
                                 true if self.calls == 0 => size,
                                 true => self.buffer.trim_end().len(),
@@ -308,9 +373,9 @@ impl ToolCallParser {
                         }
                     }
                 }
-                State::Think => match self.buffer.find(SEED_THINK_END) {
+                State::Think => match self.buffer.find(marks.think_end) {
                     Some(at) => {
-                        let end = at + SEED_THINK_END.len();
+                        let end = at + marks.think_end.len();
                         self.emit(end, end, &mut out);
                         self.state = State::Text;
                     }
@@ -318,7 +383,7 @@ impl ToolCallParser {
                         let end = if last {
                             size
                         } else {
-                            size - held(&self.buffer, &[SEED_THINK_END])
+                            size - held(&self.buffer, &[marks.think_end])
                         };
                         self.emit(end, end, &mut out);
                         return out;
@@ -326,20 +391,20 @@ impl ToolCallParser {
                 },
                 State::Call => {
                     // El búfer empieza por los espacios de antes de la llamada.
-                    let start = self.buffer.len() - self.buffer.trim_start().len() + SEED_CALL.len();
+                    let start = self.buffer.len() - self.buffer.trim_start().len() + marks.call.len();
                     self.scanned = self.scanned.max(start);
-                    let Some(at) = self.buffer[self.scanned..].find(SEED_CALL_END) else {
+                    let Some(at) = self.buffer[self.scanned..].find(marks.call_end) else {
                         if last {
                             // Acabada, aunque falte la última marca.
                             self.close(start, size, size, &mut out);
                         } else {
-                            self.scanned = size - held(&self.buffer, &[SEED_CALL_END]);
+                            self.scanned = size - held(&self.buffer, &[marks.call_end]);
                         }
                         return out;
                     };
-                    let (at, end) = (self.scanned + at, self.scanned + at + SEED_CALL_END.len());
-                    if !self.buffer[..at].trim_end().ends_with(FUNCTION_END) {
-                        // Es parte de un argumento.
+                    let (at, end) = (self.scanned + at, self.scanned + at + marks.call_end.len());
+                    if !self.complete(&self.buffer[start..at]) {
+                        // La marca es parte de un argumento.
                         self.scanned = end;
                         continue;
                     }
@@ -350,16 +415,54 @@ impl ToolCallParser {
         }
     }
 
+    /// Los parámetros de la función `name`.
+    fn specs(&self, name: &str) -> &[(String, Json)] {
+        let mut functions = self.tools.iter().filter_map(|tool| tool.get("function"));
+        let function = functions.find(|f| f.get("name").and_then(Json::as_str) == Some(name));
+        function.map_or(&[], |function| properties(function, "parameters"))
+    }
+
+    /// Si una llamada puede acabar detrás de `text`.
+    fn complete(&self, text: &str) -> bool {
+        if !self.marks.json {
+            return text.trim_end().ends_with(FUNCTION_END);
+        }
+        let (mut quoted, mut escaped) = (false, false);
+        for byte in text.bytes() {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = quoted,
+                b'"' => quoted = !quoted,
+                _ => {}
+            }
+        }
+        !quoted
+    }
+
     /// Las funciones de un bloque; `None` si no está bien escrito.
     fn block(&self, text: &str) -> Option<Vec<ToolCall>> {
+        if self.marks.json {
+            let mut call = ToolCall::from_json(&Json::parse(text.trim()).ok()?)?;
+            let specs = self.specs(&call.name);
+            let Json::Object(arguments) = &mut call.arguments else {
+                return None;
+            };
+            for (name, value) in arguments {
+                // Los modelos pequeños ponen entre comillas lo que no es texto.
+                let spec = specs.iter().find(|(key, _)| key == name).map(|(_, spec)| spec);
+                let quoted = spec.is_some_and(|spec| !kinds(spec).is_empty() && !kinds(spec).contains(&"string"));
+                if let (Json::Str(text), true) = (&*value, quoted) {
+                    *value = typed(text, spec);
+                }
+            }
+            return Some(vec![call]);
+        }
         let mut rest = text.trim();
         let mut calls = Vec::new();
         while !rest.is_empty() {
             let (name, after) = rest.strip_prefix(FUNCTION)?.split_once('>')?;
             let name = name.trim();
-            let mut functions = self.tools.iter().filter_map(|tool| tool.get("function"));
-            let function = functions.find(|f| f.get("name").and_then(Json::as_str) == Some(name));
-            let specs = function.map_or(&[][..], |function| properties(function, "parameters"));
+            let specs = self.specs(name);
             let mut arguments = Json::object();
             rest = after.trim_start();
             while let Some(after) = rest.strip_prefix(PARAMETER) {
@@ -394,17 +497,22 @@ fn argument(text: &str) -> Option<(&str, &str)> {
     })
 }
 
-/// El valor de un argumento según su esquema. Lo que no encaja se deja como texto.
-fn typed(text: &str, spec: Option<&Json>) -> Json {
+/// Los tipos que admite un esquema; ninguno si no lo dice.
+fn kinds(spec: &Json) -> Vec<&str> {
     const KNOWN: [&str; 7] = ["string", "integer", "number", "boolean", "array", "object", "null"];
-    let Some(spec) = spec else { return text.into() };
     let options = ["anyOf", "oneOf"].iter().filter_map(|key| spec.get(key)?.as_array());
     let names = options.flatten().chain([spec]).filter_map(|spec| spec.get("type"));
     let names = names.flat_map(|kind| kind.as_array().map_or(std::slice::from_ref(kind), |v| v));
-    let kinds: Vec<&str> = names
+    names
         .filter_map(Json::as_str)
         .filter(|kind| KNOWN.contains(kind))
-        .collect();
+        .collect()
+}
+
+/// El valor de un argumento según su esquema. Lo que no encaja se deja como texto.
+fn typed(text: &str, spec: Option<&Json>) -> Json {
+    let Some(spec) = spec else { return text.into() };
+    let kinds = kinds(spec);
     let is = |kind: &str| kinds.is_empty() || kinds.contains(&kind);
     let value = Json::parse(text.trim()).ok().or_else(|| python_literal(text));
     match value {

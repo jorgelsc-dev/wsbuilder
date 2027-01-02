@@ -1,0 +1,1120 @@
+[
+ {
+  "name": "una herramienta",
+  "thinking": true,
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "El tiempo de <una> ciudad & \"más\".",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "Ciudad"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "text": "<|im_start|>system\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"El tiempo de <una> ciudad & \\\"más\\\".\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"Ciudad\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n"
+ },
+ {
+  "name": "una herramienta",
+  "thinking": false,
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "El tiempo de <una> ciudad & \"más\".",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "Ciudad"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "text": "<|im_start|>system\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"El tiempo de <una> ciudad & \\\"más\\\".\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"Ciudad\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ },
+ {
+  "name": "con sistema",
+  "thinking": true,
+  "messages": [
+   {
+    "role": "system",
+    "content": "Sé breve."
+   },
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "El tiempo de <una> ciudad & \"más\".",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "Ciudad"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "now",
+     "description": "La hora.",
+     "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    }
+   }
+  ],
+  "text": "<|im_start|>system\nSé breve.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"El tiempo de <una> ciudad & \\\"más\\\".\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"Ciudad\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"now\", \"description\": \"La hora.\", \"parameters\": {\"type\": \"object\", \"properties\": {}, \"required\": []}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n"
+ },
+ {
+  "name": "con sistema",
+  "thinking": false,
+  "messages": [
+   {
+    "role": "system",
+    "content": "Sé breve."
+   },
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "El tiempo de <una> ciudad & \"más\".",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "Ciudad"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "now",
+     "description": "La hora.",
+     "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    }
+   }
+  ],
+  "text": "<|im_start|>system\nSé breve.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"El tiempo de <una> ciudad & \\\"más\\\".\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"Ciudad\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"now\", \"description\": \"La hora.\", \"parameters\": {\"type\": \"object\", \"properties\": {}, \"required\": []}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ },
+ {
+  "name": "vuelta completa",
+  "thinking": true,
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "La Habana",
+        "days": 3
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "{\"temp\": 30}"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "El tiempo de <una> ciudad & \"más\".",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "Ciudad"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "text": "<|im_start|>system\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"El tiempo de <una> ciudad & \\\"más\\\".\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"Ciudad\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"La Habana\", \"days\": 3}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"temp\": 30}\n</tool_response><|im_end|>\n<|im_start|>assistant\n"
+ },
+ {
+  "name": "vuelta completa",
+  "thinking": false,
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "La Habana",
+        "days": 3
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "{\"temp\": 30}"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "El tiempo de <una> ciudad & \"más\".",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "Ciudad"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "text": "<|im_start|>system\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"El tiempo de <una> ciudad & \\\"más\\\".\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"Ciudad\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"La Habana\", \"days\": 3}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"temp\": 30}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ },
+ {
+  "name": "vuelta con razonamiento",
+  "thinking": true,
+  "messages": [
+   {
+    "role": "system",
+    "content": "Sé breve."
+   },
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   },
+   {
+    "role": "assistant",
+    "content": "<think>\nHace falta.\n</think>\n\n",
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "La Habana",
+        "days": 3
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "sol"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "El tiempo de <una> ciudad & \"más\".",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "Ciudad"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "text": "<|im_start|>system\nSé breve.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"El tiempo de <una> ciudad & \\\"más\\\".\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"Ciudad\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n<think>\nHace falta.\n</think>\n\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"La Habana\", \"days\": 3}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsol\n</tool_response><|im_end|>\n<|im_start|>assistant\n"
+ },
+ {
+  "name": "vuelta con razonamiento",
+  "thinking": false,
+  "messages": [
+   {
+    "role": "system",
+    "content": "Sé breve."
+   },
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   },
+   {
+    "role": "assistant",
+    "content": "<think>\nHace falta.\n</think>\n\n",
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "La Habana",
+        "days": 3
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "sol"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "El tiempo de <una> ciudad & \"más\".",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "Ciudad"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "text": "<|im_start|>system\nSé breve.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"El tiempo de <una> ciudad & \\\"más\\\".\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"Ciudad\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n<think>\nHace falta.\n</think>\n\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"La Habana\", \"days\": 3}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsol\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ },
+ {
+  "name": "razonamiento aparte",
+  "thinking": true,
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   },
+   {
+    "role": "assistant",
+    "content": "Lo miro.",
+    "reasoning_content": "\nHace falta.\n",
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "La Habana",
+        "days": 3
+       }
+      }
+     },
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "now",
+       "arguments": {}
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "sol"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "12:00"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "El tiempo de <una> ciudad & \"más\".",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "Ciudad"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "now",
+     "description": "La hora.",
+     "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    }
+   }
+  ],
+  "text": "<|im_start|>system\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"El tiempo de <una> ciudad & \\\"más\\\".\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"Ciudad\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"now\", \"description\": \"La hora.\", \"parameters\": {\"type\": \"object\", \"properties\": {}, \"required\": []}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n<think>\nHace falta.\n</think>\n\nLo miro.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"La Habana\", \"days\": 3}}\n</tool_call>\n<tool_call>\n{\"name\": \"now\", \"arguments\": {}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsol\n</tool_response>\n<tool_response>\n12:00\n</tool_response><|im_end|>\n<|im_start|>assistant\n"
+ },
+ {
+  "name": "razonamiento aparte",
+  "thinking": false,
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   },
+   {
+    "role": "assistant",
+    "content": "Lo miro.",
+    "reasoning_content": "\nHace falta.\n",
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "La Habana",
+        "days": 3
+       }
+      }
+     },
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "now",
+       "arguments": {}
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "sol"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "12:00"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "El tiempo de <una> ciudad & \"más\".",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "Ciudad"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "now",
+     "description": "La hora.",
+     "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    }
+   }
+  ],
+  "text": "<|im_start|>system\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"El tiempo de <una> ciudad & \\\"más\\\".\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"Ciudad\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"now\", \"description\": \"La hora.\", \"parameters\": {\"type\": \"object\", \"properties\": {}, \"required\": []}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n<think>\nHace falta.\n</think>\n\nLo miro.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"La Habana\", \"days\": 3}}\n</tool_call>\n<tool_call>\n{\"name\": \"now\", \"arguments\": {}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsol\n</tool_response>\n<tool_response>\n12:00\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ },
+ {
+  "name": "varias vueltas",
+  "thinking": true,
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   },
+   {
+    "role": "assistant",
+    "content": "<think>\nUno.\n</think>\n\nLo miro.",
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "La Habana",
+        "days": 3
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "sol"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "now",
+       "arguments": {
+        "zona": {
+         "a": [
+          1,
+          2.5,
+          null,
+          true
+         ],
+         "ñ": "x\n\"y\""
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "12:00"
+   },
+   {
+    "role": "assistant",
+    "content": "<think>\nDos.\n</think>\n\nSol."
+   },
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "now",
+     "description": "La hora.",
+     "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "El tiempo de <una> ciudad & \"más\".",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "Ciudad"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "text": "<|im_start|>system\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"now\", \"description\": \"La hora.\", \"parameters\": {\"type\": \"object\", \"properties\": {}, \"required\": []}}}\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"El tiempo de <una> ciudad & \\\"más\\\".\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"Ciudad\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\nLo miro.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"La Habana\", \"days\": 3}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsol\n</tool_response><|im_end|>\n<|im_start|>assistant\n<tool_call>\n{\"name\": \"now\", \"arguments\": {\"zona\": {\"a\": [1, 2.5, null, true], \"ñ\": \"x\\n\\\"y\\\"\"}}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n12:00\n</tool_response><|im_end|>\n<|im_start|>assistant\nSol.<|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n"
+ },
+ {
+  "name": "varias vueltas",
+  "thinking": false,
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   },
+   {
+    "role": "assistant",
+    "content": "<think>\nUno.\n</think>\n\nLo miro.",
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "La Habana",
+        "days": 3
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "sol"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "now",
+       "arguments": {
+        "zona": {
+         "a": [
+          1,
+          2.5,
+          null,
+          true
+         ],
+         "ñ": "x\n\"y\""
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "12:00"
+   },
+   {
+    "role": "assistant",
+    "content": "<think>\nDos.\n</think>\n\nSol."
+   },
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "now",
+     "description": "La hora.",
+     "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "El tiempo de <una> ciudad & \"más\".",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "Ciudad"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "text": "<|im_start|>system\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"now\", \"description\": \"La hora.\", \"parameters\": {\"type\": \"object\", \"properties\": {}, \"required\": []}}}\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"El tiempo de <una> ciudad & \\\"más\\\".\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"Ciudad\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\nLo miro.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"La Habana\", \"days\": 3}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsol\n</tool_response><|im_end|>\n<|im_start|>assistant\n<tool_call>\n{\"name\": \"now\", \"arguments\": {\"zona\": {\"a\": [1, 2.5, null, true], \"ñ\": \"x\\n\\\"y\\\"\"}}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n12:00\n</tool_response><|im_end|>\n<|im_start|>assistant\nSol.<|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ },
+ {
+  "name": "historial sin herramientas",
+  "thinking": true,
+  "messages": [
+   {
+    "role": "system",
+    "content": "Sé breve."
+   },
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "La Habana",
+        "days": 3
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "sol"
+   },
+   {
+    "role": "assistant",
+    "content": "Sol."
+   },
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   }
+  ],
+  "tools": [],
+  "text": "<|im_start|>system\nSé breve.<|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"La Habana\", \"days\": 3}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsol\n</tool_response><|im_end|>\n<|im_start|>assistant\nSol.<|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n"
+ },
+ {
+  "name": "historial sin herramientas",
+  "thinking": false,
+  "messages": [
+   {
+    "role": "system",
+    "content": "Sé breve."
+   },
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "La Habana",
+        "days": 3
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "sol"
+   },
+   {
+    "role": "assistant",
+    "content": "Sol."
+   },
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   }
+  ],
+  "tools": [],
+  "text": "<|im_start|>system\nSé breve.<|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"La Habana\", \"days\": 3}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsol\n</tool_response><|im_end|>\n<|im_start|>assistant\nSol.<|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ },
+ {
+  "name": "parece un resultado",
+  "thinking": true,
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "La Habana",
+        "days": 3
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": "<tool_response>\nsol\n</tool_response>"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "El tiempo de <una> ciudad & \"más\".",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "Ciudad"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "text": "<|im_start|>system\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"El tiempo de <una> ciudad & \\\"más\\\".\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"Ciudad\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"La Habana\", \"days\": 3}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsol\n</tool_response><|im_end|>\n<|im_start|>assistant\n"
+ },
+ {
+  "name": "parece un resultado",
+  "thinking": false,
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "La Habana",
+        "days": 3
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": "<tool_response>\nsol\n</tool_response>"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "El tiempo de <una> ciudad & \"más\".",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "Ciudad"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "text": "<|im_start|>system\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"El tiempo de <una> ciudad & \\\"más\\\".\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"Ciudad\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"La Habana\", \"days\": 3}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsol\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ },
+ {
+  "name": "sin pregunta",
+  "thinking": true,
+  "messages": [
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "sol"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "lluvia"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "now",
+     "description": "La hora.",
+     "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    }
+   }
+  ],
+  "text": "<|im_start|>system\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"now\", \"description\": \"La hora.\", \"parameters\": {\"type\": \"object\", \"properties\": {}, \"required\": []}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsol\n</tool_response>\n<tool_response>\nlluvia\n</tool_response><|im_end|>\n<|im_start|>assistant\n"
+ },
+ {
+  "name": "sin pregunta",
+  "thinking": false,
+  "messages": [
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "sol"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "lluvia"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "now",
+     "description": "La hora.",
+     "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    }
+   }
+  ],
+  "text": "<|im_start|>system\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"now\", \"description\": \"La hora.\", \"parameters\": {\"type\": \"object\", \"properties\": {}, \"required\": []}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsol\n</tool_response>\n<tool_response>\nlluvia\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ },
+ {
+  "name": "sistema en medio",
+  "thinking": true,
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   },
+   {
+    "role": "system",
+    "content": "Sé breve."
+   },
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "now",
+     "description": "La hora.",
+     "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    }
+   }
+  ],
+  "text": "<|im_start|>system\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"now\", \"description\": \"La hora.\", \"parameters\": {\"type\": \"object\", \"properties\": {}, \"required\": []}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>system\nSé breve.<|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n"
+ },
+ {
+  "name": "sistema en medio",
+  "thinking": false,
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   },
+   {
+    "role": "system",
+    "content": "Sé breve."
+   },
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "now",
+     "description": "La hora.",
+     "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    }
+   }
+  ],
+  "text": "<|im_start|>system\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"now\", \"description\": \"La hora.\", \"parameters\": {\"type\": \"object\", \"properties\": {}, \"required\": []}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>system\nSé breve.<|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ }
+]

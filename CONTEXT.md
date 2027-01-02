@@ -84,7 +84,7 @@ src/accel.rs      Matrix (F32/F64/F16/BF16/ggml por partes, mmap), Accel (Native
                   dos filas por dos vectores (smmla o sdot, en asm!). accel/float.rs: F32/F16/BF16 en f32.
                   accel/half.rs: cache KV en f16 y su atencion por lotes de consultas. accel/narrow.rs:
                   coma flotante con registros de 128 bits (SSE y NEON)
-src/tools.rs      herramientas: ToolCall, ToolCallParser (texto y llamadas por trozos), prompt de Seed-OSS
+src/tools.rs      herramientas: ToolCall, ToolCallParser (texto y llamadas por trozos), marcas de Qwen3 y Seed-OSS
 src/graph.rs      read_graph_spec, GraphTokenizer, TensorStore, compilador de ops (fusiones), GraphCache
                   (f16; f64 con reference; se guarda en un fichero: graph/saved.rs),
                   plantillas de chat, GraphModel (prefill por lotes y cancelable, forward_batch, duty),
@@ -259,9 +259,10 @@ SECURITY.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, CHANGELOG.md (Keep a Changelog
   los signos. Sin razonamiento, el prompt lleva ya escrito el bloque que el modelo escribe
   siempre, para que salga solo la respuesta.
 - Herramientas (`tools.rs`): el formato es el de la plantilla Jinja de cada modelo y se compara
-  byte a byte (`tests/data/seed_oss_tools.json`). Las marcas de una llamada solo van como
-  tokens de control si la llamada es de verdad; nombres, argumentos y resultados son texto. El
-  modelo lee y escribe los argumentos sin comillas, asi que el tipo lo pone el esquema.
+  byte a byte (`tests/data/seed_oss_tools.json`, `qwen3_tools.json`). Las marcas de una llamada solo van como
+  tokens de control si la llamada es de verdad; nombres, argumentos y resultados son texto. Seed-OSS
+  lee y escribe los argumentos sin comillas, asi que el tipo lo pone el esquema. Qwen3 los da en
+  JSON (prompt en `bpe.rs`), pero los modelos pequenos entrecomillan numeros: se corrige igual.
 - Generaciones simultaneas: un lote no cambia los bits de nadie, y una cache solo la
   toca quien la tiene. Nada de esto puede fallar si otra generacion se cancela o entra
   en panico (ver las pruebas de `tests/graph.rs`).
