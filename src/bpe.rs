@@ -22,7 +22,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::json::Json;
 use crate::tools::{
-    check_tools, qwen_call, QWEN_CALL, QWEN_CALL_END, QWEN_THINK, QWEN_THINK_END, QWEN_TOOLS, QWEN_TOOLS_EXAMPLE,
+    check_tools, coder_call, coder_tools, qwen_call, CODER_SYSTEM, CODER_TOOLS_EXAMPLE, CODER_TOOLS_FORMAT,
+    CODER_TOOLS_RULES, QWEN_CALL, QWEN_CALL_END, QWEN_THINK, QWEN_THINK_END, QWEN_TOOLS, QWEN_TOOLS_EXAMPLE,
     QWEN_TOOLS_FORMAT,
 };
 use crate::unicode::{self, py_repr, Form};
@@ -1905,6 +1906,9 @@ pub struct ChatOptions {
     pub system: Option<String>,
     /// Herramientas que puede pedir el modelo, en el formato de OpenAI (ver [`crate::tools`]).
     pub tools: Vec<Json>,
+    /// Con el formato de Qwen3-Coder, que presenta las herramientas y escribe las llamadas de
+    /// otra manera, y no razona.
+    pub coder: bool,
 }
 
 impl Default for ChatOptions {
@@ -1914,6 +1918,7 @@ impl Default for ChatOptions {
             enable_thinking: true,
             system: None,
             tools: Vec::new(),
+            coder: false,
         }
     }
 }
@@ -1975,7 +1980,10 @@ fn qwen3_chat_segments(messages: &[Json], options: &ChatOptions) -> TokenizerRes
             value => Some(chat_text(value, "reasoning_content")?),
         };
         let calls = match message.get("tool_calls") {
-            Some(Json::Array(calls)) if role == "assistant" => calls.iter().map(qwen_call).collect(),
+            Some(Json::Array(calls)) if role == "assistant" => calls
+                .iter()
+                .map(if options.coder { coder_call } else { qwen_call })
+                .collect(),
             _ => Ok(Vec::new()),
         };
         items.push(ChatItem {
@@ -1984,6 +1992,9 @@ fn qwen3_chat_segments(messages: &[Json], options: &ChatOptions) -> TokenizerRes
             reasoning,
             calls: calls.map_err(TokenizerError::Value)?,
         });
+    }
+    if options.coder {
+        return coder_chat_segments(items, options);
     }
     let mut last_query = items.len() as isize - 1;
     for (index, ChatItem { role, content, .. }) in items.iter().enumerate().rev() {
@@ -2102,14 +2113,85 @@ fn qwen3_chat_segments(messages: &[Json], options: &ChatOptions) -> TokenizerRes
     Ok(segments)
 }
 
+/// Los mensajes con la plantilla de Qwen3-Coder.
+fn coder_chat_segments(mut items: Vec<ChatItem>, options: &ChatOptions) -> TokenizerResult<Vec<(Segment, String)>> {
+    use Segment::{Content, Control, Marker, Template};
+    let mut segments = Vec::new();
+    let mut add = |kind: Segment, text: &str| segments.push((kind, text.to_string()));
+    if !options.tools.is_empty() {
+        check_tools(&options.tools).map_err(TokenizerError::Value)?;
+        add(Control, IM_START);
+        add(Template, "system\n");
+        match items.first().is_some_and(|item| item.role == "system") {
+            true => add(Content, &items.remove(0).content),
+            false => add(Template, CODER_SYSTEM),
+        }
+        add(
+            Template,
+            "\n\n# Tools\n\nYou have access to the following functions:\n\n",
+        );
+        add(Content, &coder_tools(&options.tools));
+        add(Template, CODER_TOOLS_FORMAT);
+        add(Marker, QWEN_CALL);
+        add(Template, CODER_TOOLS_EXAMPLE);
+        add(Marker, QWEN_CALL_END);
+        add(Template, CODER_TOOLS_RULES[0]);
+        add(Marker, QWEN_CALL);
+        add(Marker, QWEN_CALL_END);
+        add(Template, CODER_TOOLS_RULES[1]);
+        add(Control, IM_END);
+        add(Template, "\n");
+    }
+    for (index, item) in items.iter().enumerate() {
+        let is_tool = |index: usize| items.get(index).is_some_and(|item| item.role == "tool");
+        if item.role == "tool" {
+            // Los resultados seguidos van en un mismo turno.
+            if index == 0 || !is_tool(index - 1) {
+                add(Control, IM_START);
+                add(Template, "user\n");
+            }
+            add(Marker, TOOL_RESPONSE);
+            add(Content, &format!("\n{}\n", item.content));
+            add(Marker, TOOL_RESPONSE_END);
+            add(Template, "\n");
+            if is_tool(index + 1) {
+                continue;
+            }
+        } else {
+            add(Control, IM_START);
+            add(Template, &item.role);
+            if item.calls.is_empty() {
+                add(Content, &format!("\n{}", item.content));
+            } else if !unicode::py_strip(&item.content).is_empty() {
+                add(Content, &format!("\n{}\n", unicode::py_strip(&item.content)));
+            }
+            for call in &item.calls {
+                add(Template, "\n");
+                add(Marker, QWEN_CALL);
+                add(Content, call);
+                add(Marker, QWEN_CALL_END);
+            }
+        }
+        add(Control, IM_END);
+        add(Template, "\n");
+    }
+    if options.add_generation_prompt {
+        add(Control, IM_START);
+        add(Template, "assistant\n");
+    }
+    Ok(segments)
+}
+
 /// Prompt ChatML de Qwen3, equivalente a la plantilla oficial.
 ///
 /// Los turnos del asistente anteriores al último mensaje del usuario pierden
 /// su bloque `<think>`; los posteriores lo conservan (o `reasoning_content`).
 /// Con `enable_thinking=false` el prompt de generación lleva un bloque think
 /// vacío. Las llamadas a herramientas se escriben como las escribe el modelo, aunque
-/// `arguments` venga como texto JSON. El texto de los mensajes se pega tal cual: para entrada no fiable
-/// use [`BPETokenizer::encode_chat`].
+/// `arguments` venga como texto JSON. Con [`ChatOptions::coder`], es el de Qwen3-Coder.
+///
+/// El texto de los mensajes se pega tal cual: para entrada no fiable use
+/// [`BPETokenizer::encode_chat`].
 pub fn format_qwen3_chat(messages: &[Json], options: &ChatOptions) -> TokenizerResult<String> {
     Ok(qwen3_chat_segments(messages, options)?
         .into_iter()

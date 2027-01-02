@@ -572,7 +572,7 @@ let bot = store.load(&record.id, &LoadOptions::default())?;
 install_llm(&mut app, Some(store.into()), LlmRoutes::default())?;  // /api/llm/* and /v1/chat/completions
 ```
 
-A Qwen3 or Seed-OSS model, or any OpenAI server, can ask for a tool to be called:
+A Qwen3, Qwen3-Coder or Seed-OSS model, or any OpenAI server, can ask for a tool to be called:
 
 ```rust,ignore
 let tools = [Json::parse(r#"{"type": "function", "function": {"name": "weather",
@@ -628,7 +628,7 @@ let reply = bot.chat_tools(&Json::Array(messages), &tools, &options)?;
 - **Tools** (`tools.rs`, `llm.rs`): `LanguageModel::chat_tools` and
   `stream_chat_tools` give the model functions described as in the OpenAI API and
   return the calls it asks for separately, with arguments of the type its schema
-  says. The library never runs anything. With a GGUF, Qwen3 and Seed-OSS for now; the other
+  says. The library never runs anything. With a GGUF, Qwen3, Qwen3-Coder and Seed-OSS for now; the other
   templates answer with an error. The `/v1/chat/completions` and `/api/llm/chat`
   routes accept `tools`, with `tool_choice` `auto` or `none`.
 - **GGUF** (`graph_convert.rs`): a `.gguf` runs as is, memory-mapped and

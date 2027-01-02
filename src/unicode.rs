@@ -280,6 +280,17 @@ pub fn is_printable(c: char) -> bool {
     c == ' ' || !matches!(category(c).as_bytes()[0], b'C' | b'Z')
 }
 
+/// `str.isspace()` de un carácter: White_Space de Unicode más los
+/// separadores U+001C..U+001F, que también cuentan.
+pub(crate) fn py_isspace(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+/// `str.strip()`.
+pub(crate) fn py_strip(value: &str) -> &str {
+    value.trim_matches(py_isspace)
+}
+
 /// Texto entre comillas para mensajes: simples (dobles si el texto tiene `'` y no
 /// `"`), con escapes `\n`, `\xNN`, `\uNNNN` y `\UNNNNNNNN` para lo no imprimible.
 pub fn py_repr(text: &str) -> String {

@@ -188,6 +188,78 @@ fn qwen3_calls_are_json() {
 }
 
 #[test]
+fn qwen3_coder_calls_have_arguments_in_their_own_lines() {
+    let read = |text: &str| read_as("qwen3-coder", text);
+    let code = "\n  def f():\n    return '</parameter>' # </tool_call>\n";
+    let text = format!(
+        "Un <think> suelto no es razonar.\n\n<tool_call>\n<function=f>\n<parameter=text>\n{code}\n</parameter>\n\
+         <parameter=int>\n3\n</parameter>\n<parameter=map>\n{{\"a\": [true, null]}}\n</parameter>\n\
+         <parameter=flag>\nTrue\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=g>\n</function>\n</tool_call>"
+    );
+    let (out, calls) = read(&text);
+    assert_eq!(out, "Un <think> suelto no es razonar.");
+    let map = obj!("a" => Json::Array(vec![true.into(), Json::Null]));
+    let first = obj!("text" => code, "int" => 3, "map" => map, "flag" => true);
+    assert_eq!(calls, [("f".to_string(), first), ("g".to_string(), Json::object())]);
+    // Un argumento vacío, y otros en la misma línea que su etiqueta.
+    for (value, expected) in [("\n\n", ""), ("\n", ""), ("", ""), ("x", "x"), ("\n\nx\n\n", "\nx\n")] {
+        let text = format!("<tool_call>\n<function=f>\n<parameter=text>{value}</parameter>\n</function>\n</tool_call>");
+        assert_eq!(read(&text).1, [("f".to_string(), obj!("text" => expected))]);
+    }
+    for text in [
+        " hola \n",
+        "<tool_call>\n{\"name\": \"f\"}\n</tool_call>",
+        "<tool_call>\n<function=f>\n<parameter=int>\n3",
+    ] {
+        assert_eq!(read(text), (text.to_string(), Vec::new()));
+    }
+}
+
+/// Qwen3-Coder se deja a veces la primera marca cuando escribe algo antes.
+#[test]
+fn qwen3_coder_calls_may_lack_their_first_mark() {
+    let read = |text: &str| read_as("qwen3-coder", text);
+    let body = "<function=f>\n<parameter=int>\n3\n</parameter>\n</function>";
+    let call = ("f".to_string(), obj!("int" => 3));
+    for (text, out, calls) in [
+        (
+            format!("Lo <function=f> miro.\n\n{body}\n</tool_call>\n"),
+            "Lo <function=f> miro.",
+            1,
+        ),
+        (format!("{body}\n</tool_call>\n  {body}\n</tool_call>"), "", 2),
+        (format!("Voy.\n{body}"), "Voy.", 1),
+        (
+            format!("Voy.\n{body}\n</tool_call>\n<tool_call>\n{body}\n</tool_call>\n"),
+            "Voy.",
+            2,
+        ),
+    ] {
+        assert_eq!(read(&text), (out.to_string(), vec![call.clone(); calls]), "{text}");
+    }
+    // Ni a media línea, ni con otra función, ni sin acabar.
+    for text in [
+        format!("Se escribe `{body}`.\n"),
+        format!("x\n{}\n</tool_call>", body.replace("=f>", "=otra>")),
+        "x\n<function=f>\n<parameter=int>\n3\n".to_string(),
+        "x\n<function=f> es una función.\n\nY ya.\n".to_string(),
+    ] {
+        assert_eq!(read(&text), (text.clone(), Vec::new()));
+    }
+    // Otras veces la deja sola al final.
+    assert_eq!(read("Hecho.\n<tool_call>"), ("Hecho.".to_string(), Vec::new()));
+    assert_eq!(
+        read(&format!("{body}\n</tool_call>\n<tool_call>\n")),
+        (String::new(), vec![call])
+    );
+    let text = "La marca es <tool_call>";
+    assert_eq!(read(text), (text.to_string(), Vec::new()));
+    // Los demás modelos no lo hacen.
+    let text = format!("{}</seed:tool_call>", body);
+    assert_eq!(read_all(&text), (text.clone(), Vec::new()));
+}
+
+#[test]
 fn calls_travel_as_openai_json() {
     let call = ToolCall::new("f", obj!("a" => 1));
     assert!(call.id.starts_with("call_") && call.id != ToolCall::new("f", Json::object()).id);
