@@ -3698,6 +3698,7 @@ impl GraphModel {
                     add_generation_prompt: true,
                     enable_thinking,
                     system: system.map(str::to_string),
+                    tools: chat.tools.clone(),
                 };
                 bpe.encode_chat(&list, &options)?
             }

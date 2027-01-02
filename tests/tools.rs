@@ -17,8 +17,8 @@ fn tools() -> Vec<Json> {
 }
 
 /// El texto y las llamadas (nombre y argumentos), dando la respuesta en trozos de `step` letras.
-fn read(text: &str, step: usize) -> (String, Vec<(String, Json)>) {
-    let mut parser = ToolCallParser::new("seed-oss", &tools()).unwrap();
+fn read(template: &str, text: &str, step: usize) -> (String, Vec<(String, Json)>) {
+    let mut parser = ToolCallParser::new(template, &tools()).unwrap();
     let letters: Vec<char> = text.chars().collect();
     let mut pieces: Vec<ChatPiece> = Vec::new();
     for part in letters.chunks(step) {
@@ -37,12 +37,16 @@ fn read(text: &str, step: usize) -> (String, Vec<(String, Json)>) {
 }
 
 /// Lo mismo, llegue como llegue.
-fn read_all(text: &str) -> (String, Vec<(String, Json)>) {
-    let whole = read(text, usize::MAX);
+fn read_as(template: &str, text: &str) -> (String, Vec<(String, Json)>) {
+    let whole = read(template, text, usize::MAX);
     for step in 1..12 {
-        assert_eq!(read(text, step), whole, "{step}");
+        assert_eq!(read(template, text, step), whole, "{step}");
     }
     whole
+}
+
+fn read_all(text: &str) -> (String, Vec<(String, Json)>) {
+    read_as("seed-oss", text)
 }
 
 fn call(arguments: &str) -> String {
@@ -142,6 +146,45 @@ fn arguments_take_the_type_of_the_schema() {
     }
     let deep = format!("{}{}", "[".repeat(5000), "]".repeat(5000));
     assert_eq!(argument("list", &deep), Json::from(deep.as_str()));
+}
+
+#[test]
+fn qwen3_calls_are_json() {
+    let think = "<think>\nUso <tool_call> o no.\n</think>";
+    let text = format!(
+        "{think}\n\nVoy.\n<tool_call>\n{{\"name\": \"f\", \"arguments\": {{\"text\": \"a\\\"</tool_call>\", \"int\": 3}}}}\n\
+         </tool_call>\n<tool_call>\n{{\"name\": \"g\", \"arguments\": {{}}}}\n</tool_call>\n"
+    );
+    let (out, calls) = read_as("qwen3", &text);
+    assert_eq!(out, format!("{think}\n\nVoy."));
+    let first = obj!("text" => "a\"</tool_call>", "int" => 3);
+    assert_eq!(calls, [("f".to_string(), first), ("g".to_string(), Json::object())]);
+    // Sin la última marca, pero acabada.
+    let (_, calls) = read_as("qwen3", "<tool_call>\n{\"name\": \"g\"}\n");
+    assert_eq!(calls, [("g".to_string(), Json::object())]);
+    // Los tipos son los del esquema, aunque el modelo los ponga entre comillas.
+    let quoted = "{\"text\": \"3\", \"int\": \"3\", \"num\": \"2.5\", \"flag\": \"true\", \"list\": \"[1]\", \"free\": \"3\", \"x\": \"3\", \"either\": \"null\", \"maybe\": \"no\"}";
+    let (_, calls) = read_as(
+        "qwen3",
+        &format!("<tool_call>\n{{\"name\": \"f\", \"arguments\": {quoted}}}\n</tool_call>"),
+    );
+    let list = Json::Array(vec![1.into()]);
+    let typed = obj!(
+        "text" => "3", "int" => 3, "num" => 2.5, "flag" => true, "list" => list, "free" => "3", "x" => "3",
+        "either" => "null", "maybe" => "no",
+    );
+    assert_eq!(calls, [("f".to_string(), typed)]);
+    for text in [
+        " hola \n",
+        "<tool_call>\n{\"name\": \"f\", \"argum",
+        "<tool_call>\nnada\n</tool_call> y más \n",
+        "<tool_call>{\"name\": \"f\", \"arguments\": [1]}</tool_call>",
+        "<tool_call>{\"arguments\": {}}</tool_call>",
+        "<tool_call>{\"name\": \"f</tool_call>\n",
+        "<seed:tool_call>\n<function=f>\n</function>\n</seed:tool_call>",
+    ] {
+        assert_eq!(read_as("qwen3", text), (text.to_string(), Vec::new()));
+    }
 }
 
 #[test]
