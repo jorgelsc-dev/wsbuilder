@@ -575,7 +575,7 @@ let bot = repositorio.load(&registro.id, &LoadOptions::default())?;
 install_llm(&mut app, Some(repositorio.into()), LlmRoutes::default())?;  // /api/llm/* e /v1/chat/completions
 ```
 
-Um modelo Qwen3 ou Seed-OSS, ou qualquer servidor OpenAI, pode pedir que se chame uma ferramenta:
+Um modelo Qwen3, Qwen3-Coder ou Seed-OSS, ou qualquer servidor OpenAI, pode pedir que se chame uma ferramenta:
 
 ```rust,ignore
 let ferramentas = [Json::parse(r#"{"type": "function", "function": {"name": "tempo",
@@ -632,7 +632,7 @@ let resposta = bot.chat_tools(&Json::Array(mensagens), &ferramentas, &opcoes)?;
 - **Ferramentas** (`tools.rs`, `llm.rs`): `LanguageModel::chat_tools` e
   `stream_chat_tools` dão ao modelo funções descritas como na API da OpenAI e
   devolvem à parte as chamadas que ele pede, com os argumentos do tipo que diz o seu
-  esquema. A biblioteca nunca executa nada. Com um GGUF, por enquanto com Qwen3 e Seed-OSS; os
+  esquema. A biblioteca nunca executa nada. Com um GGUF, por enquanto com Qwen3, Qwen3-Coder e Seed-OSS; os
   outros modelos de chat respondem com um erro. As rotas `/v1/chat/completions` e
   `/api/llm/chat` aceitam `tools`, com `tool_choice` `auto` ou `none`.
 - **GGUF** (`graph_convert.rs`): um `.gguf` é executado como está, mapeado

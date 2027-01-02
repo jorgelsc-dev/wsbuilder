@@ -367,3 +367,26 @@ fn qwen3_tools_follow_their_template() {
         assert_eq!(prompt, case.get("text").unwrap().as_str().unwrap(), "{}", case.dump());
     }
 }
+
+/// Lo mismo con la plantilla oficial de Qwen3-Coder, que no razona: la opción no cambia nada.
+#[test]
+fn qwen3_coder_tools_follow_their_template() {
+    let cases = Json::parse(include_str!("data/qwen3_coder_tools.json")).unwrap();
+    for (index, case) in cases.as_array().unwrap().iter().enumerate() {
+        let options = ChatOptions {
+            enable_thinking: index % 2 == 0,
+            tools: case.get("tools").unwrap().as_array().unwrap().to_vec(),
+            coder: true,
+            ..ChatOptions::default()
+        };
+        let messages = case.get("messages").unwrap().as_array().unwrap();
+        let prompt = format_qwen3_chat(messages, &options).unwrap();
+        assert_eq!(prompt, case.get("text").unwrap().as_str().unwrap(), "{}", case.dump());
+    }
+    let options = ChatOptions {
+        tools: vec![Json::object()],
+        coder: true,
+        ..ChatOptions::default()
+    };
+    assert!(format_qwen3_chat(&[], &options).is_err());
+}

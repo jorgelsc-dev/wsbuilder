@@ -1002,8 +1002,13 @@ pub fn chat_template(
     if template.is_none() && matches!(architecture_name, "llama" | "mistral") {
         template = mistral_template(tokenizer, jinja);
     }
+    // Qwen3-Coder es un Qwen3 que escribe las llamadas a herramientas en etiquetas.
+    let jinja = jinja.and_then(Json::as_str).unwrap_or("");
+    if template == Some("qwen3") && jinja.contains("<function=") && !jinja.contains("<think>") {
+        template = Some("qwen3-coder");
+    }
     let needed = match template {
-        Some("qwen3" | "chatml") => Some("<|im_start|>"),
+        Some("qwen3" | "qwen3-coder" | "chatml") => Some("<|im_start|>"),
         Some("gemma") => Some("<start_of_turn>"),
         Some("phi3") => Some("<|assistant|>"),
         Some("seed-oss") => Some("<seed:bos>"),
@@ -1017,7 +1022,7 @@ pub fn chat_template(
 
 /// Si la plantilla Jinja de un modelo no deja elegir si razona.
 ///
-/// Los primeros Qwen3 sí; los de 2507 y Qwen3-Coder, no, y el bloque de razonamiento vacío
+/// Los primeros Qwen3 sí; los de 2507, no, y el bloque de razonamiento vacío
 /// con el que se apaga los confunde. Sin la plantilla se supone que deja.
 fn fixed_thinking(template: Option<&str>, jinja: Option<&Json>) -> bool {
     let jinja = jinja.and_then(Json::as_str).unwrap_or("");

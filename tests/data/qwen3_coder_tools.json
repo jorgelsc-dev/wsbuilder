@@ -1,0 +1,545 @@
+[
+ {
+  "name": "sin herramientas",
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   }
+  ],
+  "tools": [],
+  "text": "<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n"
+ },
+ {
+  "name": "sin herramientas, con sistema",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Sé breve."
+   },
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   },
+   {
+    "role": "assistant",
+    "content": "<think>\nx\n</think>\n\nHola. "
+   },
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   }
+  ],
+  "tools": [],
+  "text": "<|im_start|>system\nSé breve.<|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n<think>\nx\n</think>\n\nHola. <|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n"
+ },
+ {
+  "name": "una herramienta",
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": " El tiempo de <una> ciudad & \"más\".\n",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": " Ciudad\n"
+       },
+       "days": {
+        "type": "integer",
+        "minimum": 1,
+        "default": null
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "text": "<|im_start|>system\nYou are Qwen, a helpful AI assistant that can interact with a computer to solve tasks.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n<function>\n<name>get_weather</name>\n<description>El tiempo de <una> ciudad & \"más\".</description>\n<parameters>\n<parameter>\n<name>city</name>\n<type>string</type>\n<description>Ciudad</description>\n</parameter>\n<parameter>\n<name>days</name>\n<type>integer</type>\n<minimum>1</minimum>\n<default>None</default>\n</parameter>\n<required>[\"city\"]</required>\n</parameters>\n</function>\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n"
+ },
+ {
+  "name": "esquemas",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Sé breve."
+   },
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "edit",
+     "description": "Cambia un fichero.",
+     "strict": true,
+     "returns": {
+      "type": "string"
+     },
+     "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "$defs": {
+       "a": {
+        "type": "null"
+       }
+      },
+      "properties": {
+       "path": {
+        "type": "string",
+        "name": "x"
+       },
+       "mode": {
+        "type": [
+         "string",
+         "null"
+        ],
+        "enum": [
+         "r",
+         "w",
+         null,
+         1.5
+        ]
+       },
+       "edits": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "ñ": {
+           "type": "string"
+          }
+         }
+        }
+       },
+       "any": {},
+       "n": {
+        "anyOf": [
+         {
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "N"
+       }
+      },
+      "required": [
+       "path",
+       "edits"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "now"
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "list",
+     "description": "",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": " El tiempo de <una> ciudad & \"más\".\n",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": " Ciudad\n"
+       },
+       "days": {
+        "type": "integer",
+        "minimum": 1,
+        "default": null
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "text": "<|im_start|>system\nSé breve.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n<function>\n<name>edit</name>\n<description>Cambia un fichero.</description>\n<parameters>\n<parameter>\n<name>path</name>\n<type>string</type>\n</parameter>\n<parameter>\n<name>mode</name>\n<type>['string', 'null']</type>\n<enum>[\"r\", \"w\", null, 1.5]</enum>\n</parameter>\n<parameter>\n<name>edits</name>\n<type>array</type>\n<items>{\"type\": \"object\", \"properties\": {\"ñ\": {\"type\": \"string\"}}}</items>\n</parameter>\n<parameter>\n<name>any</name>\n</parameter>\n<parameter>\n<name>n</name>\n<anyOf>[{\"type\": \"integer\"}, {\"type\": \"null\"}]</anyOf>\n<title>N</title>\n</parameter>\n<additionalProperties>False</additionalProperties>\n<$defs>{\"a\": {\"type\": \"null\"}}</$defs>\n<required>[\"path\", \"edits\"]</required>\n</parameters>\n<strict>True</strict>\n<returns>{\"type\": \"string\"}</returns>\n</function>\n<function>\n<name>now</name>\n<parameters>\n</parameters>\n</function>\n<function>\n<name>list</name>\n<description></description>\n<parameters>\n</parameters>\n</function>\n<function>\n<name>get_weather</name>\n<description>El tiempo de <una> ciudad & \"más\".</description>\n<parameters>\n<parameter>\n<name>city</name>\n<type>string</type>\n<description>Ciudad</description>\n</parameter>\n<parameter>\n<name>days</name>\n<type>integer</type>\n<minimum>1</minimum>\n<default>None</default>\n</parameter>\n<required>[\"city\"]</required>\n</parameters>\n</function>\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n"
+ },
+ {
+  "name": "vuelta completa",
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "La Habana",
+        "days": 3
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "{\"temp\": 30}"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": " El tiempo de <una> ciudad & \"más\".\n",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": " Ciudad\n"
+       },
+       "days": {
+        "type": "integer",
+        "minimum": 1,
+        "default": null
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "text": "<|im_start|>system\nYou are Qwen, a helpful AI assistant that can interact with a computer to solve tasks.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n<function>\n<name>get_weather</name>\n<description>El tiempo de <una> ciudad & \"más\".</description>\n<parameters>\n<parameter>\n<name>city</name>\n<type>string</type>\n<description>Ciudad</description>\n</parameter>\n<parameter>\n<name>days</name>\n<type>integer</type>\n<minimum>1</minimum>\n<default>None</default>\n</parameter>\n<required>[\"city\"]</required>\n</parameters>\n</function>\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n<tool_call>\n<function=get_weather>\n<parameter=city>\nLa Habana\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"temp\": 30}\n</tool_response>\n<|im_end|>\n<|im_start|>assistant\n"
+ },
+ {
+  "name": "con texto",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Sé breve."
+   },
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   },
+   {
+    "role": "assistant",
+    "content": "\n Lo miro. \n",
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "La Habana",
+        "days": 3
+       }
+      }
+     },
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "now",
+       "arguments": {}
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "sol"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "12:00"
+   },
+   {
+    "role": "assistant",
+    "content": "Sol."
+   },
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": " El tiempo de <una> ciudad & \"más\".\n",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": " Ciudad\n"
+       },
+       "days": {
+        "type": "integer",
+        "minimum": 1,
+        "default": null
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "now"
+    }
+   }
+  ],
+  "text": "<|im_start|>system\nSé breve.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n<function>\n<name>get_weather</name>\n<description>El tiempo de <una> ciudad & \"más\".</description>\n<parameters>\n<parameter>\n<name>city</name>\n<type>string</type>\n<description>Ciudad</description>\n</parameter>\n<parameter>\n<name>days</name>\n<type>integer</type>\n<minimum>1</minimum>\n<default>None</default>\n</parameter>\n<required>[\"city\"]</required>\n</parameters>\n</function>\n<function>\n<name>now</name>\n<parameters>\n</parameters>\n</function>\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\nLo miro.\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nLa Habana\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=now>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsol\n</tool_response>\n<tool_response>\n12:00\n</tool_response>\n<|im_end|>\n<|im_start|>assistant\nSol.<|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n"
+ },
+ {
+  "name": "argumentos",
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   },
+   {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "edit",
+       "arguments": {
+        "path": "a.py",
+        "edits": [
+         {
+          "ñ": "x\n\"y\""
+         },
+         1.0,
+         null,
+         true
+        ],
+        "any": {
+         "k": [
+          false
+         ]
+        },
+        "mode": null,
+        "n": 2.5,
+        "code": "\n  def f():\n    return 1\n"
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": " hecho\n"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "La Habana",
+        "days": 3
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "sol"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "edit",
+     "description": "Cambia un fichero.",
+     "strict": true,
+     "returns": {
+      "type": "string"
+     },
+     "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "$defs": {
+       "a": {
+        "type": "null"
+       }
+      },
+      "properties": {
+       "path": {
+        "type": "string",
+        "name": "x"
+       },
+       "mode": {
+        "type": [
+         "string",
+         "null"
+        ],
+        "enum": [
+         "r",
+         "w",
+         null,
+         1.5
+        ]
+       },
+       "edits": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "ñ": {
+           "type": "string"
+          }
+         }
+        }
+       },
+       "any": {},
+       "n": {
+        "anyOf": [
+         {
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "N"
+       }
+      },
+      "required": [
+       "path",
+       "edits"
+      ]
+     }
+    }
+   }
+  ],
+  "text": "<|im_start|>system\nYou are Qwen, a helpful AI assistant that can interact with a computer to solve tasks.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n<function>\n<name>edit</name>\n<description>Cambia un fichero.</description>\n<parameters>\n<parameter>\n<name>path</name>\n<type>string</type>\n</parameter>\n<parameter>\n<name>mode</name>\n<type>['string', 'null']</type>\n<enum>[\"r\", \"w\", null, 1.5]</enum>\n</parameter>\n<parameter>\n<name>edits</name>\n<type>array</type>\n<items>{\"type\": \"object\", \"properties\": {\"ñ\": {\"type\": \"string\"}}}</items>\n</parameter>\n<parameter>\n<name>any</name>\n</parameter>\n<parameter>\n<name>n</name>\n<anyOf>[{\"type\": \"integer\"}, {\"type\": \"null\"}]</anyOf>\n<title>N</title>\n</parameter>\n<additionalProperties>False</additionalProperties>\n<$defs>{\"a\": {\"type\": \"null\"}}</$defs>\n<required>[\"path\", \"edits\"]</required>\n</parameters>\n<strict>True</strict>\n<returns>{\"type\": \"string\"}</returns>\n</function>\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n<tool_call>\n<function=edit>\n<parameter=path>\na.py\n</parameter>\n<parameter=edits>\n[{\"ñ\": \"x\\n\\\"y\\\"\"}, 1.0, null, true]\n</parameter>\n<parameter=any>\n{\"k\": [false]}\n</parameter>\n<parameter=mode>\nNone\n</parameter>\n<parameter=n>\n2.5\n</parameter>\n<parameter=code>\n\n  def f():\n    return 1\n\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n hecho\n\n</tool_response>\n<|im_end|>\n<|im_start|>assistant\n<tool_call>\n<function=get_weather>\n<parameter=city>\nLa Habana\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsol\n</tool_response>\n<|im_end|>\n<|im_start|>assistant\n"
+ },
+ {
+  "name": "historial sin herramientas",
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "La Habana",
+        "days": 3
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "sol"
+   },
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   }
+  ],
+  "tools": [],
+  "text": "<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n<tool_call>\n<function=get_weather>\n<parameter=city>\nLa Habana\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsol\n</tool_response>\n<|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n"
+ },
+ {
+  "name": "sin llamadas",
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   },
+   {
+    "role": "assistant",
+    "content": " a ",
+    "tool_calls": []
+   },
+   {
+    "role": "system",
+    "content": "Sé breve."
+   },
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "now"
+    }
+   }
+  ],
+  "text": "<|im_start|>system\nYou are Qwen, a helpful AI assistant that can interact with a computer to solve tasks.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n<function>\n<name>now</name>\n<parameters>\n</parameters>\n</function>\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n a <|im_end|>\n<|im_start|>system\nSé breve.<|im_end|>\n<|im_start|>user\n¿Qué tiempo hace?<|im_end|>\n<|im_start|>assistant\n"
+ }
+]

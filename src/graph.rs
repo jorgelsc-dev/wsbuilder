@@ -60,7 +60,7 @@ use crate::ndjson_model::{ModelReader, ModelTensor};
 use crate::pyrandom::PyRandom;
 use crate::spm::SentencePieceTokenizer;
 use crate::tools::{self, ToolCallParser, SEED_CALL, SEED_CALL_END, SEED_THINK, SEED_THINK_END, TOOL_TEMPLATES};
-use crate::unicode::py_repr;
+use crate::unicode::{py_repr, py_strip};
 use crate::weights::TensorArray;
 
 /// Valor de `"format"` de un `model.json`.
@@ -78,6 +78,7 @@ pub const MISTRAL_TEMPLATES: &[&str] = &[
 /// Plantillas de chat conocidas.
 pub const CHAT_TEMPLATES: &[&str] = &[
     "qwen3",
+    "qwen3-coder",
     "chatml",
     "llama3",
     "gemma",
@@ -2539,7 +2540,7 @@ fn template_end_tokens(template: &str) -> &'static [&'static str] {
     match template {
         "deepseek" => &[DEEPSEEK_EOS],
         t if MISTRAL_TEMPLATES.contains(&t) => &["</s>"],
-        "qwen3" | "chatml" => &["<|im_end|>", "<|endoftext|>"],
+        "qwen3" | "qwen3-coder" | "chatml" => &["<|im_end|>", "<|endoftext|>"],
         "llama3" => &["<|eot_id|>", "<|eom_id|>", "<|end_of_text|>"],
         "gemma" => &["<end_of_turn>", "<eos>"],
         "phi3" => &["<|end|>", "<|endoftext|>"],
@@ -2732,17 +2733,6 @@ fn encode_llama3(
     }
     segments.extend([Seg::Id(start), text("assistant"), Seg::Id(end), text("\n\n")]);
     encode_template(tokenizer, segments)
-}
-
-/// `str.isspace()` de un carácter: White_Space de Unicode más los
-/// separadores U+001C..U+001F, que también cuentan.
-fn py_isspace(c: char) -> bool {
-    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
-}
-
-/// `str.strip()`.
-fn py_strip(value: &str) -> &str {
-    value.trim_matches(py_isspace)
 }
 
 fn encode_gemma(
@@ -3674,7 +3664,7 @@ impl GraphModel {
     /// Si `enable_thinking` cambia algo: hay modelos que nunca razonan, o que siempre lo hacen.
     /// En los demás la opción no tiene efecto.
     ///
-    /// En Qwen3 depende del modelo: los de 2507 y Qwen3-Coder no dejan elegir.
+    /// En Qwen3 depende del modelo: los de 2507 no dejan elegir.
     pub fn thinking_switch(&self) -> bool {
         matches!(self.chat_template.as_deref(), Some("qwen3" | "deepseek" | "seed-oss"))
             && self.config.get("thinking_switch") != Some(&Json::Bool(false))
@@ -3696,9 +3686,11 @@ impl GraphModel {
         }
         let bos = if self.add_bos_token { self.bos_token_id } else { None };
         let mut ids = match template {
-            "qwen3" => {
+            "qwen3" | "qwen3-coder" => {
                 let GraphTokenizer::Bpe(bpe) = tokenizer else {
-                    return Err(GraphError::Type("the qwen3 chat template needs a BPE tokenizer".into()));
+                    return Err(GraphError::Type(format!(
+                        "the {template} chat template needs a BPE tokenizer"
+                    )));
                 };
                 let list = match messages {
                     Json::Str(content) => vec![crate::obj!("role" => "user", "content" => content.as_str())],
@@ -3710,6 +3702,7 @@ impl GraphModel {
                     enable_thinking: enable_thinking || !self.thinking_switch(),
                     system: system.map(str::to_string),
                     tools: chat.tools.clone(),
+                    coder: template == "qwen3-coder",
                 };
                 bpe.encode_chat(&list, &options)?
             }
