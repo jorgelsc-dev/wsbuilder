@@ -452,53 +452,6 @@ const fn small_bias<const BITS: usize, const MIN: bool>() -> i8 {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-fn unpack_small_body(dtype: MatrixDtype, row: &[u8], w: &mut [u8]) {
-    #[inline(always)]
-    fn blocks<const BITS: usize, const MIN: bool>(row: &[u8], bytes: usize, w: &mut [u8]) {
-        for (data, out) in row.chunks_exact(bytes).zip(w.chunks_exact_mut(32)) {
-            small_weights::<BITS, MIN>(data, out.try_into().unwrap());
-        }
-    }
-    let bytes = dtype.block().1;
-    match dtype {
-        MatrixDtype::Q4_0 => blocks::<4, false>(row, bytes, w),
-        MatrixDtype::Q4_1 => blocks::<4, true>(row, bytes, w),
-        MatrixDtype::Q5_0 => blocks::<5, false>(row, bytes, w),
-        MatrixDtype::Q5_1 => blocks::<5, true>(row, bytes, w),
-        MatrixDtype::IQ4_NL => blocks::<TABLE, false>(row, bytes, w),
-        _ => blocks::<8, false>(row, bytes, w),
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn unpack_small_avx2(dtype: MatrixDtype, row: &[u8], w: &mut [u8]) {
-    if dtype == MatrixDtype::IQ4_NL {
-        // El compilador no usa la tabla en un registro.
-        for (data, out) in row.chunks_exact(18).zip(w.chunks_exact_mut(32)) {
-            // SAFETY: 16 bytes de pesos tras la escala, y 32 pesos.
-            let value = x86::Avx2::table(data.as_ptr().add(2));
-            std::arch::x86_64::_mm256_storeu_si256(out.as_mut_ptr().cast(), value);
-        }
-        return;
-    }
-    unpack_small_body(dtype, row, w)
-}
-
-/// Los pesos de una fila de bloques de 32, con signo y en un byte cada uno.
-#[cfg(target_arch = "x86_64")]
-pub(super) fn unpack_small(simd: Simd, dtype: MatrixDtype, row: &[u8], w: &mut [u8]) {
-    #[cfg(target_arch = "x86_64")]
-    if simd >= Simd::Avx2 {
-        // SAFETY: la CPU tiene AVX2 (comprobado al crear el backend).
-        return unsafe { unpack_small_avx2(dtype, row, w) };
-    }
-    let _ = simd;
-    unpack_small_body(dtype, row, w)
-}
-
 // ------------------------------------------------------------ una fila
 
 /// Bytes que se piden a la memoria antes de necesitarlos: unas dos veces lo que
@@ -648,7 +601,7 @@ trait Int8 {
 const RUN: usize = 4;
 
 /// Bytes de un bloque de 32.
-const fn small_bytes<const BITS: usize, const MIN: bool>() -> usize {
+pub(super) const fn small_bytes<const BITS: usize, const MIN: bool>() -> usize {
     4 * if BITS == TABLE { 4 } else { BITS } + if MIN { 4 } else { 2 }
 }
 
@@ -664,7 +617,7 @@ impl Row<'_> {
         // SAFETY: cada nivel se comprueba al crear el backend.
         match simd {
             #[cfg(target_arch = "x86_64")]
-            Simd::Avx2 | Simd::Avx512 => unsafe { x86::dot_avx2(self, x) },
+            Simd::Avx2 | Simd::AvxVnni | Simd::Avx512 => unsafe { x86::dot_avx2(self, x) },
             #[cfg(target_arch = "x86_64")]
             Simd::Sse4 => unsafe { x86::dot_sse4(self, x) },
             #[cfg(target_arch = "aarch64")]

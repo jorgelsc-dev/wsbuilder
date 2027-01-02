@@ -581,7 +581,7 @@ install_llm(&mut app, Some(almacen.into()), LlmRoutes::default())?;  // /api/llm
   (`Q4_0`…`Q8_0`, `Q2_K`…`Q6_K`, `IQ4_NL`, `IQ4_XS`) sin decuantizar, multiplicadas por filas en
   un pool de hilos con un orden de sumas fijo: el resultado es el mismo con
   cualquier número de hilos y en cualquier CPU. Hay núcleos para x86-64
-  (AVX-512 VNNI, AVX2 y SSE4.1), para ARM de 64 bits (`i8mm`, `dotprod` y NEON) y otro
+  (AVX-512 VNNI, AVX-VNNI, AVX2 y SSE4.1), para ARM de 64 bits (`i8mm`, `dotprod` y NEON) y otro
   en Rust para las demás; `examples/accel_bench.rs` los compara en tu equipo sin
   ningún modelo. No hay modos que elegir: los cuantizados se multiplican siempre en
   int8, con más bits donde la entrada tiene valores atípicos, los demás en `f32`, y

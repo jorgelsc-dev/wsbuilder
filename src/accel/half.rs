@@ -143,7 +143,7 @@ pub(super) fn widen(simd: Simd, halves: &[Half], out: &mut [f32]) {
     let done = match simd {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: la CPU tiene AVX2 y F16C (comprobado al crear el backend).
-        Simd::Avx2 | Simd::Avx512 => unsafe { x86::widen(halves, out) },
+        Simd::Avx2 | Simd::AvxVnni | Simd::Avx512 => unsafe { x86::widen(halves, out) },
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         Simd::Sse4 | Simd::Neon | Simd::Dotprod | Simd::I8mm => super::narrow::widen(halves, out),
         _ => 0,
@@ -167,7 +167,7 @@ pub(super) fn dots(simd: Simd, q: &[f32], rows: &[f32], out: &mut [f64]) {
                 Simd::Avx512 => unsafe { x86::dot_4_avx512(q, rows) },
                 #[cfg(target_arch = "x86_64")]
                 // SAFETY: la CPU tiene AVX2 (comprobado al crear el backend).
-                Simd::Avx2 => unsafe { x86::dot_4(q, rows) },
+                Simd::Avx2 | Simd::AvxVnni => unsafe { x86::dot_4(q, rows) },
                 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                 Simd::Sse4 | Simd::Neon | Simd::Dotprod | Simd::I8mm => super::narrow::dot_4(q, rows),
                 _ => break,
@@ -214,7 +214,7 @@ pub(super) fn mix(simd: Simd, mix: &mut [f32], weights: &[f32], rows: &[f32]) {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: la CPU tiene AVX2, y AVX-512 en su nivel (comprobado al crear
         // el backend).
-        Simd::Avx2 | Simd::Avx512 => unsafe {
+        Simd::Avx2 | Simd::AvxVnni | Simd::Avx512 => unsafe {
             if simd == Simd::Avx512 {
                 x86::mix_64_avx512(mix, 0..wide, weights, rows);
             } else {
