@@ -54,9 +54,11 @@ pub const ENV_ACCEL: &str = "WSBUILDER_ACCEL";
 /// Variable de entorno con el nivel SIMD (uno de [`SIMD_LEVELS`]).
 pub const ENV_SIMD: &str = "WSBUILDER_ACCEL_SIMD";
 /// Niveles SIMD: todos dan los mismos dobles; `auto` elige el mejor de la CPU.
-/// En x86-64, `avx512` (con VNNI), `avx2` y `sse4`; en ARM de 64 bits, `i8mm`,
+/// En x86-64, `avx512` (con VNNI), `avxvnni`, `avx2` y `sse4`; en ARM de 64 bits, `i8mm`,
 /// `dotprod` y `neon`. El núcleo de referencia no los usa.
-pub const SIMD_LEVELS: &[&str] = &["auto", "avx512", "avx2", "sse4", "i8mm", "dotprod", "neon", "none"];
+pub const SIMD_LEVELS: &[&str] = &[
+    "auto", "avx512", "avxvnni", "avx2", "sse4", "i8mm", "dotprod", "neon", "none",
+];
 /// Multiplicaciones por bloque de trabajo de los productos exactos y la atención.
 pub const NATIVE_CHUNK_MACS: usize = 1 << 14;
 /// Multiplicaciones por bloque de trabajo de los productos rápidos: el pool
@@ -486,18 +488,21 @@ pub(crate) enum Simd {
     /// x86-64 con SSSE3 y SSE4.1 (128 bits).
     Sse4,
     Avx2,
+    /// AVX2 y AVX-VNNI: las sumas de VNNI en registros de 256 bits.
+    AvxVnni,
     /// AVX-512 F, BW, VL y VNNI.
     Avx512,
 }
 
 impl Simd {
-    const ALL: [Simd; 7] = [
+    const ALL: [Simd; 8] = [
         Simd::None,
         Simd::Neon,
         Simd::Dotprod,
         Simd::I8mm,
         Simd::Sse4,
         Simd::Avx2,
+        Simd::AvxVnni,
         Simd::Avx512,
     ];
 
@@ -509,6 +514,8 @@ impl Simd {
             Simd::Sse4 => std::arch::is_x86_feature_detected!("ssse3") && std::arch::is_x86_feature_detected!("sse4.1"),
             #[cfg(target_arch = "x86_64")]
             Simd::Avx2 => std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c"),
+            #[cfg(target_arch = "x86_64")]
+            Simd::AvxVnni => Simd::Avx2.available() && panel::avxvnni_detected(),
             #[cfg(target_arch = "x86_64")]
             Simd::Avx512 => Simd::Avx2.available() && panel::avx512_detected(),
             #[cfg(target_arch = "aarch64")]
@@ -539,6 +546,7 @@ impl Simd {
             Simd::I8mm => "i8mm",
             Simd::Sse4 => "sse4",
             Simd::Avx2 => "avx2",
+            Simd::AvxVnni => "avxvnni",
             Simd::Avx512 => "avx512",
         }
     }
@@ -1042,6 +1050,7 @@ impl Accel {
                 simd.name(),
                 match simd {
                     Simd::Avx512 => "an x86-64 CPU with AVX-512 F, BW, VL and VNNI",
+                    Simd::AvxVnni => "an x86-64 CPU with AVX2, F16C and AVX-VNNI",
                     Simd::Avx2 => "an x86-64 CPU with AVX2 and F16C",
                     Simd::Sse4 => "an x86-64 CPU with SSSE3 and SSE4.1",
                     Simd::Dotprod => "a 64-bit ARM CPU with dotprod",
@@ -1500,9 +1509,12 @@ impl Accel {
             unsafe { target.write(v * rows + r, bias.map_or(value, |b| value + b[r])) };
         };
         let (row_macs, put, acts) = (cols * count, &put, &acts);
+        // Con dos vectores de Q8_0, que no hay que desempaquetar, entrelazar solo compensa
+        // con las sumas de AVX-512.
         #[cfg(target_arch = "x86_64")]
-        // Con dos vectores de Q8_0, que no hay que desempaquetar, no compensa entrelazar.
-        if simd >= Simd::Avx2 && count > 1 && (count > 2 || matrix.dtype != MatrixDtype::Q8_0) {
+        let pays = count > 2 || simd == Simd::Avx512 || matrix.dtype != MatrixDtype::Q8_0;
+        #[cfg(target_arch = "x86_64")]
+        if simd >= Simd::Avx2 && count > 1 && pays {
             if size == 32 {
                 self.share_rows(rows, row_macs, self.fast_chunk_macs, panel::ROWS, || {
                     let mut panel = panel::SmallPanel::new(matrix, simd, acts);
