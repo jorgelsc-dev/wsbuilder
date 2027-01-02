@@ -19,7 +19,7 @@
 //! mismas para los dos núcleos.
 //!
 //! Las matrices guardan los bytes de su fichero (F32, F64, F16, BF16, Q8_0,
-//! Q4_0, Q4_1, Q5_0, Q5_1, Q2_K..Q6_K y los IQ2, IQ3 e IQ4) o, para un GGUF
+//! Q4_0, Q4_1, Q5_0, Q5_1, Q2_K..Q6_K y de IQ1 a IQ4) o, para un GGUF
 //! proyectado en memoria, los usan donde están (sin copia: [`Matrix::mapped_bytes`]). Un producto se
 //! reparte en bloques de filas que el hilo que llama y los del pool toman de
 //! un contador atómico: el resultado no depende del número de hilos.
@@ -129,6 +129,8 @@ pub enum MatrixDtype {
     Q4_K,
     Q5_K,
     Q6_K,
+    IQ1_S,
+    IQ1_M,
     IQ2_XXS,
     IQ2_XS,
     IQ2_S,
@@ -139,7 +141,7 @@ pub enum MatrixDtype {
 }
 
 impl MatrixDtype {
-    const ALL: [MatrixDtype; 21] = [
+    const ALL: [MatrixDtype; 23] = [
         MatrixDtype::F32,
         MatrixDtype::F64,
         MatrixDtype::F16,
@@ -154,6 +156,8 @@ impl MatrixDtype {
         MatrixDtype::Q4_K,
         MatrixDtype::Q5_K,
         MatrixDtype::Q6_K,
+        MatrixDtype::IQ1_S,
+        MatrixDtype::IQ1_M,
         MatrixDtype::IQ2_XXS,
         MatrixDtype::IQ2_XS,
         MatrixDtype::IQ2_S,
@@ -185,6 +189,8 @@ impl MatrixDtype {
             MatrixDtype::Q4_K => "Q4_K",
             MatrixDtype::Q5_K => "Q5_K",
             MatrixDtype::Q6_K => "Q6_K",
+            MatrixDtype::IQ1_S => "IQ1_S",
+            MatrixDtype::IQ1_M => "IQ1_M",
             MatrixDtype::IQ2_XXS => "IQ2_XXS",
             MatrixDtype::IQ2_XS => "IQ2_XS",
             MatrixDtype::IQ2_S => "IQ2_S",
@@ -211,6 +217,8 @@ impl MatrixDtype {
             MatrixDtype::Q4_K => (256, 144),
             MatrixDtype::Q5_K => (256, 176),
             MatrixDtype::Q6_K => (256, 210),
+            MatrixDtype::IQ1_S => (256, 50),
+            MatrixDtype::IQ1_M => (256, 56),
             MatrixDtype::IQ2_XXS => (256, 66),
             MatrixDtype::IQ2_XS => (256, 74),
             MatrixDtype::IQ2_S => (256, 82),
@@ -2087,6 +2095,8 @@ mod tests {
             ("Q4_K", &[0, 2]),
             ("Q5_K", &[0, 2]),
             ("Q6_K", &[208]),
+            ("IQ1_S", &[0]),
+            ("IQ1_M", &[]),
             ("IQ2_XXS", &[0]),
             ("IQ2_XS", &[0]),
             ("IQ2_S", &[0]),
@@ -2108,6 +2118,12 @@ mod tests {
                 for block in data.chunks_exact_mut(bytes) {
                     for &at in scales {
                         block[at..at + 2].copy_from_slice(&0x1555u16.to_le_bytes());
+                    }
+                    if dtype == "IQ1_M" {
+                        // La misma, de cuatro en cuatro bits.
+                        for (at, top) in [(49, 0x50), (51, 0x50), (53, 0x50), (55, 0x10)] {
+                            block[at] = block[at] & 15 | top;
+                        }
                     }
                 }
                 let matrix = Matrix::from_bytes(rows, cols, dtype, data).unwrap();
@@ -2174,6 +2190,11 @@ mod tests {
                         .map(|_| (lcg(&mut seed) * 128.0) as i32 as u8)
                         .collect();
                     for block in data.chunks_exact_mut(bytes) {
+                        if kind == MatrixDtype::IQ1_M {
+                            // El exponente, en los bits altos del último byte y del 53.
+                            (block[53], block[55]) = (block[53] & 0x3f | 0x80, block[55] & 15 | 0x30);
+                            continue;
+                        }
                         for at in [0, 2, 80, 82, 108, 208] {
                             if at + 2 <= bytes {
                                 block[at + 1] = block[at + 1] & 0x83 | 0x38;

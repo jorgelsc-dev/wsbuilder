@@ -262,7 +262,8 @@ unsafe fn k_scales<I: Int8, const BITS: usize>(data: &[u8], p: &mut QBlock) {
         0x0101_0101_0101_0101 * byte as u64
     }
     (p.d, p.m, p.fold) = match BITS {
-        _ if signed(BITS) => (read_u16(data, 0), read_u16(data, 0), true),
+        _ if grid(BITS) => (grids::scale::<BITS>(data), 0, true),
+        TABLE => (read_u16(data, 0), 0, true),
         2 => (read_u16(data, 80), read_u16(data, 82), false),
         3 => (read_u16(data, 108), read_u16(data, 108), true),
         4 | 5 => (read_u16(data, 0), read_u16(data, 2), false),
@@ -323,11 +324,11 @@ unsafe fn k_scales<I: Int8, const BITS: usize>(data: &[u8], p: &mut QBlock) {
 /// lugar en [`IQ4_VALUES`]. Los pesos tienen signo, y no hay mínimos.
 pub(super) const TABLE: usize = 0;
 
-/// `true` en IQ2 e IQ3, que también van en lugar de los bits por peso: un índice da los
+/// `true` en IQ1, IQ2 e IQ3, que también van en lugar de los bits por peso: un índice da los
 /// tamaños de varios pesos, y los signos van aparte (ver [`grids`]). Los pesos no pasan
 /// de 62.
 pub(super) const fn grid(bits: usize) -> bool {
-    bits >= grids::IQ2_XXS
+    bits >= grids::IQ1_S
 }
 
 /// `true` si los pesos salen con signo, y el bloque no lleva mínimos.
@@ -376,7 +377,7 @@ fn table_weights(data: &[u8; 16], out: &mut [u8; 32]) {
     }
 }
 
-/// Los signos de un bloque de IQ2 o IQ3 (ver [`grids::signs`]); nada en los demás.
+/// Los signos de un bloque de IQ1, IQ2 o IQ3 (ver [`grids::signs`]); nada en los demás.
 ///
 /// # Safety
 /// `data` debe ser un bloque entero.
@@ -390,7 +391,7 @@ pub(super) unsafe fn block_signs<const BITS: usize>(data: *const u8) -> [u32; 8]
     }
 }
 
-/// Los 32 pesos `s` de un bloque de IQ4_XS, IQ2 o IQ3, con signo. `signs`, de
+/// Los 32 pesos `s` de un bloque de IQ4_XS, IQ1, IQ2 o IQ3, con signo. `signs`, de
 /// [`block_signs`].
 #[inline(always)]
 fn signed_weights<const BITS: usize>(data: &[u8], s: usize, signs: &[u32; 8], out: &mut [u8; 32]) {
@@ -399,7 +400,7 @@ fn signed_weights<const BITS: usize>(data: &[u8], s: usize, signs: &[u32; 8], ou
     }
     let eights = grids::sizes::<BITS>(data, s).into_iter().zip(signs[s].to_le_bytes());
     for (out, (sizes, signs)) in out.chunks_exact_mut(8).zip(eights) {
-        out.copy_from_slice(&grids::with_signs(sizes, signs).to_le_bytes());
+        out.copy_from_slice(&grids::with_signs::<BITS>(sizes, signs).to_le_bytes());
     }
 }
 
@@ -438,7 +439,10 @@ pub(super) const fn k_fields(bits: usize, s: usize) -> (Field, Field) {
 
 /// `true` si cada escala vale para 32 pesos seguidos y no para 16.
 pub(super) const fn wide(bits: usize) -> bool {
-    matches!(bits, 4 | 5 | TABLE | grids::IQ2_XXS | grids::IQ3_XXS | grids::IQ3_S)
+    matches!(
+        bits,
+        4 | 5 | TABLE | grids::IQ1_S | grids::IQ2_XXS | grids::IQ3_XXS | grids::IQ3_S
+    )
 }
 
 /// Ejecuta `$body` ocho veces con la constante `$s` de 0 a 7. Con los
@@ -694,6 +698,8 @@ impl Row<'_> {
             MatrixDtype::Q4_K => self.large::<I, 4>(x),
             MatrixDtype::Q5_K => self.large::<I, 5>(x),
             MatrixDtype::Q6_K => self.large::<I, 6>(x),
+            MatrixDtype::IQ1_S => self.large::<I, { grids::IQ1_S }>(x),
+            MatrixDtype::IQ1_M => self.large::<I, { grids::IQ1_M }>(x),
             MatrixDtype::IQ2_XXS => self.large::<I, { grids::IQ2_XXS }>(x),
             MatrixDtype::IQ2_XS => self.large::<I, { grids::IQ2_XS }>(x),
             MatrixDtype::IQ2_S => self.large::<I, { grids::IQ2_S }>(x),
@@ -877,6 +883,8 @@ pub(super) const fn large_bytes(bits: usize) -> usize {
         4 => 144,
         5 => 176,
         6 => 210,
+        grids::IQ1_S => 50,
+        grids::IQ1_M => 56,
         grids::IQ2_XXS => 66,
         grids::IQ2_XS => 74,
         grids::IQ2_S => 82,
@@ -1101,12 +1109,35 @@ mod x86 {
             _mm256_shuffle_epi8(values, _mm256_and_si256(places, _mm256_set1_epi8(15)))
         }
 
-        /// [`block_signs`], con los de los ocho grupos a la vez.
+        /// [`block_signs`], con los de los ocho grupos a la vez. En IQ1, lo que hay que sumar a
+        /// los tamaños de cada ocho pesos, en un byte: -7 o -9.
         ///
         /// # Safety
         /// La CPU debe tener AVX2, y `data`, el bloque entero.
         #[inline(always)]
         pub(in crate::accel) unsafe fn signs<const BITS: usize>(data: *const u8) -> [u32; 8] {
+            if grids::ternary(BITS) {
+                // SAFETY: los dos bloques llegan a los 16 bytes que se leen.
+                let at = if BITS == grids::IQ1_S { 34 } else { 32 };
+                let both = _mm256_cvtepu16_epi32(_mm_loadu_si128(data.add(at).cast()));
+                // El byte de cada bit, y el bit.
+                let (bytes, bit) = if BITS == grids::IQ1_S {
+                    (0x0101_0101, 0x8080_8080u32)
+                } else {
+                    (0x0101_0000, 0x8008_8008)
+                };
+                let each = _mm256_broadcastsi128_si256(_mm_add_epi32(
+                    _mm_set1_epi32(bytes),
+                    _mm_set_epi32(0x0c0c_0c0c, 0x0808_0808, 0x0404_0404, 0),
+                ));
+                let bit = _mm256_set1_epi32(bit as i32);
+                let bits = _mm256_and_si256(_mm256_shuffle_epi8(both, each), bit);
+                let negative = _mm256_cmpeq_epi8(bits, bit);
+                let less = _mm256_add_epi8(_mm256_set1_epi8(-7), _mm256_add_epi8(negative, negative));
+                let mut out = [0; 8];
+                _mm256_storeu_si256(out.as_mut_ptr().cast(), less);
+                return out;
+            }
             if !matches!(BITS, grids::IQ2_XXS | grids::IQ2_XS | grids::IQ3_XXS) {
                 return block_signs::<BITS>(data);
             }
@@ -1170,15 +1201,17 @@ mod x86 {
             let data = std::slice::from_raw_parts(data, large_bytes(BITS));
             let sizes = grids::sizes::<BITS>(data, s);
             let [a, b, c, d] = sizes.map(|v| v as i64);
-            // Cada bit, a todos los de su byte.
+            let sizes = _mm256_set_epi64x(d, c, b, a);
+            // Cada byte de `signs`, a ocho.
             let bytes = _mm256_set_epi64x(0x0303_0303_0303_0303, 0x0202_0202_0202_0202, 0x0101_0101_0101_0101, 0);
+            let signs = _mm256_shuffle_epi8(_mm256_set1_epi32(signs as i32), bytes);
+            if grids::ternary(BITS) {
+                let w = _mm256_add_epi8(sizes, signs);
+                return (_mm256_abs_epi8(w), w);
+            }
             let bit = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
-            let bits = _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(signs as i32), bytes), bit);
-            let negative = _mm256_cmpeq_epi8(bits, bit);
-            (
-                _mm256_set_epi64x(d, c, b, a),
-                _mm256_or_si256(negative, _mm256_set1_epi8(1)),
-            )
+            let negative = _mm256_cmpeq_epi8(_mm256_and_si256(signs, bit), bit);
+            (sizes, _mm256_or_si256(negative, _mm256_set1_epi8(1)))
         }
 
         weights!(
@@ -1413,9 +1446,16 @@ mod x86 {
             let sizes = grids::sizes::<BITS>(data, s);
             let [a, b, c, d] = sizes.map(|v| v as i64);
             let signs = _mm_cvtsi32_si128(signs as i32);
+            let sizes = [_mm_set_epi64x(b, a), _mm_set_epi64x(d, c)];
             // `spread` da 16 donde es negativo.
+            if grids::ternary(BITS) {
+                // Menos 7, o menos 9.
+                let less = |from: i8| _mm_add_epi8(_mm_set1_epi8(7), _mm_srli_epi16::<3>(spread(signs, from)));
+                let (w, v) = (_mm_sub_epi8(sizes[0], less(0)), _mm_sub_epi8(sizes[1], less(2)));
+                return ([_mm_abs_epi8(w), _mm_abs_epi8(v)], [w, v]);
+            }
             let sign = |from: i8| _mm_sub_epi8(_mm_set1_epi8(8), spread(signs, from));
-            ([_mm_set_epi64x(b, a), _mm_set_epi64x(d, c)], [sign(0), sign(2)])
+            (sizes, [sign(0), sign(2)])
         }
 
         weights!(
@@ -1645,6 +1685,10 @@ mod arm {
                     let bit = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
                     let bits = vcombine_u8(vdup_n_u8(signs[k]), vdup_n_u8(signs[k + 1]));
                     let negative = vreinterpretq_s8_u8(vtstq_u8(bits, bit));
+                    if grids::ternary(BITS) {
+                        // Menos 7, o menos 9.
+                        return vaddq_s8(vaddq_s8(sizes, vdupq_n_s8(-7)), vaddq_s8(negative, negative));
+                    }
                     vsubq_s8(veorq_s8(sizes, negative), negative)
                 };
                 return (half(0), half(2));

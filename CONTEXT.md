@@ -68,9 +68,9 @@ src/pyrandom.rs   PyRandom (MT19937 con semilla entera): random, uniform, gauss,
 src/unicode.rs    categorias, NFC/NFD/NFKC/NFKD, casefold, lower/upper, espacios, py_repr
 src/unicode_tables.rs  tablas de Unicode 15.1 (generadas, no editar a mano)
 src/blake2.rs     BLAKE2b con digest_size 1..64 y clave
-src/weights.rs    dtypes, f16/bf16, decuantizacion ggml (Q4_0..Q8_K, IQ2, IQ3, IQ4) -> TensorArray; lectores
+src/weights.rs    dtypes, f16/bf16, decuantizacion ggml (Q4_0..Q8_K, IQ1..IQ4) -> TensorArray; lectores
                   SafetensorsReader, ShardedSafetensors y GGUFReader (mmap por libc), open_weights
-src/weights/grids.rs  tablas de IQ2 e IQ3 (generadas, no editar a mano) y como se leen sus bloques
+src/weights/grids.rs  tablas de IQ1, IQ2 e IQ3 (generadas, no editar a mano) y como se leen sus bloques
 src/bpe.rs        BPETokenizer (tokenizer.json, GGUF gpt2), pre-tokenizadores a mano, chat Qwen3,
                   Utf8StreamDecoder (decodificador UTF-8 incremental)
 src/spm.rs        SentencePieceTokenizer (GGUF llama), orden de fusion de llama.cpp
@@ -250,6 +250,9 @@ SECURITY.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, CHANGELOG.md (Keep a Changelog
   entrelazados, sin signo sumando 64. El octavo signo de IQ2_XXS, IQ2_XS e IQ3_XXS es la
   paridad de los otros siete. Nada de `map` de arreglos en esos bucles: el compilador no
   lo integra y va tres veces mas lento. Sin `vpgatherdd`, que es lento en muchas CPU.
+- IQ1 (`grids::ternary`): cada peso es -1, 0 o 1 mas o menos un octavo. En octavos es
+  entero (`8 * g + 1` u `8 * g - 1`, hasta +-9), asi que el producto es exacto. La tabla da
+  `8 * g + 8`. En IQ1_M la escala `f16` del bloque va repartida en cuatro trozos.
 - Generaciones simultaneas: un lote no cambia los bits de nadie, y una cache solo la
   toca quien la tiene. Nada de esto puede fallar si otra generacion se cancela o entra
   en panico (ver las pruebas de `tests/graph.rs`).

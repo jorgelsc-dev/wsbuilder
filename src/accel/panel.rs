@@ -174,6 +174,8 @@ impl<'a> Panel<'a> {
                 MatrixDtype::Q3_K => self.add_rows::<3>(&rows, xs),
                 MatrixDtype::Q4_K => self.add_rows::<4>(&rows, xs),
                 MatrixDtype::Q5_K => self.add_rows::<5>(&rows, xs),
+                MatrixDtype::IQ1_S => self.add_rows::<{ grids::IQ1_S }>(&rows, xs),
+                MatrixDtype::IQ1_M => self.add_rows::<{ grids::IQ1_M }>(&rows, xs),
                 MatrixDtype::IQ2_XXS => self.add_rows::<{ grids::IQ2_XXS }>(&rows, xs),
                 MatrixDtype::IQ2_XS => self.add_rows::<{ grids::IQ2_XS }>(&rows, xs),
                 MatrixDtype::IQ2_S => self.add_rows::<{ grids::IQ2_S }>(&rows, xs),
@@ -219,6 +221,8 @@ impl<'a> Panel<'a> {
                 // Cuántas sumas de dos productos caben en 16 bits: ocho de 31 * 127, dos de
                 // 63 * 127 o una de 127 * 127, con los pesos de ahora.
                 _ if BITS == TABLE && self.simd == Simd::Avx2 => self.add_block::<true, true, 1>(b, xs, 1.0),
+                true if grids::ternary(BITS) => self.add_block::<true, false, 4>(b, xs, factor(BITS)),
+                false if grids::ternary(BITS) => self.add_block::<false, false, 4>(b, xs, factor(BITS)),
                 true if grid(BITS) => self.add_block::<true, false, 1>(b, xs, factor(BITS)),
                 false if grid(BITS) => self.add_block::<false, false, 1>(b, xs, factor(BITS)),
                 true => self.add_block::<true, false, 4>(b, xs, 1.0),
@@ -369,9 +373,9 @@ unsafe fn weave<const BITS: usize>(rows: &[&[u8]; ROWS], packed: &mut Packed, bl
     halves_to_f64(&m, &mut block.m);
 }
 
-/// Un bloque de IQ2 o IQ3 de cada fila, entrelazado. A los pesos, que no pasan de 62, se
-/// les suma 64 para que no tengan signo: dos productos siguen cabiendo en 16 bits. En los
-/// mínimos, las escalas por 64.
+/// Un bloque de IQ1, IQ2 o IQ3 de cada fila, entrelazado. A los pesos, que no pasan de 62, se
+/// les suma 64 para que no tengan signo: dos productos siguen cabiendo en 16 bits. A los de
+/// IQ1, que no pasan de 9, 16, y caben ocho. En los mínimos, las escalas por lo mismo.
 ///
 /// # Safety
 /// La CPU debe tener AVX2 y F16C, y cada fila, un bloque entero.
@@ -379,6 +383,7 @@ unsafe fn weave<const BITS: usize>(rows: &[&[u8]; ROWS], packed: &mut Packed, bl
 #[target_feature(enable = "avx2,f16c")]
 unsafe fn weave_grid<const BITS: usize>(rows: &[&[u8]; ROWS], block: &mut Block) {
     assert!(rows.iter().all(|row| row.len() == large_bytes(BITS)));
+    let more = if grids::ternary(BITS) { 4 } else { 6 };
     let mut w = [[0u8; 32]; ROWS];
     let mut signs = [[0; 8]; ROWS];
     for (signs, row) in signs.iter_mut().zip(rows) {
@@ -389,7 +394,7 @@ unsafe fn weave_grid<const BITS: usize>(rows: &[&[u8]; ROWS], block: &mut Block)
         for ((w, row), signs) in w.iter_mut().zip(rows).zip(&signs) {
             // SAFETY: un bloque entero y 32 bytes.
             let (sizes, sign) = Avx2::sizes::<BITS>(row.as_ptr(), s, signs[s]);
-            let value = _mm256_add_epi8(_mm256_sign_epi8(sizes, sign), _mm256_set1_epi8(64));
+            let value = _mm256_add_epi8(_mm256_sign_epi8(sizes, sign), _mm256_set1_epi8(1 << more));
             _mm256_storeu_si256(w.as_mut_ptr().cast(), value);
         }
         for half in 0..2 {
@@ -404,7 +409,7 @@ unsafe fn weave_grid<const BITS: usize>(rows: &[&[u8]; ROWS], block: &mut Block)
     }
     let mut d = [0u16; ROWS];
     for (r, (d, row)) in d.iter_mut().zip(rows).enumerate() {
-        *d = u16::from_le_bytes([row[0], row[1]]);
+        *d = grids::scale::<BITS>(row);
         let [low, high] = grids::scales::<BITS>(row);
         for j in 0..8 {
             // Dos escalas de 16 bits en uno de 32.
@@ -415,7 +420,7 @@ unsafe fn weave_grid<const BITS: usize>(rows: &[&[u8]; ROWS], block: &mut Block)
                 (both as u32 & 0xff) | (both as u32 & 0xff00) << 8
             };
             let scale = if wide(BITS) { scale | scale << 16 } else { scale };
-            (block.sc[j][r], block.mn[j][r]) = (scale, scale << 6);
+            (block.sc[j][r], block.mn[j][r]) = (scale, scale << more);
         }
     }
     halves_to_f64(&d, &mut block.d);
