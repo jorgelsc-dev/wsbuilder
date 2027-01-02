@@ -333,7 +333,7 @@ impl Model {
         options: &GenerateOptions,
     ) -> GraphResult<GraphStream<'static, Arc<GraphModel>>> {
         let graph = self.default_graph()?;
-        let ids = graph.encode_chat(messages, chat.enable_thinking, chat.system.as_deref())?;
+        let ids = graph.encode_chat_with(messages, chat)?;
         GraphModel::stream_ids(graph, ids, None, options)
     }
 

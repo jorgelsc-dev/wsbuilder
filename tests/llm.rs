@@ -16,11 +16,12 @@ use wsbuilder::ia_lm::GenerateOptions;
 use wsbuilder::json::Json;
 use wsbuilder::llm::{
     detect_model_format, download_file, install_llm, summarize_model_file, ChatResult, DownloadOptions, LanguageModel,
-    LlmBackend, LlmError, LlmResult, LlmRoutes, LoadOptions, ModelStore, OpenAICompatibleBackend, StoredReader,
-    TextStream,
+    LlmBackend, LlmError, LlmResult, LlmRoutes, LoadOptions, ModelStore, OpenAICompatibleBackend, PieceStream,
+    StoredReader, TextStream,
 };
 use wsbuilder::ndjson_model::ModelWriter;
 use wsbuilder::obj;
+use wsbuilder::tools::{ChatPiece, ToolCall};
 
 // ------------------------------------------------------------ datos
 
@@ -699,7 +700,7 @@ impl LlmBackend for Echo {
         Ok(ChatResult {
             text: format!("eco:{prompt}"),
             finish_reason: Some("stop".into()),
-            usage: None,
+            ..ChatResult::default()
         })
     }
 
@@ -719,6 +720,7 @@ impl LlmBackend for Echo {
             text: format!("eco {last}"),
             finish_reason: Some("stop".into()),
             usage: Some(obj!("total_tokens" => 2)),
+            ..ChatResult::default()
         })
     }
 
@@ -880,6 +882,34 @@ fn from_file_checks_the_format() {
 
 type Requests = Arc<Mutex<Vec<(String, Option<String>, Json)>>>;
 
+/// Dos llamadas a la vez; en streaming, repartidas en trozos.
+fn send_calls(stream: &mut TcpStream, streamed: bool) {
+    let out = if streamed {
+        [
+            r#"{"role": "assistant", "content": "Voy."}"#,
+            r#"{"tool_calls": [{"index": 0, "id": "c0", "type": "function", "function": {"name": "sum", "arguments": ""}}]}"#,
+            r#"{"tool_calls": [{"index": 0, "function": {"arguments": "{\"a\": "}}]}"#,
+            r#"{"tool_calls": [{"index": 1, "id": "c1", "function": {"name": "now", "arguments": "{}"}}]}"#,
+            r#"{"tool_calls": [{"index": 0, "function": {"arguments": "1}"}}]}"#,
+            "{}",
+        ]
+        .map(|delta| format!("data: {{\"choices\": [{{\"delta\": {delta}}}]}}\n\n"))
+        .concat()
+            + "data: [DONE]\n\n"
+    } else {
+        r#"{"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "Voy.",
+            "tool_calls": [{"id": "c0", "type": "function", "function": {"name": "sum", "arguments": "{\"a\": 1}"}},
+            {"id": "c1", "type": "function", "function": {"name": "now", "arguments": "{}"}}]}}]}"#
+            .to_string()
+    };
+    send(
+        stream,
+        200,
+        &[("Content-Length", out.len().to_string())],
+        out.as_bytes(),
+    )
+}
+
 fn openai_server() -> (String, Requests) {
     let requests: Requests = Arc::default();
     let log = requests.clone();
@@ -892,6 +922,9 @@ fn openai_server() -> (String, Requests) {
             .unwrap()
             .push((head.path.clone(), head.header("authorization"), body.clone()));
         let chat = head.path.ends_with("/chat/completions");
+        if body.get("tools").is_some() {
+            return send_calls(stream, body.get("stream").is_some_and(Json::truthy));
+        }
         let reply = if chat {
             let messages = body.get("messages").and_then(Json::as_array).unwrap();
             format!(
@@ -973,6 +1006,47 @@ fn openai_chat_and_completion_with_and_without_streaming() {
     assert_eq!(model.generate("x", &none).unwrap(), "texto para x");
     let streamed: String = model.stream_generate("x", &none).unwrap().map(Result::unwrap).collect();
     assert_eq!(streamed.trim(), "texto para x");
+}
+
+fn tool(name: &str) -> Json {
+    obj!("type" => "function", "function" => obj!("name" => name))
+}
+
+#[test]
+fn openai_tools_go_and_come() {
+    let (base, requests) = openai_server();
+    let backend = OpenAICompatibleBackend::new(&base, "m", None, None, Vec::new()).unwrap();
+    let model = LanguageModel::from_openai(backend);
+    let none = GenerateOptions::default();
+    let tools = [tool("sum"), tool("now")];
+    let calls = [("c0", "sum", obj!("a" => 1)), ("c1", "now", Json::object())].map(|(id, name, arguments)| ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments,
+    });
+    let result = model.chat_tools(&"hola".into(), &tools, &none).unwrap();
+    assert_eq!(result.text, "Voy.");
+    assert_eq!(result.finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(result.tool_calls, calls);
+    let pieces: Vec<ChatPiece> = model
+        .stream_chat_tools(&"hola".into(), &tools, &none)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let expected: Vec<ChatPiece> = std::iter::once(ChatPiece::Text("Voy.".into()))
+        .chain(calls.into_iter().map(ChatPiece::ToolCall))
+        .collect();
+    assert_eq!(pieces, expected);
+    // La conversación sigue: la llamada y su resultado llegan enteros.
+    let answer = obj!("role" => "tool", "content" => "12:00", "tool_call_id" => "c1");
+    let messages = Json::Array(vec![result.message(), answer.clone()]);
+    model.chat_tools(&messages, &tools, &none).unwrap();
+    let (_, _, body) = requests.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(body.get("messages"), Some(&messages));
+    assert_eq!(body.get("tools"), Some(&Json::Array(tools.to_vec())));
+    // Sin herramientas es un chat como los demás.
+    let result = model.chat_tools(&"hola".into(), &[], &none).unwrap();
+    assert_eq!((result.text.as_str(), result.tool_calls.len()), ("respuesta a hola", 0));
 }
 
 #[test]
@@ -1231,6 +1305,127 @@ fn openai_compatible_endpoint() {
         "{}",
         events[2]
     );
+}
+
+/// Llama siempre a la primera herramienta.
+struct Caller;
+
+impl LlmBackend for Caller {
+    fn name(&self) -> &str {
+        "caller"
+    }
+
+    fn complete(&self, prompt: &str, options: &GenerateOptions) -> LlmResult<ChatResult> {
+        Echo.complete(prompt, options)
+    }
+
+    fn complete_stream(&self, prompt: &str, options: &GenerateOptions) -> LlmResult<TextStream> {
+        Echo.complete_stream(prompt, options)
+    }
+
+    fn chat(&self, messages: &[Json], options: &GenerateOptions) -> LlmResult<ChatResult> {
+        Echo.chat(messages, options)
+    }
+
+    fn chat_stream(&self, messages: &[Json], options: &GenerateOptions) -> LlmResult<TextStream> {
+        Echo.chat_stream(messages, options)
+    }
+
+    fn chat_tools(&self, _messages: &[Json], tools: &[Json], _options: &GenerateOptions) -> LlmResult<ChatResult> {
+        Ok(ChatResult {
+            finish_reason: Some("tool_calls".into()),
+            tool_calls: vec![ToolCall {
+                id: "c0".into(),
+                name: tools[0]
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Json::as_str)
+                    .unwrap()
+                    .into(),
+                arguments: obj!("a" => 1),
+            }],
+            ..ChatResult::default()
+        })
+    }
+
+    fn chat_tools_stream(
+        &self,
+        messages: &[Json],
+        tools: &[Json],
+        options: &GenerateOptions,
+    ) -> LlmResult<PieceStream> {
+        let calls = self.chat_tools(messages, tools, options)?.tool_calls;
+        let pieces = std::iter::once(ChatPiece::Text("Voy.".into())).chain(calls.into_iter().map(ChatPiece::ToolCall));
+        Ok(Box::new(pieces.map(Ok)))
+    }
+}
+
+#[test]
+fn the_routes_carry_tool_calls() {
+    let mut routes = all_routes();
+    let caller = LanguageModel::new(Box::new(Caller), None);
+    routes.models.insert("caller".into(), Arc::new(caller));
+    let app = served(routes);
+    let body = |model: &str, more: Json| {
+        let mut body = obj!("model" => model, "messages" => user("hola"), "tools" => Json::Array(vec![tool("sum")]));
+        if let Json::Object(fields) = more {
+            fields.into_iter().for_each(|(key, value)| {
+                body.set(&key, value);
+            });
+        }
+        Some(body)
+    };
+    let call =
+        obj!("id" => "c0", "type" => "function", "function" => obj!("name" => "sum", "arguments" => "{\"a\":1}"));
+    let calls = Json::Array(vec![call.clone()]);
+    let (status, reply) = app.json("POST", "/v1/chat/completions", body("caller", Json::object()));
+    assert_eq!(status, 200);
+    let choice = &reply.get("choices").and_then(Json::as_array).unwrap()[0];
+    assert_eq!(choice.get("finish_reason"), Some(&Json::from("tool_calls")));
+    assert_eq!(
+        choice.get("message"),
+        Some(&obj!("role" => "assistant", "content" => Json::Null, "tool_calls" => calls.clone()))
+    );
+    let (_, _, data) = app.call("POST", "/v1/chat/completions", body("caller", obj!("stream" => true)));
+    let text = String::from_utf8(data).unwrap();
+    let choices: Vec<Json> = text
+        .split("\n\n")
+        .filter_map(|event| Json::parse(event.strip_prefix("data: ")?).ok())
+        .map(|chunk| chunk.get("choices").and_then(Json::as_array).unwrap()[0].clone())
+        .collect();
+    assert_eq!(choices.len(), 3, "{text}");
+    assert_eq!(choices[0].get("delta"), Some(&obj!("content" => "Voy.")));
+    let part = &choices[1]
+        .get("delta")
+        .and_then(|d| d.get("tool_calls"))
+        .and_then(Json::as_array)
+        .unwrap()[0];
+    assert_eq!(part.get("index"), Some(&Json::from(0)));
+    assert_eq!(part.get("function"), call.get("function"));
+    assert_eq!(choices[2].get("finish_reason"), Some(&Json::from("tool_calls")));
+    // La ruta propia.
+    let (_, reply) = app.json("POST", "/api/llm/chat", body("caller", Json::object()));
+    assert_eq!(reply.get("tool_calls"), Some(&calls));
+    let (_, _, data) = app.call("POST", "/api/llm/chat", body("caller", obj!("stream" => true)));
+    let text = String::from_utf8(data).unwrap();
+    assert_eq!(
+        Json::parse(text.lines().last().unwrap()).unwrap(),
+        obj!("tool_calls" => calls)
+    );
+    // Quien no sabe llamar lo dice, salvo que se le pida que no llame.
+    for (more, expected) in [
+        (Json::object(), Some("the echo backend does not support tools")),
+        (
+            obj!("tool_choice" => "required"),
+            Some("tool_choice must be 'auto' or 'none'"),
+        ),
+        (obj!("tools" => 3), Some("tools must be a list, not 'int'")),
+        (obj!("tool_choice" => "none"), None),
+    ] {
+        let (status, reply) = app.json("POST", "/v1/chat/completions", body("eco", more));
+        let error = reply.get("error").and_then(|e| e.get("message")).and_then(Json::as_str);
+        assert_eq!((status, error), (if expected.is_some() { 400 } else { 200 }, expected));
+    }
 }
 
 #[test]

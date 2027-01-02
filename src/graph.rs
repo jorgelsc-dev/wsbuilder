@@ -59,6 +59,7 @@ use crate::json::Json;
 use crate::ndjson_model::{ModelReader, ModelTensor};
 use crate::pyrandom::PyRandom;
 use crate::spm::SentencePieceTokenizer;
+use crate::tools::{self, ToolCallParser, SEED_CALL, SEED_CALL_END, SEED_THINK, SEED_THINK_END, TOOL_TEMPLATES};
 use crate::unicode::py_repr;
 use crate::weights::TensorArray;
 
@@ -137,6 +138,15 @@ pub const MOE_EXPERT_KEYS: &[&str] = &["gate", "up", "down"];
 pub const DEEPSEEK_USER: &str = "<\u{ff5c}User\u{ff5c}>";
 pub const DEEPSEEK_ASSISTANT: &str = "<\u{ff5c}Assistant\u{ff5c}>";
 pub const DEEPSEEK_EOS: &str = "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>";
+/// El mensaje de sistema de Seed-OSS cuando hay herramientas y nadie da otro.
+const SEED_TOOLS_SYSTEM: &str = "You are Doubao, a helpful AI assistant. You may call one or more functions to \
+     assist with the user query.";
+/// Cómo se le explica a Seed-OSS que escriba las llamadas.
+const SEED_TOOLS_FORMAT: &str = "工具调用请遵循如下格式:\n";
+const SEED_TOOLS_EXAMPLE: &str = "\n<function=example_function_name>\n\
+     <parameter=example_parameter_1>value_1</parameter>\n\
+     <parameter=example_parameter_2>This is the value for the second parameter\nthat can span\nmultiple \
+     lines</parameter>\n</function>\n";
 /// Lo que la plantilla de Seed-OSS le dice al modelo para que no razone.
 const SEED_NO_THINKING: &str = "You are an intelligent assistant that can answer questions in one step without the \
      need for reasoning and thinking, that is, your thinking budget is 0. Next, please skip the thinking process and \
@@ -2536,8 +2546,38 @@ fn template_end_tokens(template: &str) -> &'static [&'static str] {
     }
 }
 
-/// `(role, content)` de unos mensajes: un texto es un mensaje de usuario.
+/// Un mensaje de un chat.
+struct ChatTurn {
+    role: String,
+    content: String,
+    /// Las llamadas a herramientas de un mensaje del asistente.
+    calls: Vec<Json>,
+    /// El razonamiento de ese mensaje, si viene aparte (`reasoning_content`).
+    reasoning: String,
+}
+
+impl ChatTurn {
+    fn system(content: &str) -> ChatTurn {
+        ChatTurn {
+            role: "system".to_string(),
+            content: content.to_string(),
+            calls: Vec::new(),
+            reasoning: String::new(),
+        }
+    }
+}
+
+/// `(role, content)` de unos mensajes, para las plantillas sin herramientas.
 fn chat_messages(messages: &Json, system: Option<&str>) -> GraphResult<Vec<(String, String)>> {
+    let turns = chat_turns(messages, system, &["system", "user", "assistant"])?;
+    if turns.iter().any(|turn| !turn.calls.is_empty()) {
+        return value_err("this chat template does not support tool calls");
+    }
+    Ok(turns.into_iter().map(|turn| (turn.role, turn.content)).collect())
+}
+
+/// Los mensajes de un chat, con papeles de `roles`: un texto es un mensaje de usuario.
+fn chat_turns(messages: &Json, system: Option<&str>, roles: &[&str]) -> GraphResult<Vec<ChatTurn>> {
     let single;
     let list = match messages {
         Json::Str(text) => {
@@ -2547,10 +2587,7 @@ fn chat_messages(messages: &Json, system: Option<&str>) -> GraphResult<Vec<(Stri
         Json::Array(items) => &items[..],
         _ => return Err(GraphError::Type("messages must be a sequence of mappings".into())),
     };
-    let mut items = Vec::new();
-    if let Some(system) = system {
-        items.push(("system".to_string(), system.to_string()));
-    }
+    let mut items: Vec<ChatTurn> = system.map(ChatTurn::system).into_iter().collect();
     for message in list {
         if !matches!(message, Json::Object(_)) {
             return Err(GraphError::Type(
@@ -2558,12 +2595,14 @@ fn chat_messages(messages: &Json, system: Option<&str>) -> GraphResult<Vec<(Stri
             ));
         }
         let role = match message.get("role") {
-            Some(Json::Str(role)) if ["system", "user", "assistant"].contains(&role.as_str()) => role.clone(),
+            Some(Json::Str(role)) if roles.contains(&role.as_str()) => role.clone(),
             other => {
+                let (last, first) = roles.split_last().unwrap_or((&"", &[]));
                 return value_err(format!(
-                    "unsupported chat role {}; use system, user or assistant",
-                    other.map_or("None".to_string(), Json::py_repr)
-                ))
+                    "unsupported chat role {}; use {} or {last}",
+                    other.map_or("None".to_string(), Json::py_repr),
+                    first.join(", ")
+                ));
             }
         };
         let content = match message.get("content") {
@@ -2571,7 +2610,20 @@ fn chat_messages(messages: &Json, system: Option<&str>) -> GraphResult<Vec<(Stri
             Some(Json::Str(text)) => text.clone(),
             Some(_) => return Err(GraphError::Type("content must be a string".into())),
         };
-        items.push((role, content));
+        let calls = match message.get("tool_calls") {
+            Some(Json::Array(calls)) if role == "assistant" => calls.clone(),
+            _ => Vec::new(),
+        };
+        let reasoning = match message.get("reasoning_content") {
+            Some(Json::Str(text)) if role == "assistant" => text.clone(),
+            _ => String::new(),
+        };
+        items.push(ChatTurn {
+            role,
+            content,
+            calls,
+            reasoning,
+        });
     }
     Ok(items)
 }
@@ -2794,44 +2846,79 @@ fn encode_deepseek(
 }
 
 /// La plantilla de Seed-OSS. Como ella, recorta las respuestas anteriores y deja sin
-/// cerrar las vacías; el razonamiento de esas respuestas no se repite.
-fn encode_seed(
-    tokenizer: &GraphTokenizer,
-    messages: &Json,
-    system: Option<&str>,
-    enable_thinking: bool,
-) -> GraphResult<Vec<u32>> {
+/// cerrar las vacías; el razonamiento de esas respuestas solo se repite si viene aparte.
+fn encode_seed(tokenizer: &GraphTokenizer, messages: &Json, chat: &GraphChatOptions) -> GraphResult<Vec<u32>> {
     let start = control_id(tokenizer, "<seed:bos>")?;
     let end = control_id(tokenizer, "<seed:eos>")?;
-    let mut items = chat_messages(messages, system)?;
-    if !enable_thinking {
-        // Detrás del primer mensaje de sistema, si lo hay.
-        let first = usize::from(items.first().is_some_and(|(role, _)| role == "system"));
-        items.insert(first, ("system".to_string(), SEED_NO_THINKING.to_string()));
-    }
+    // Las marcas de una llamada solo van como tokens cuando la llamada es de verdad.
+    let call = |body: String| -> GraphResult<[Seg; 3]> {
+        Ok([
+            Seg::Id(added_id(tokenizer, SEED_CALL)?),
+            text(body),
+            Seg::Id(added_id(tokenizer, SEED_CALL_END)?),
+        ])
+    };
+    let roles = ["system", "user", "assistant", "tool"];
+    let mut turns = chat_turns(messages, chat.system.as_deref(), &roles)?;
     let mut segments = Vec::new();
-    for (role, content) in &items {
+    if !chat.tools.is_empty() {
+        let system = match turns.first().is_some_and(|turn| turn.role == "system") {
+            true => turns.remove(0).content,
+            false => SEED_TOOLS_SYSTEM.to_string(),
+        };
+        let tools = tools::seed_tools(&chat.tools);
+        segments.extend([
+            Seg::Id(start),
+            text(format!("system\n{system}{tools}\n{SEED_TOOLS_FORMAT}")),
+        ]);
+        segments.extend(call(SEED_TOOLS_EXAMPLE.to_string())?);
+        segments.extend([text("\n"), Seg::Id(end)]);
+    }
+    if !chat.enable_thinking {
+        // Detrás del primer mensaje de sistema, si lo hay.
+        let first = usize::from(chat.tools.is_empty() && turns.first().is_some_and(|turn| turn.role == "system"));
+        turns.insert(first, ChatTurn::system(SEED_NO_THINKING));
+    }
+    for turn in &turns {
         segments.push(Seg::Id(start));
-        if role != "assistant" {
-            segments.extend([text(format!("{role}\n{content}")), Seg::Id(end)]);
+        if turn.role != "assistant" {
+            segments.extend([text(format!("{}\n{}", turn.role, turn.content)), Seg::Id(end)]);
             continue;
         }
-        let answer = content.rsplit("</seed:think>").next().unwrap_or(content);
-        match py_strip(answer) {
-            "" => segments.push(text("assistant")),
-            answer => segments.extend([text(format!("assistant\n{answer}")), Seg::Id(end)]),
+        segments.push(text("assistant"));
+        let reasoning = py_strip(&turn.reasoning);
+        if !reasoning.is_empty() {
+            segments.extend([
+                text("\n"),
+                Seg::Id(added_id(tokenizer, SEED_THINK)?),
+                text(reasoning),
+                Seg::Id(added_id(tokenizer, SEED_THINK_END)?),
+            ]);
+        }
+        let answer = turn.content.rsplit(SEED_THINK_END).next().unwrap_or(&turn.content);
+        let answer = py_strip(answer);
+        if !answer.is_empty() {
+            let tail = if turn.calls.is_empty() { "" } else { "\n" };
+            segments.push(text(format!("\n{answer}{tail}")));
+        }
+        for item in &turn.calls {
+            segments.push(text("\n"));
+            segments.extend(call(tools::seed_call(item).map_err(GraphError::Value)?)?);
+        }
+        if !answer.is_empty() || !turn.calls.is_empty() {
+            segments.push(Seg::Id(end));
         }
     }
     segments.extend([Seg::Id(start), text("assistant\n")]);
-    if !enable_thinking {
+    if !chat.enable_thinking {
         // El modelo escribe siempre esto: ya escrito, solo queda la respuesta.
         segments.extend([
-            Seg::Id(added_id(tokenizer, "<seed:think>")?),
+            Seg::Id(added_id(tokenizer, SEED_THINK)?),
             Seg::Id(added_id(tokenizer, "<seed:cot_budget_reflect>")?),
             text("The current thinking budget is 0, so I will directly start answering the question."),
             Seg::Id(added_id(tokenizer, "</seed:cot_budget_reflect>")?),
             text("\n"),
-            Seg::Id(added_id(tokenizer, "</seed:think>")?),
+            Seg::Id(added_id(tokenizer, SEED_THINK_END)?),
         ]);
     }
     encode_template(tokenizer, segments)
@@ -3574,10 +3661,28 @@ impl GraphModel {
     /// `{"role", "content"}`) con la plantilla de chat; el texto de los
     /// mensajes nunca da tokens de control.
     pub fn encode_chat(&self, messages: &Json, enable_thinking: bool, system: Option<&str>) -> GraphResult<Vec<u32>> {
+        let chat = GraphChatOptions {
+            enable_thinking,
+            system: system.map(str::to_string),
+            ..GraphChatOptions::default()
+        };
+        self.encode_chat_with(messages, &chat)
+    }
+
+    /// Como [`encode_chat`](Self::encode_chat), con todas las opciones. Con las plantillas
+    /// de [`TOOL_TEMPLATES`], los mensajes pueden llevar `tool_calls` y ser de rol `tool`.
+    pub fn encode_chat_with(&self, messages: &Json, chat: &GraphChatOptions) -> GraphResult<Vec<u32>> {
+        let (enable_thinking, system) = (chat.enable_thinking, chat.system.as_deref());
         let tokenizer = self.need_tokenizer()?;
         let Some(template) = self.chat_template.as_deref() else {
             return value_err(format!("{} has no chat template; use generate()", py_repr(&self.name)));
         };
+        if !chat.tools.is_empty() {
+            if !TOOL_TEMPLATES.contains(&template) {
+                return value_err(format!("the {template} chat template does not support tools"));
+            }
+            tools::check_tools(&chat.tools).map_err(GraphError::Value)?;
+        }
         let bos = if self.add_bos_token { self.bos_token_id } else { None };
         let mut ids = match template {
             "qwen3" => {
@@ -3599,7 +3704,7 @@ impl GraphModel {
             "chatml" => encode_chatml(tokenizer, messages, system)?,
             "phi3" => encode_phi3(tokenizer, messages, system)?,
             "deepseek" => encode_deepseek(tokenizer, messages, system, enable_thinking)?,
-            "seed-oss" => return encode_seed(tokenizer, messages, system, enable_thinking),
+            "seed-oss" => return encode_seed(tokenizer, messages, chat),
             t if MISTRAL_TEMPLATES.contains(&t) => encode_mistral(tokenizer, messages, system, t)?,
             "gemma" => return encode_gemma(tokenizer, messages, system, bos),
             _ => return encode_llama3(tokenizer, messages, system, self.bos_token_id),
@@ -3666,6 +3771,9 @@ impl GraphModel {
     }
 
     /// La respuesta del asistente a `messages`, trozo a trozo.
+    ///
+    /// Con herramientas, las llamadas van en el texto como las escribe el modelo:
+    /// [`ToolCallParser`] las separa.
     pub fn stream_chat<'c>(
         &self,
         messages: &Json,
@@ -3673,11 +3781,11 @@ impl GraphModel {
         cache: Option<&'c mut GraphCache>,
         options: &GenerateOptions,
     ) -> GraphResult<GraphStream<'c, &Self>> {
-        let ids = self.encode_chat(messages, chat.enable_thinking, chat.system.as_deref())?;
+        let ids = self.encode_chat_with(messages, chat)?;
         GraphModel::stream_ids(self, ids, cache, options)
     }
 
-    /// La respuesta del asistente a `messages`.
+    /// La respuesta del asistente a `messages` (ver [`stream_chat`](Self::stream_chat)).
     pub fn chat(
         &self,
         messages: &Json,
@@ -3713,11 +3821,15 @@ impl Drop for GraphModel {
     }
 }
 
-/// Opciones de chat: `enable_thinking` (por defecto `true`) y un prompt de sistema.
+/// Opciones de chat: `enable_thinking` (por defecto `true`), un prompt de sistema y las
+/// herramientas que puede pedir el modelo.
 #[derive(Clone, Debug)]
 pub struct GraphChatOptions {
     pub enable_thinking: bool,
     pub system: Option<String>,
+    /// En el formato de OpenAI (ver [`crate::tools`]); solo con las plantillas de
+    /// [`TOOL_TEMPLATES`].
+    pub tools: Vec<Json>,
 }
 
 impl Default for GraphChatOptions {
@@ -3725,6 +3837,7 @@ impl Default for GraphChatOptions {
         GraphChatOptions {
             enable_thinking: true,
             system: None,
+            tools: Vec::new(),
         }
     }
 }
@@ -4265,6 +4378,27 @@ impl GraphBackend {
     ) -> GraphResult<GraphStream<'static, Arc<GraphModel>>> {
         let ids = self.chat_ids(messages, enable_thinking, system)?;
         GraphModel::stream_ids(self.model.clone(), ids, None, &self.options(options))
+    }
+
+    /// Lo que escribe el modelo cuando puede llamar a `tools`, y quien separa las llamadas.
+    pub(crate) fn chat_tools(
+        &self,
+        messages: &Json,
+        tools: &[Json],
+        options: &GenerateOptions,
+    ) -> GraphResult<(GraphStream<'static, Arc<GraphModel>>, ToolCallParser)> {
+        let chat = GraphChatOptions {
+            enable_thinking: self.enable_thinking,
+            system: None,
+            tools: tools.to_vec(),
+        };
+        let ids = self.model.encode_chat_with(messages, &chat)?;
+        let template = self.model.chat_template.as_deref().unwrap_or("");
+        let Some(parser) = ToolCallParser::new(template, tools) else {
+            return value_err(format!("the {template} chat template does not support tools"));
+        };
+        let stream = GraphModel::stream_ids(self.model.clone(), ids, None, &self.options(options))?;
+        Ok((stream, parser))
     }
 
     /// Cierra el modelo.

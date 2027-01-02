@@ -66,6 +66,7 @@
 //! | [`graph`] | motor de grafos `model.json`: fusiones, cache KV, plantillas de chat, `GraphModel`, `GraphBackend` |
 //! | [`graph_convert`], [`models`] | GGUF a grafo, GGUF directo por `mmap`, importar y guardar modelos |
 //! | [`llm`] | `ModelStore`, descargas HTTPS, `LanguageModel`, backend OpenAI, rutas HTTP y `/v1/chat/completions` |
+//! | [`tools`] | llamadas a herramientas de los modelos de chat |
 //! | [`pyrandom`], [`unicode`], [`blake2`] | generador MT19937, normalizacion Unicode, BLAKE2b |
 
 pub mod accel;
@@ -129,6 +130,7 @@ pub mod tasks;
 pub mod timeutil;
 pub mod tls;
 pub mod tokens;
+pub mod tools;
 pub mod unicode;
 mod unicode_tables;
 pub mod weights;
