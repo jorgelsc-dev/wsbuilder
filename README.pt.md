@@ -575,6 +575,22 @@ let bot = repositorio.load(&registro.id, &LoadOptions::default())?;
 install_llm(&mut app, Some(repositorio.into()), LlmRoutes::default())?;  // /api/llm/* e /v1/chat/completions
 ```
 
+Um modelo Seed-OSS, ou qualquer servidor OpenAI, pode pedir que se chame uma ferramenta:
+
+```rust,ignore
+let ferramentas = [Json::parse(r#"{"type": "function", "function": {"name": "tempo",
+    "description": "O tempo de hoje em uma cidade.", "parameters": {"type": "object",
+    "properties": {"cidade": {"type": "string"}}, "required": ["cidade"]}}}"#)?];
+let mut mensagens = vec![obj!("role" => "user", "content" => "Como está o tempo em Havana?")];
+let resposta = bot.chat_tools(&Json::Array(mensagens.clone()), &ferramentas, &opcoes)?;
+mensagens.push(resposta.message());
+for chamada in &resposta.tool_calls {  // name, arguments (Json), id
+    let resultado = executar(&chamada.name, &chamada.arguments);  // seu código: confira os argumentos
+    mensagens.push(obj!("role" => "tool", "tool_call_id" => chamada.id.as_str(), "content" => resultado));
+}
+let resposta = bot.chat_tools(&Json::Array(mensagens), &ferramentas, &opcoes)?;
+```
+
 - **Motor de grafos** (`graph.rs`): o `model.json` do wsbuilder é compilado para
   uma lista de operações (RMSNorm/LayerNorm, lineares fundidas, RoPE
   normal/NeoX/YaRN/Llama 3, atenção GQA com janela deslizante e
@@ -613,6 +629,12 @@ install_llm(&mut app, Some(repositorio.into()), LlmRoutes::default())?;  // /api
   AVX-512) o código sai até 1,7 vezes mais rápido e a prosa, entre 1,1 e 1,2; com 4B, o
   código entre 1,2 e 1,4 e a prosa quase igual. Ocupa também a memória do pequeno. `examples/llm_bench.rs` o mede no seu
   equipamento.
+- **Ferramentas** (`tools.rs`, `llm.rs`): `LanguageModel::chat_tools` e
+  `stream_chat_tools` dão ao modelo funções descritas como na API da OpenAI e
+  devolvem à parte as chamadas que ele pede, com os argumentos do tipo que diz o seu
+  esquema. A biblioteca nunca executa nada. Com um GGUF, por enquanto só com Seed-OSS; os
+  outros modelos de chat respondem com um erro. As rotas `/v1/chat/completions` e
+  `/api/llm/chat` aceitam `tools`, com `tool_choice` `auto` ou `none`.
 - **GGUF** (`graph_convert.rs`): um `.gguf` é executado como está, mapeado
   em memória e pré-carregado no cache de páginas, ou é convertido para o formato
   de grafo (F32/F16/BF16, quantizados byte a byte).
@@ -651,7 +673,7 @@ install_llm(&mut app, Some(repositorio.into()), LlmRoutes::default())?;  // /api
 | ORM SQLite | `orm.rs`, `sqlite.rs` | modelos com `model!`, `QuerySet`, transações aninhadas, réplicas `mode=ro` |
 | IA básica | `ia.rs`, `predicts.rs`, `ia_text.rs`, `ia_audio.rs`, `ndjson_model.rs`, `pyrandom.rs`, `unicode.rs`, `blake2.rs` | redes densas, estatística com incerteza, `Predictor`, características de texto e áudio, modelos NDJSON; resultados reproduzíveis bit a bit |
 | Tokenizadores e pesos | `bpe.rs`, `spm.rs`, `weights.rs`, `ia_lm.rs` | BPE (GPT-2/Qwen/Llama 3/Tekken/Seed) e SentencePiece, safetensors/GGUF por mmap, modelo de linguagem de bytes |
-| LLM | `llm.rs`, `graph.rs`, `accel.rs`, `graph_convert.rs`, `models.rs` | Qwen2/3 (+MoE), Llama, Mistral, Gemma 1-3, Phi-3, DeepSeek-R1, Mixtral, Seed-OSS; GGUF como está ou convertido; repositório, downloads, API compatível com a OpenAI |
+| LLM | `llm.rs`, `tools.rs`, `graph.rs`, `accel.rs`, `graph_convert.rs`, `models.rs` | Qwen2/3 (+MoE), Llama, Mistral, Gemma 1-3, Phi-3, DeepSeek-R1, Mixtral, Seed-OSS; GGUF como está ou convertido; repositório, downloads, API compatível com a OpenAI |
 
 ## Desenvolvimento
 

@@ -24,6 +24,7 @@ use std::fmt;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -38,6 +39,7 @@ use crate::ia_lm::{ByteLanguageModel, Completion, GenerateOptions, NativeBackend
 use crate::json::Json;
 use crate::ndjson_model::{is_model_file, ModelFormatError, ModelReader, ModelWriter};
 use crate::obj;
+use crate::tools::{check_tools, ChatPiece, ToolCall};
 use crate::unicode::py_repr;
 use crate::weights::{detect_weights_format, open_weights, WeightsError, WeightsReader};
 
@@ -1831,22 +1833,44 @@ fn native_loader(record: &ModelRecord, options: &LoadOptions) -> LlmResult<Langu
 // ------------------------------------------------------------ backends
 
 /// Texto, motivo de fin y uso de una respuesta.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChatResult {
     pub text: String,
     pub finish_reason: Option<String>,
     pub usage: Option<Json>,
+    /// Las herramientas que pide el modelo; si hay alguna, `finish_reason` es `tool_calls`.
+    pub tool_calls: Vec<ToolCall>,
 }
 
 impl ChatResult {
-    /// `{"text", "finish_reason", "usage"}`.
+    /// `{"text", "finish_reason", "usage"}` y, si hay llamadas, `tool_calls`.
     pub fn to_json(&self) -> Json {
-        obj!(
+        let mut out = obj!(
             "text" => self.text.as_str(),
             "finish_reason" => self.finish_reason.as_deref().map_or(Json::Null, Json::from),
             "usage" => self.usage.clone().unwrap_or(Json::Null),
-        )
+        );
+        if !self.tool_calls.is_empty() {
+            out.set("tool_calls", calls_json(&self.tool_calls));
+        }
+        out
     }
+
+    /// La respuesta como mensaje del asistente, para seguir la conversación.
+    pub fn message(&self) -> Json {
+        let mut out = obj!("role" => "assistant", "content" => self.text.as_str());
+        if !self.tool_calls.is_empty() {
+            if self.text.is_empty() {
+                out.set("content", Json::Null);
+            }
+            out.set("tool_calls", calls_json(&self.tool_calls));
+        }
+        out
+    }
+}
+
+fn calls_json(calls: &[ToolCall]) -> Json {
+    Json::Array(calls.iter().map(ToolCall::to_json).collect())
 }
 
 impl From<Completion> for ChatResult {
@@ -1856,12 +1880,16 @@ impl From<Completion> for ChatResult {
             text: completion.text,
             finish_reason: Some(completion.finish_reason.to_string()),
             usage,
+            tool_calls: Vec::new(),
         }
     }
 }
 
 /// Trozos de texto de una generación en streaming.
 pub type TextStream = Box<dyn Iterator<Item = LlmResult<String>> + Send>;
+
+/// Trozos de texto y llamadas a herramientas de una respuesta en streaming.
+pub type PieceStream = Box<dyn Iterator<Item = LlmResult<ChatPiece>> + Send>;
 
 /// Lo que ejecuta un [`LanguageModel`].
 pub trait LlmBackend: Send + Sync {
@@ -1879,6 +1907,21 @@ pub trait LlmBackend: Send + Sync {
     fn chat(&self, messages: &[Json], options: &GenerateOptions) -> LlmResult<ChatResult>;
     /// Responde a `messages` trozo a trozo.
     fn chat_stream(&self, messages: &[Json], options: &GenerateOptions) -> LlmResult<TextStream>;
+    /// Responde a `messages`; el modelo puede pedir que se llame a una de `tools`.
+    ///
+    /// Un backend que no lo implementa da un error.
+    fn chat_tools(&self, _messages: &[Json], _tools: &[Json], _options: &GenerateOptions) -> LlmResult<ChatResult> {
+        value(format!("the {} backend does not support tools", self.name()))
+    }
+    /// Como [`chat_tools`](Self::chat_tools), trozo a trozo. Cada llamada sale entera.
+    fn chat_tools_stream(
+        &self,
+        _messages: &[Json],
+        _tools: &[Json],
+        _options: &GenerateOptions,
+    ) -> LlmResult<PieceStream> {
+        value(format!("the {} backend does not support tools", self.name()))
+    }
     /// Libera el modelo.
     fn close(&self) {}
 }
@@ -1971,6 +2014,56 @@ impl LlmBackend for GraphBackend {
         let messages = Json::Array(messages.to_vec());
         let stream = GraphBackend::chat_stream(self, &messages, None, None, options)?;
         Ok(Box::new(stream.map(|piece| piece.map_err(LlmError::from))))
+    }
+
+    fn chat_tools(&self, messages: &[Json], tools: &[Json], options: &GenerateOptions) -> LlmResult<ChatResult> {
+        let messages = Json::Array(messages.to_vec());
+        let (mut stream, mut parser) = GraphBackend::chat_tools(self, &messages, tools, options)?;
+        let mut result = ChatResult::default();
+        let mut pieces = parser.push(&stream.text()?);
+        pieces.extend(parser.finish());
+        for piece in pieces {
+            match piece {
+                ChatPiece::Text(text) => result.text.push_str(&text),
+                ChatPiece::ToolCall(call) => result.tool_calls.push(call),
+            }
+        }
+        let called = !result.tool_calls.is_empty() && stream.finish_reason == "stop";
+        result.finish_reason = Some(if called { "tool_calls" } else { stream.finish_reason }.to_string());
+        result.usage = Some(obj!(
+            "prompt_tokens" => stream.prompt_tokens,
+            "completion_tokens" => stream.completion_tokens,
+            "total_tokens" => stream.prompt_tokens + stream.completion_tokens,
+        ));
+        Ok(result)
+    }
+
+    fn chat_tools_stream(
+        &self,
+        messages: &[Json],
+        tools: &[Json],
+        options: &GenerateOptions,
+    ) -> LlmResult<PieceStream> {
+        let messages = Json::Array(messages.to_vec());
+        let (mut stream, mut parser) = GraphBackend::chat_tools(self, &messages, tools, options)?;
+        let mut done = false;
+        let pieces = std::iter::from_fn(move || {
+            if done {
+                return None;
+            }
+            Some(match stream.next() {
+                Some(Ok(text)) => parser.push(&text).into_iter().map(Ok).collect(),
+                Some(Err(error)) => {
+                    done = true;
+                    vec![Err(LlmError::from(error))]
+                }
+                None => {
+                    done = true;
+                    parser.finish().into_iter().map(Ok).collect::<Vec<_>>()
+                }
+            })
+        });
+        Ok(Box::new(pieces.flatten()))
     }
 
     fn close(&self) {
@@ -2081,14 +2174,37 @@ impl OpenAICompatibleBackend {
             .ok_or_else(|| LlmError::Runtime(format!("{}: the response has no choices", self.base_url)))
     }
 
-    fn events(&self, path: &str, body: &Json, chat: bool) -> LlmResult<TextStream> {
+    fn events(&self, path: &str, body: &Json) -> LlmResult<SseChoices> {
         let response = self.post(path, body, true)?;
-        Ok(Box::new(SseText {
+        Ok(SseChoices {
             body: response.body,
             buffer: Vec::new(),
-            chat,
             done: false,
-        }))
+        })
+    }
+
+    fn tools_body(&self, messages: &[Json], tools: &[Json], options: &GenerateOptions) -> Json {
+        let mut body = self.body("messages", Json::Array(messages.to_vec()), options);
+        body.set("tools", Json::Array(tools.to_vec()));
+        body
+    }
+
+    /// La respuesta de un chat.
+    fn reply(&self, body: &Json) -> LlmResult<ChatResult> {
+        let result = self.json_post("/chat/completions", body)?;
+        let choice = self.first_choice(&result)?;
+        let message = choice.get("message");
+        let calls = message.and_then(|m| m.get("tool_calls")).and_then(Json::as_array);
+        Ok(ChatResult {
+            text: message
+                .and_then(|m| m.get("content"))
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            finish_reason: choice.get("finish_reason").and_then(Json::as_str).map(str::to_string),
+            usage: result.get("usage").cloned().filter(|u| !u.is_null()),
+            tool_calls: calls.into_iter().flatten().filter_map(ToolCall::from_json).collect(),
+        })
     }
 
     fn body(&self, key: &str, value: Json, options: &GenerateOptions) -> Json {
@@ -2099,15 +2215,45 @@ impl OpenAICompatibleBackend {
     }
 }
 
-/// Los trozos de texto de un flujo SSE de OpenAI.
-struct SseText {
+/// El texto de un trozo, si lo hay.
+fn piece_text(piece: Option<&Json>) -> Option<String> {
+    piece
+        .and_then(Json::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+/// Añade a `calls` los trozos de llamada de un `delta`: cada una llega repartida, con su `index`.
+fn merge_calls(calls: &mut Vec<(i64, [String; 3])>, delta: &Json) {
+    for part in delta.get("tool_calls").and_then(Json::as_array).into_iter().flatten() {
+        let index = match part.get("index") {
+            Some(Json::Int(index)) => *index,
+            _ => calls.len() as i64,
+        };
+        let at = calls.iter().position(|(i, _)| *i == index).unwrap_or_else(|| {
+            calls.push((index, Default::default()));
+            calls.len() - 1
+        });
+        let function = part.get("function");
+        let fields = [
+            part.get("id"),
+            function.and_then(|f| f.get("name")),
+            function.and_then(|f| f.get("arguments")),
+        ];
+        for (out, field) in calls[at].1.iter_mut().zip(fields) {
+            out.push_str(field.and_then(Json::as_str).unwrap_or(""));
+        }
+    }
+}
+
+/// La primera respuesta de cada suceso de un flujo SSE de OpenAI.
+struct SseChoices {
     body: Box<dyn Iterator<Item = Vec<u8>> + Send>,
     buffer: Vec<u8>,
-    chat: bool,
     done: bool,
 }
 
-impl SseText {
+impl SseChoices {
     fn line(&mut self) -> Option<Vec<u8>> {
         loop {
             if let Some(i) = self.buffer.iter().position(|&b| b == b'\n') {
@@ -2123,10 +2269,10 @@ impl SseText {
     }
 }
 
-impl Iterator for SseText {
-    type Item = LlmResult<String>;
+impl Iterator for SseChoices {
+    type Item = Json;
 
-    fn next(&mut self) -> Option<LlmResult<String>> {
+    fn next(&mut self) -> Option<Json> {
         while !self.done {
             let Some(raw) = self.line() else {
                 self.done = true;
@@ -2145,18 +2291,8 @@ impl Iterator for SseText {
             let Ok(event) = Json::parse(data) else {
                 continue;
             };
-            let Some(choice) = event.get("choices").and_then(Json::as_array).and_then(|c| c.first()) else {
-                continue;
-            };
-            let piece = if self.chat {
-                choice.get("delta").and_then(|d| d.get("content"))
-            } else {
-                choice.get("text")
-            };
-            if let Some(Json::Str(piece)) = piece {
-                if !piece.is_empty() {
-                    return Some(Ok(piece.clone()));
-                }
+            if let Some(choice) = event.get("choices").and_then(Json::as_array).and_then(|c| c.first()) {
+                return Some(choice.clone());
             }
         }
         None
@@ -2183,35 +2319,65 @@ impl LlmBackend for OpenAICompatibleBackend {
                 .to_string(),
             finish_reason: choice.get("finish_reason").and_then(Json::as_str).map(str::to_string),
             usage: result.get("usage").cloned().filter(|u| !u.is_null()),
+            tool_calls: Vec::new(),
         })
     }
 
     fn complete_stream(&self, prompt: &str, options: &GenerateOptions) -> LlmResult<TextStream> {
         let mut body = self.body("prompt", Json::from(prompt), options);
         body.set("stream", true);
-        self.events("/completions", &body, false)
+        let choices = self.events("/completions", &body)?;
+        Ok(Box::new(choices.filter_map(|c| piece_text(c.get("text")).map(Ok))))
     }
 
     fn chat(&self, messages: &[Json], options: &GenerateOptions) -> LlmResult<ChatResult> {
-        let body = self.body("messages", Json::Array(messages.to_vec()), options);
-        let result = self.json_post("/chat/completions", &body)?;
-        let choice = self.first_choice(&result)?;
-        Ok(ChatResult {
-            text: choice
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(Json::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            finish_reason: choice.get("finish_reason").and_then(Json::as_str).map(str::to_string),
-            usage: result.get("usage").cloned().filter(|u| !u.is_null()),
-        })
+        self.reply(&self.body("messages", Json::Array(messages.to_vec()), options))
     }
 
     fn chat_stream(&self, messages: &[Json], options: &GenerateOptions) -> LlmResult<TextStream> {
         let mut body = self.body("messages", Json::Array(messages.to_vec()), options);
         body.set("stream", true);
-        self.events("/chat/completions", &body, true)
+        let choices = self.events("/chat/completions", &body)?;
+        Ok(Box::new(choices.filter_map(|c| {
+            piece_text(c.get("delta").and_then(|d| d.get("content"))).map(Ok)
+        })))
+    }
+
+    fn chat_tools(&self, messages: &[Json], tools: &[Json], options: &GenerateOptions) -> LlmResult<ChatResult> {
+        self.reply(&self.tools_body(messages, tools, options))
+    }
+
+    fn chat_tools_stream(
+        &self,
+        messages: &[Json],
+        tools: &[Json],
+        options: &GenerateOptions,
+    ) -> LlmResult<PieceStream> {
+        let mut body = self.tools_body(messages, tools, options);
+        body.set("stream", true);
+        let mut choices = self.events("/chat/completions", &body)?;
+        let mut parts = Vec::new();
+        let mut calls = None;
+        Ok(Box::new(std::iter::from_fn(move || loop {
+            if let Some(calls) = &mut calls {
+                let calls: &mut std::vec::IntoIter<ToolCall> = calls;
+                return calls.next().map(|call| Ok(ChatPiece::ToolCall(call)));
+            }
+            let Some(choice) = choices.next() else {
+                let whole = std::mem::take(&mut parts).into_iter().filter_map(|(_, part)| {
+                    let [id, name, arguments]: [String; 3] = part;
+                    let function = obj!("name" => name, "arguments" => arguments);
+                    ToolCall::from_json(&obj!("id" => id, "function" => function))
+                });
+                calls = Some(whole.collect::<Vec<_>>().into_iter());
+                continue;
+            };
+            let Some(delta) = choice.get("delta") else { continue };
+            merge_calls(&mut parts, delta);
+            if let Some(text) = piece_text(delta.get("content")) {
+                return Some(Ok(ChatPiece::Text(text)));
+            }
+        })))
     }
 }
 
@@ -2219,7 +2385,8 @@ impl LlmBackend for OpenAICompatibleBackend {
 ///
 /// `generate(prompt)` y `chat(messages)` devuelven el texto;
 /// `stream_generate` y `stream_chat` lo dan trozo a trozo;
-/// `chat_completion` devuelve texto, motivo de fin y uso.
+/// `chat_completion` devuelve texto, motivo de fin y uso. Con `chat_tools` y
+/// `stream_chat_tools` el modelo puede pedir que se llame a una herramienta (ver [`crate::tools`]).
 pub struct LanguageModel {
     pub backend: Box<dyn LlmBackend>,
     pub name: String,
@@ -2289,7 +2456,9 @@ impl LanguageModel {
         LanguageModel::new(Box::new(backend), Some(&name))
     }
 
-    /// `messages` como `[{role, content}]`: un texto es un mensaje de usuario.
+    /// `messages` como `[{role, content}]`: un texto es un mensaje de usuario. Se conserva
+    /// también lo que va con las herramientas: `tool_calls`, `tool_call_id`, `name` y
+    /// `reasoning_content`.
     pub fn messages(messages: &Json) -> LlmResult<Vec<Json>> {
         if let Json::Str(text) = messages {
             return Ok(vec![obj!("role" => "user", "content" => text.as_str())]);
@@ -2312,8 +2481,22 @@ impl LanguageModel {
             if !matches!(role.as_str(), "system" | "user" | "assistant" | "tool") {
                 return value(format!("unknown message role {}", py_repr(&role)));
             }
-            let content = py_str(message.get("content").unwrap_or(&Json::from("")));
-            out.push(obj!("role" => role, "content" => content));
+            let calls = message.get("tool_calls").filter(|calls| calls.truthy());
+            let content = match message.get("content") {
+                // Solo llama.
+                None | Some(Json::Null) if calls.is_some() => Json::Null,
+                content => py_str(content.unwrap_or(&Json::from(""))).into(),
+            };
+            let mut kept = obj!("role" => role, "content" => content);
+            for key in ["name", "tool_call_id", "reasoning_content"] {
+                if let Some(text @ Json::Str(_)) = message.get(key) {
+                    kept.set(key, text.clone());
+                }
+            }
+            if let Some(calls) = calls {
+                kept.set("tool_calls", calls.clone());
+            }
+            out.push(kept);
         }
         Ok(out)
     }
@@ -2346,6 +2529,33 @@ impl LanguageModel {
     /// La respuesta a `messages`, trozo a trozo.
     pub fn stream_chat(&self, messages: &Json, options: &GenerateOptions) -> LlmResult<TextStream> {
         self.backend.chat_stream(&LanguageModel::messages(messages)?, options)
+    }
+
+    /// La respuesta a `messages`, en la que el modelo puede pedir que se llame a una de
+    /// `tools`. Sin herramientas es [`chat_completion`](Self::chat_completion).
+    pub fn chat_tools(&self, messages: &Json, tools: &[Json], options: &GenerateOptions) -> LlmResult<ChatResult> {
+        if tools.is_empty() {
+            return self.chat_completion(messages, options);
+        }
+        check_tools(tools).map_err(LlmError::Value)?;
+        self.backend
+            .chat_tools(&LanguageModel::messages(messages)?, tools, options)
+    }
+
+    /// Como [`chat_tools`](Self::chat_tools), trozo a trozo.
+    pub fn stream_chat_tools(
+        &self,
+        messages: &Json,
+        tools: &[Json],
+        options: &GenerateOptions,
+    ) -> LlmResult<PieceStream> {
+        if tools.is_empty() {
+            let pieces = self.stream_chat(messages, options)?;
+            return Ok(Box::new(pieces.map(|piece| piece.map(ChatPiece::Text))));
+        }
+        check_tools(tools).map_err(LlmError::Value)?;
+        self.backend
+            .chat_tools_stream(&LanguageModel::messages(messages)?, tools, options)
     }
 
     /// Libera el backend.
@@ -2615,6 +2825,22 @@ fn payload_options(payload: &Json) -> LlmResult<GenerateOptions> {
     Ok(options)
 }
 
+/// Las herramientas de un cuerpo. `tool_choice` puede ser `auto` o `none`: no hay forma de
+/// obligar al modelo a llamar a una.
+fn payload_tools(payload: &Json) -> LlmResult<Vec<Json>> {
+    let tools = match payload.get("tools") {
+        None | Some(Json::Null) => Vec::new(),
+        Some(Json::Array(tools)) => tools.clone(),
+        Some(other) => return value(format!("tools must be a list, not {}", py_type(other))),
+    };
+    match payload.get("tool_choice") {
+        None | Some(Json::Null) => Ok(tools),
+        Some(Json::Str(choice)) if choice == "auto" => Ok(tools),
+        Some(Json::Str(choice)) if choice == "none" => Ok(Vec::new()),
+        _ => value("tool_choice must be 'auto' or 'none'"),
+    }
+}
+
 struct Shared {
     store: Arc<ModelStore>,
     extra: HashMap<String, Arc<LanguageModel>>,
@@ -2658,10 +2884,14 @@ fn failure(error: LlmError) -> Response {
     }
 }
 
-fn ndjson_stream(pieces: TextStream) -> Response {
-    let lines = pieces
-        .map_while(Result::ok)
-        .map(|piece| format!("{}\n", obj!("content" => piece).py_dumps(false)).into_bytes());
+fn ndjson_stream(pieces: impl Iterator<Item = LlmResult<ChatPiece>> + Send + 'static) -> Response {
+    let lines = pieces.map_while(Result::ok).map(|piece| {
+        let line = match piece {
+            ChatPiece::Text(text) => obj!("content" => text),
+            ChatPiece::ToolCall(call) => obj!("tool_calls" => calls_json(&[call])),
+        };
+        format!("{}\n", line.py_dumps(false)).into_bytes()
+    });
     Response::stream(lines, "application/x-ndjson")
 }
 
@@ -2677,7 +2907,7 @@ fn merge(mut head: Json, tail: &Json) -> Json {
 /// Publica un [`ModelStore`] y sus modelos en `app`.
 ///
 /// Rutas bajo `prefix`: `GET models`, `GET model?id=`, `POST chat`
-/// (`{"model", "messages", "stream"}`; en streaming responde NDJSON),
+/// (`{"model", "messages", "tools", "stream"}`; en streaming responde NDJSON),
 /// `POST generate` y, si se permiten, `POST download`, `POST import`,
 /// `POST convert`, `POST delete`, `POST train` y `GET tasks?id=`. Con
 /// `openai_path` (`/v1`), `POST /v1/chat/completions` y `GET /v1/models`
@@ -2753,13 +2983,17 @@ pub fn install_llm(
                 .filter(|m| m.truthy())
                 .cloned()
                 .unwrap_or(Json::Array(Vec::new()));
+            let tools = match payload_tools(&payload) {
+                Ok(tools) => tools,
+                Err(error) => return failure(error),
+            };
             if payload.get("stream").is_some_and(Json::truthy) {
-                return match model.stream_chat(&messages, &options) {
+                return match model.stream_chat_tools(&messages, &tools, &options) {
                     Ok(pieces) => ndjson_stream(pieces),
                     Err(error) => failure(error),
                 };
             }
-            match model.chat_completion(&messages, &options) {
+            match model.chat_tools(&messages, &tools, &options) {
                 Ok(result) => Response::json(&merge(
                     obj!("model" => payload.get("model").cloned().unwrap_or(Json::Null)),
                     &result.to_json(),
@@ -2785,7 +3019,7 @@ pub fn install_llm(
             };
             if payload.get("stream").is_some_and(Json::truthy) {
                 return match model.stream_generate(&prompt, &options) {
-                    Ok(pieces) => ndjson_stream(pieces),
+                    Ok(pieces) => ndjson_stream(pieces.map(|piece| piece.map(ChatPiece::Text))),
                     Err(error) => failure(error),
                 };
             }
@@ -3042,11 +3276,15 @@ fn openai_chat(shared: &Shared, request: &Request) -> Response {
         .filter(|m| m.truthy())
         .cloned()
         .unwrap_or(Json::Array(Vec::new()));
+    let tools = match payload_tools(&payload) {
+        Ok(tools) => tools,
+        Err(error) => return failure(error),
+    };
     let created = crate::timeutil::now_unix().floor() as i64;
     let completion_id = format!("chatcmpl-{}", random_hex());
     let name = payload.get("model").cloned().unwrap_or(Json::Null);
     if payload.get("stream").is_some_and(Json::truthy) {
-        let pieces = match model.stream_chat(&messages, &options) {
+        let pieces = match model.stream_chat_tools(&messages, &tools, &options) {
             Ok(pieces) => pieces,
             Err(error) => return failure(error),
         };
@@ -3064,19 +3302,29 @@ fn openai_chat(shared: &Shared, request: &Request) -> Response {
             }
         };
         let last_chunk = chunk.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
         let events = pieces
             .map_while(Result::ok)
             .map(move |piece| {
-                let event = chunk(obj!("content" => piece), Json::Null);
+                let delta = match piece {
+                    ChatPiece::Text(text) => obj!("content" => text),
+                    ChatPiece::ToolCall(call) => {
+                        let index = obj!("index" => seen.fetch_add(1, Ordering::Relaxed));
+                        obj!("tool_calls" => Json::Array(vec![merge(index, &call.to_json())]))
+                    }
+                };
+                let event = chunk(delta, Json::Null);
                 format!("data: {}\n\n", event.py_dumps(false)).into_bytes()
             })
             .chain(std::iter::once_with(move || {
-                let last = last_chunk(Json::object(), Json::from("stop"));
+                let called = calls.load(Ordering::Relaxed) > 0;
+                let last = last_chunk(Json::object(), Json::from(if called { "tool_calls" } else { "stop" }));
                 format!("data: {}\n\ndata: [DONE]\n\n", last.py_dumps(true)).into_bytes()
             }));
         return Response::stream(events, "text/event-stream").header("Cache-Control", "no-cache");
     }
-    match model.chat_completion(&messages, &options) {
+    match model.chat_tools(&messages, &tools, &options) {
         Ok(result) => {
             let finish = result
                 .finish_reason
@@ -3090,7 +3338,7 @@ fn openai_chat(shared: &Shared, request: &Request) -> Response {
                 "model" => name,
                 "choices" => Json::Array(vec![obj!(
                     "index" => 0,
-                    "message" => obj!("role" => "assistant", "content" => result.text),
+                    "message" => result.message(),
                     "finish_reason" => finish,
                 )]),
                 "usage" => result.usage.unwrap_or(Json::Null),

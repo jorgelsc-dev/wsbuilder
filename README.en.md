@@ -572,6 +572,22 @@ let bot = store.load(&record.id, &LoadOptions::default())?;
 install_llm(&mut app, Some(store.into()), LlmRoutes::default())?;  // /api/llm/* and /v1/chat/completions
 ```
 
+A Seed-OSS model, or any OpenAI server, can ask for a tool to be called:
+
+```rust,ignore
+let tools = [Json::parse(r#"{"type": "function", "function": {"name": "weather",
+    "description": "Today's weather in a city.", "parameters": {"type": "object",
+    "properties": {"city": {"type": "string"}}, "required": ["city"]}}}"#)?];
+let mut messages = vec![obj!("role" => "user", "content" => "What is the weather like in Havana?")];
+let reply = bot.chat_tools(&Json::Array(messages.clone()), &tools, &options)?;
+messages.push(reply.message());
+for call in &reply.tool_calls {  // name, arguments (Json), id
+    let result = run(&call.name, &call.arguments);  // your code: check the arguments
+    messages.push(obj!("role" => "tool", "tool_call_id" => call.id.as_str(), "content" => result));
+}
+let reply = bot.chat_tools(&Json::Array(messages), &tools, &options)?;
+```
+
 - **Graph engine** (`graph.rs`): wsbuilder's `model.json` is compiled to a list
   of operations (RMSNorm/LayerNorm, fused linears, normal/NeoX/YaRN/Llama 3
   RoPE, GQA attention with sliding window and *softcapping*, SwiGLU/GeGLU, MoE
@@ -609,6 +625,12 @@ install_llm(&mut app, Some(store.into()), LlmRoutes::default())?;  // /api/llm/*
   0.6B (`Q4_K_M`, 4 cores with AVX-512) code comes out up to 1.7 times faster and prose
   1.1 to 1.2; with 4B, code 1.2 to 1.4 and prose about the same. It also takes the memory of the small one.
   `examples/llm_bench.rs` measures it on your machine.
+- **Tools** (`tools.rs`, `llm.rs`): `LanguageModel::chat_tools` and
+  `stream_chat_tools` give the model functions described as in the OpenAI API and
+  return the calls it asks for separately, with arguments of the type its schema
+  says. The library never runs anything. With a GGUF, only Seed-OSS for now; the other
+  templates answer with an error. The `/v1/chat/completions` and `/api/llm/chat`
+  routes accept `tools`, with `tool_choice` `auto` or `none`.
 - **GGUF** (`graph_convert.rs`): a `.gguf` runs as is, memory-mapped and
   preloaded into the page cache, or is converted to the graph format
   (F32/F16/BF16, quantized ones byte for byte).
@@ -647,7 +669,7 @@ install_llm(&mut app, Some(store.into()), LlmRoutes::default())?;  // /api/llm/*
 | SQLite ORM | `orm.rs`, `sqlite.rs` | models with `model!`, `QuerySet`, nested transactions, `mode=ro` replicas |
 | Basic AI | `ia.rs`, `predicts.rs`, `ia_text.rs`, `ia_audio.rs`, `ndjson_model.rs`, `pyrandom.rs`, `unicode.rs`, `blake2.rs` | dense networks, statistics with uncertainty, `Predictor`, text and audio features, NDJSON models; bit-for-bit reproducible results |
 | Tokenizers and weights | `bpe.rs`, `spm.rs`, `weights.rs`, `ia_lm.rs` | BPE (GPT-2/Qwen/Llama 3/Tekken/Seed) and SentencePiece, safetensors/GGUF through mmap, byte language model |
-| LLM | `llm.rs`, `graph.rs`, `accel.rs`, `graph_convert.rs`, `models.rs` | Qwen2/3 (+MoE), Llama, Mistral, Gemma 1-3, Phi-3, DeepSeek-R1, Mixtral, Seed-OSS; GGUF as is or converted; store, downloads, OpenAI-compatible API |
+| LLM | `llm.rs`, `tools.rs`, `graph.rs`, `accel.rs`, `graph_convert.rs`, `models.rs` | Qwen2/3 (+MoE), Llama, Mistral, Gemma 1-3, Phi-3, DeepSeek-R1, Mixtral, Seed-OSS; GGUF as is or converted; store, downloads, OpenAI-compatible API |
 
 ## Development
 

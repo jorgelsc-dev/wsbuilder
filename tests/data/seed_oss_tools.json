@@ -1,0 +1,752 @@
+[
+ {
+  "name": "una herramienta",
+  "thinking": true,
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "  El tiempo de una ciudad.\n",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "Nombre de la ciudad"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "wind": {
+        "type": "boolean",
+        "description": "Con viento"
+       },
+       "hours": {
+        "type": "array",
+        "items": {
+         "type": "integer"
+        },
+        "description": "Horas"
+       },
+       "extra": {
+        "type": "object"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "text": "<seed:bos>system\nYou are Doubao, a helpful AI assistant. You may call one or more functions to assist with the user query.\n\nFunction:\ndef get_weather(city: str,days: int,wind: bool,hours: list,extra: Any):\n    \"\"\"\n    El tiempo de una ciudad.\n\n    Args:\n    - city (str) [必填]: Nombre de la ciudad\n    - days (int) [选填]: \n    - wind (bool) [选填]: Con viento\n    - hours (list) [选填]: Horas\n    - extra (Any) [选填]: \n\n    \"\"\"\n工具调用请遵循如下格式:\n<seed:tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>value_1</parameter>\n<parameter=example_parameter_2>This is the value for the second parameter\nthat can span\nmultiple lines</parameter>\n</function>\n</seed:tool_call>\n<seed:eos><seed:bos>user\n¿Qué tiempo hace?<seed:eos><seed:bos>assistant\n"
+ },
+ {
+  "name": "una herramienta",
+  "thinking": false,
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "  El tiempo de una ciudad.\n",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "Nombre de la ciudad"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "wind": {
+        "type": "boolean",
+        "description": "Con viento"
+       },
+       "hours": {
+        "type": "array",
+        "items": {
+         "type": "integer"
+        },
+        "description": "Horas"
+       },
+       "extra": {
+        "type": "object"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "text": "<seed:bos>system\nYou are Doubao, a helpful AI assistant. You may call one or more functions to assist with the user query.\n\nFunction:\ndef get_weather(city: str,days: int,wind: bool,hours: list,extra: Any):\n    \"\"\"\n    El tiempo de una ciudad.\n\n    Args:\n    - city (str) [必填]: Nombre de la ciudad\n    - days (int) [选填]: \n    - wind (bool) [选填]: Con viento\n    - hours (list) [选填]: Horas\n    - extra (Any) [选填]: \n\n    \"\"\"\n工具调用请遵循如下格式:\n<seed:tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>value_1</parameter>\n<parameter=example_parameter_2>This is the value for the second parameter\nthat can span\nmultiple lines</parameter>\n</function>\n</seed:tool_call>\n<seed:eos><seed:bos>system\nYou are an intelligent assistant that can answer questions in one step without the need for reasoning and thinking, that is, your thinking budget is 0. Next, please skip the thinking process and directly start answering the user's questions.\n<seed:eos><seed:bos>user\n¿Qué tiempo hace?<seed:eos><seed:bos>assistant\n<seed:think><seed:cot_budget_reflect>"
+ },
+ {
+  "name": "con sistema",
+  "thinking": true,
+  "messages": [
+   {
+    "role": "system",
+    "content": "Sé breve."
+   },
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "  El tiempo de una ciudad.\n",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "Nombre de la ciudad"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "wind": {
+        "type": "boolean",
+        "description": "Con viento"
+       },
+       "hours": {
+        "type": "array",
+        "items": {
+         "type": "integer"
+        },
+        "description": "Horas"
+       },
+       "extra": {
+        "type": "object"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "now",
+     "description": "La hora.",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "text": "<seed:bos>system\nSé breve.\n\nFunction:\ndef get_weather(city: str,days: int,wind: bool,hours: list,extra: Any):\n    \"\"\"\n    El tiempo de una ciudad.\n\n    Args:\n    - city (str) [必填]: Nombre de la ciudad\n    - days (int) [选填]: \n    - wind (bool) [选填]: Con viento\n    - hours (list) [选填]: Horas\n    - extra (Any) [选填]: \n\n    \"\"\"\n\nFunction:\ndef now():\n    \"\"\"\n    La hora.\n\n\n\n    \"\"\"\n工具调用请遵循如下格式:\n<seed:tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>value_1</parameter>\n<parameter=example_parameter_2>This is the value for the second parameter\nthat can span\nmultiple lines</parameter>\n</function>\n</seed:tool_call>\n<seed:eos><seed:bos>user\n¿Qué tiempo hace?<seed:eos><seed:bos>assistant\n"
+ },
+ {
+  "name": "con sistema",
+  "thinking": false,
+  "messages": [
+   {
+    "role": "system",
+    "content": "Sé breve."
+   },
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "  El tiempo de una ciudad.\n",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "Nombre de la ciudad"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "wind": {
+        "type": "boolean",
+        "description": "Con viento"
+       },
+       "hours": {
+        "type": "array",
+        "items": {
+         "type": "integer"
+        },
+        "description": "Horas"
+       },
+       "extra": {
+        "type": "object"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "now",
+     "description": "La hora.",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "text": "<seed:bos>system\nSé breve.\n\nFunction:\ndef get_weather(city: str,days: int,wind: bool,hours: list,extra: Any):\n    \"\"\"\n    El tiempo de una ciudad.\n\n    Args:\n    - city (str) [必填]: Nombre de la ciudad\n    - days (int) [选填]: \n    - wind (bool) [选填]: Con viento\n    - hours (list) [选填]: Horas\n    - extra (Any) [选填]: \n\n    \"\"\"\n\nFunction:\ndef now():\n    \"\"\"\n    La hora.\n\n\n\n    \"\"\"\n工具调用请遵循如下格式:\n<seed:tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>value_1</parameter>\n<parameter=example_parameter_2>This is the value for the second parameter\nthat can span\nmultiple lines</parameter>\n</function>\n</seed:tool_call>\n<seed:eos><seed:bos>system\nYou are an intelligent assistant that can answer questions in one step without the need for reasoning and thinking, that is, your thinking budget is 0. Next, please skip the thinking process and directly start answering the user's questions.\n<seed:eos><seed:bos>user\n¿Qué tiempo hace?<seed:eos><seed:bos>assistant\n<seed:think><seed:cot_budget_reflect>"
+ },
+ {
+  "name": "returns",
+  "thinking": true,
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "add",
+     "description": "Suma.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "a": {
+        "type": "number",
+        "description": "Uno"
+       },
+       "b": {
+        "type": [
+         "number",
+         "null"
+        ]
+       }
+      },
+      "required": [
+       "a",
+       "b"
+      ]
+     },
+     "returns": {
+      "type": "object",
+      "properties": {
+       "sum": {
+        "type": "number",
+        "description": "La suma"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "text": "<seed:bos>system\nYou are Doubao, a helpful AI assistant. You may call one or more functions to assist with the user query.\n\nFunction:\ndef add(a: int,b: Any):\n    \"\"\"\n    Suma.\n\n    Args:\n    - a (int) [必填]: Uno\n    - b (Any) [必填]: \n    Returns:\n    - sum (int): La suma\n    \"\"\"\n工具调用请遵循如下格式:\n<seed:tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>value_1</parameter>\n<parameter=example_parameter_2>This is the value for the second parameter\nthat can span\nmultiple lines</parameter>\n</function>\n</seed:tool_call>\n<seed:eos><seed:bos>user\n¿Qué tiempo hace?<seed:eos><seed:bos>assistant\n"
+ },
+ {
+  "name": "returns",
+  "thinking": false,
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "add",
+     "description": "Suma.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "a": {
+        "type": "number",
+        "description": "Uno"
+       },
+       "b": {
+        "type": [
+         "number",
+         "null"
+        ]
+       }
+      },
+      "required": [
+       "a",
+       "b"
+      ]
+     },
+     "returns": {
+      "type": "object",
+      "properties": {
+       "sum": {
+        "type": "number",
+        "description": "La suma"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "text": "<seed:bos>system\nYou are Doubao, a helpful AI assistant. You may call one or more functions to assist with the user query.\n\nFunction:\ndef add(a: int,b: Any):\n    \"\"\"\n    Suma.\n\n    Args:\n    - a (int) [必填]: Uno\n    - b (Any) [必填]: \n    Returns:\n    - sum (int): La suma\n    \"\"\"\n工具调用请遵循如下格式:\n<seed:tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>value_1</parameter>\n<parameter=example_parameter_2>This is the value for the second parameter\nthat can span\nmultiple lines</parameter>\n</function>\n</seed:tool_call>\n<seed:eos><seed:bos>system\nYou are an intelligent assistant that can answer questions in one step without the need for reasoning and thinking, that is, your thinking budget is 0. Next, please skip the thinking process and directly start answering the user's questions.\n<seed:eos><seed:bos>user\n¿Qué tiempo hace?<seed:eos><seed:bos>assistant\n<seed:think><seed:cot_budget_reflect>"
+ },
+ {
+  "name": "vuelta completa",
+  "thinking": true,
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   },
+   {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "La Habana",
+        "days": 3,
+        "wind": true,
+        "hours": [
+         9,
+         12
+        ],
+        "extra": {
+         "a": null,
+         "b": "x"
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "{\"temp\": 30}"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "  El tiempo de una ciudad.\n",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "Nombre de la ciudad"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "wind": {
+        "type": "boolean",
+        "description": "Con viento"
+       },
+       "hours": {
+        "type": "array",
+        "items": {
+         "type": "integer"
+        },
+        "description": "Horas"
+       },
+       "extra": {
+        "type": "object"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "text": "<seed:bos>system\nYou are Doubao, a helpful AI assistant. You may call one or more functions to assist with the user query.\n\nFunction:\ndef get_weather(city: str,days: int,wind: bool,hours: list,extra: Any):\n    \"\"\"\n    El tiempo de una ciudad.\n\n    Args:\n    - city (str) [必填]: Nombre de la ciudad\n    - days (int) [选填]: \n    - wind (bool) [选填]: Con viento\n    - hours (list) [选填]: Horas\n    - extra (Any) [选填]: \n\n    \"\"\"\n工具调用请遵循如下格式:\n<seed:tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>value_1</parameter>\n<parameter=example_parameter_2>This is the value for the second parameter\nthat can span\nmultiple lines</parameter>\n</function>\n</seed:tool_call>\n<seed:eos><seed:bos>user\n¿Qué tiempo hace?<seed:eos><seed:bos>assistant\n<seed:tool_call>\n<function=get_weather>\n<parameter=city>La Habana</parameter>\n<parameter=days>3</parameter>\n<parameter=wind>True</parameter>\n<parameter=hours>[9, 12]</parameter>\n<parameter=extra>{'a': None, 'b': 'x'}</parameter>\n</function>\n</seed:tool_call><seed:eos><seed:bos>tool\n{\"temp\": 30}<seed:eos><seed:bos>assistant\n"
+ },
+ {
+  "name": "vuelta completa",
+  "thinking": false,
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   },
+   {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "La Habana",
+        "days": 3,
+        "wind": true,
+        "hours": [
+         9,
+         12
+        ],
+        "extra": {
+         "a": null,
+         "b": "x"
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "{\"temp\": 30}"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "  El tiempo de una ciudad.\n",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "Nombre de la ciudad"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "wind": {
+        "type": "boolean",
+        "description": "Con viento"
+       },
+       "hours": {
+        "type": "array",
+        "items": {
+         "type": "integer"
+        },
+        "description": "Horas"
+       },
+       "extra": {
+        "type": "object"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "text": "<seed:bos>system\nYou are Doubao, a helpful AI assistant. You may call one or more functions to assist with the user query.\n\nFunction:\ndef get_weather(city: str,days: int,wind: bool,hours: list,extra: Any):\n    \"\"\"\n    El tiempo de una ciudad.\n\n    Args:\n    - city (str) [必填]: Nombre de la ciudad\n    - days (int) [选填]: \n    - wind (bool) [选填]: Con viento\n    - hours (list) [选填]: Horas\n    - extra (Any) [选填]: \n\n    \"\"\"\n工具调用请遵循如下格式:\n<seed:tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>value_1</parameter>\n<parameter=example_parameter_2>This is the value for the second parameter\nthat can span\nmultiple lines</parameter>\n</function>\n</seed:tool_call>\n<seed:eos><seed:bos>system\nYou are an intelligent assistant that can answer questions in one step without the need for reasoning and thinking, that is, your thinking budget is 0. Next, please skip the thinking process and directly start answering the user's questions.\n<seed:eos><seed:bos>user\n¿Qué tiempo hace?<seed:eos><seed:bos>assistant\n<seed:tool_call>\n<function=get_weather>\n<parameter=city>La Habana</parameter>\n<parameter=days>3</parameter>\n<parameter=wind>True</parameter>\n<parameter=hours>[9, 12]</parameter>\n<parameter=extra>{'a': None, 'b': 'x'}</parameter>\n</function>\n</seed:tool_call><seed:eos><seed:bos>tool\n{\"temp\": 30}<seed:eos><seed:bos>assistant\n<seed:think><seed:cot_budget_reflect>"
+ },
+ {
+  "name": "dos llamadas y texto",
+  "thinking": true,
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   },
+   {
+    "role": "assistant",
+    "content": " Lo miro. \n",
+    "reasoning_content": " Hace falta. ",
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "now",
+       "arguments": {}
+      }
+     },
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "a\nb"
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": "12:00"
+   },
+   {
+    "role": "tool",
+    "content": "sol"
+   },
+   {
+    "role": "assistant",
+    "content": "Sol.",
+    "reasoning_content": "Ya."
+   },
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "now",
+     "description": "La hora.",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "  El tiempo de una ciudad.\n",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "Nombre de la ciudad"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "wind": {
+        "type": "boolean",
+        "description": "Con viento"
+       },
+       "hours": {
+        "type": "array",
+        "items": {
+         "type": "integer"
+        },
+        "description": "Horas"
+       },
+       "extra": {
+        "type": "object"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "text": "<seed:bos>system\nYou are Doubao, a helpful AI assistant. You may call one or more functions to assist with the user query.\n\nFunction:\ndef now():\n    \"\"\"\n    La hora.\n\n\n\n    \"\"\"\n\nFunction:\ndef get_weather(city: str,days: int,wind: bool,hours: list,extra: Any):\n    \"\"\"\n    El tiempo de una ciudad.\n\n    Args:\n    - city (str) [必填]: Nombre de la ciudad\n    - days (int) [选填]: \n    - wind (bool) [选填]: Con viento\n    - hours (list) [选填]: Horas\n    - extra (Any) [选填]: \n\n    \"\"\"\n工具调用请遵循如下格式:\n<seed:tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>value_1</parameter>\n<parameter=example_parameter_2>This is the value for the second parameter\nthat can span\nmultiple lines</parameter>\n</function>\n</seed:tool_call>\n<seed:eos><seed:bos>user\n¿Qué tiempo hace?<seed:eos><seed:bos>assistant\n<seed:think>Hace falta.</seed:think>\nLo miro.\n\n<seed:tool_call>\n<function=now>\n</function>\n</seed:tool_call>\n<seed:tool_call>\n<function=get_weather>\n<parameter=city>a\nb</parameter>\n</function>\n</seed:tool_call><seed:eos><seed:bos>tool\n12:00<seed:eos><seed:bos>tool\nsol<seed:eos><seed:bos>assistant\n<seed:think>Ya.</seed:think>\nSol.<seed:eos><seed:bos>user\n¿Qué tiempo hace?<seed:eos><seed:bos>assistant\n"
+ },
+ {
+  "name": "dos llamadas y texto",
+  "thinking": false,
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   },
+   {
+    "role": "assistant",
+    "content": " Lo miro. \n",
+    "reasoning_content": " Hace falta. ",
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "now",
+       "arguments": {}
+      }
+     },
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "a\nb"
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": "12:00"
+   },
+   {
+    "role": "tool",
+    "content": "sol"
+   },
+   {
+    "role": "assistant",
+    "content": "Sol.",
+    "reasoning_content": "Ya."
+   },
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "now",
+     "description": "La hora.",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "  El tiempo de una ciudad.\n",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "Nombre de la ciudad"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "wind": {
+        "type": "boolean",
+        "description": "Con viento"
+       },
+       "hours": {
+        "type": "array",
+        "items": {
+         "type": "integer"
+        },
+        "description": "Horas"
+       },
+       "extra": {
+        "type": "object"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "text": "<seed:bos>system\nYou are Doubao, a helpful AI assistant. You may call one or more functions to assist with the user query.\n\nFunction:\ndef now():\n    \"\"\"\n    La hora.\n\n\n\n    \"\"\"\n\nFunction:\ndef get_weather(city: str,days: int,wind: bool,hours: list,extra: Any):\n    \"\"\"\n    El tiempo de una ciudad.\n\n    Args:\n    - city (str) [必填]: Nombre de la ciudad\n    - days (int) [选填]: \n    - wind (bool) [选填]: Con viento\n    - hours (list) [选填]: Horas\n    - extra (Any) [选填]: \n\n    \"\"\"\n工具调用请遵循如下格式:\n<seed:tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>value_1</parameter>\n<parameter=example_parameter_2>This is the value for the second parameter\nthat can span\nmultiple lines</parameter>\n</function>\n</seed:tool_call>\n<seed:eos><seed:bos>system\nYou are an intelligent assistant that can answer questions in one step without the need for reasoning and thinking, that is, your thinking budget is 0. Next, please skip the thinking process and directly start answering the user's questions.\n<seed:eos><seed:bos>user\n¿Qué tiempo hace?<seed:eos><seed:bos>assistant\n<seed:think>Hace falta.</seed:think>\nLo miro.\n\n<seed:tool_call>\n<function=now>\n</function>\n</seed:tool_call>\n<seed:tool_call>\n<function=get_weather>\n<parameter=city>a\nb</parameter>\n</function>\n</seed:tool_call><seed:eos><seed:bos>tool\n12:00<seed:eos><seed:bos>tool\nsol<seed:eos><seed:bos>assistant\n<seed:think>Ya.</seed:think>\nSol.<seed:eos><seed:bos>user\n¿Qué tiempo hace?<seed:eos><seed:bos>assistant\n<seed:think><seed:cot_budget_reflect>"
+ },
+ {
+  "name": "historial sin herramientas",
+  "thinking": true,
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "now",
+       "arguments": {
+        "x": 1.5
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": "12:00"
+   }
+  ],
+  "tools": [],
+  "text": "<seed:bos>user\n¿Qué tiempo hace?<seed:eos><seed:bos>assistant\n<seed:tool_call>\n<function=now>\n<parameter=x>1.5</parameter>\n</function>\n</seed:tool_call><seed:eos><seed:bos>tool\n12:00<seed:eos><seed:bos>assistant\n"
+ },
+ {
+  "name": "historial sin herramientas",
+  "thinking": false,
+  "messages": [
+   {
+    "role": "user",
+    "content": "¿Qué tiempo hace?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "now",
+       "arguments": {
+        "x": 1.5
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": "12:00"
+   }
+  ],
+  "tools": [],
+  "text": "<seed:bos>system\nYou are an intelligent assistant that can answer questions in one step without the need for reasoning and thinking, that is, your thinking budget is 0. Next, please skip the thinking process and directly start answering the user's questions.\n<seed:eos><seed:bos>user\n¿Qué tiempo hace?<seed:eos><seed:bos>assistant\n<seed:tool_call>\n<function=now>\n<parameter=x>1.5</parameter>\n</function>\n</seed:tool_call><seed:eos><seed:bos>tool\n12:00<seed:eos><seed:bos>assistant\n<seed:think><seed:cot_budget_reflect>"
+ }
+]
