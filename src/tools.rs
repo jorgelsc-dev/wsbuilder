@@ -450,9 +450,7 @@ impl ToolCallParser {
             for (name, value) in arguments {
                 // Los modelos pequeños ponen entre comillas lo que no es texto.
                 let spec = specs.iter().find(|(key, _)| key == name).map(|(_, spec)| spec);
-                let quoted = spec.map_or(false, |spec| {
-                    !kinds(spec).is_empty() && !kinds(spec).contains(&"string")
-                });
+                let quoted = spec.is_some_and(|spec| !kinds(spec).is_empty() && !kinds(spec).contains(&"string"));
                 if let (Json::Str(text), true) = (&*value, quoted) {
                     *value = typed(text, spec);
                 }
