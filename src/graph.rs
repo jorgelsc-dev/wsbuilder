@@ -82,6 +82,7 @@ pub const CHAT_TEMPLATES: &[&str] = &[
     "gemma",
     "phi3",
     "deepseek",
+    "seed-oss",
     "mistral-v1",
     "mistral-v3",
     "mistral-v3-tekken",
@@ -136,6 +137,10 @@ pub const MOE_EXPERT_KEYS: &[&str] = &["gate", "up", "down"];
 pub const DEEPSEEK_USER: &str = "<\u{ff5c}User\u{ff5c}>";
 pub const DEEPSEEK_ASSISTANT: &str = "<\u{ff5c}Assistant\u{ff5c}>";
 pub const DEEPSEEK_EOS: &str = "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>";
+/// Lo que la plantilla de Seed-OSS le dice al modelo para que no razone.
+const SEED_NO_THINKING: &str = "You are an intelligent assistant that can answer questions in one step without the \
+     need for reasoning and thinking, that is, your thinking budget is 0. Next, please skip the thinking process and \
+     directly start answering the user's questions.\n";
 
 const GENERATION_KEYS: &[&str] = &["max_tokens", "temperature", "top_k", "top_p", "repeat_penalty"];
 const REPEAT_WINDOW: usize = 64;
@@ -2526,6 +2531,7 @@ fn template_end_tokens(template: &str) -> &'static [&'static str] {
         "llama3" => &["<|eot_id|>", "<|eom_id|>", "<|end_of_text|>"],
         "gemma" => &["<end_of_turn>", "<eos>"],
         "phi3" => &["<|end|>", "<|endoftext|>"],
+        "seed-oss" => &["<seed:eos>"],
         _ => &[],
     }
 }
@@ -2784,6 +2790,50 @@ fn encode_deepseek(
         ]);
     }
     segments.retain(|segment| !segment.is_empty());
+    encode_template(tokenizer, segments)
+}
+
+/// La plantilla de Seed-OSS. Como ella, recorta las respuestas anteriores y deja sin
+/// cerrar las vacías; el razonamiento de esas respuestas no se repite.
+fn encode_seed(
+    tokenizer: &GraphTokenizer,
+    messages: &Json,
+    system: Option<&str>,
+    enable_thinking: bool,
+) -> GraphResult<Vec<u32>> {
+    let start = control_id(tokenizer, "<seed:bos>")?;
+    let end = control_id(tokenizer, "<seed:eos>")?;
+    let mut items = chat_messages(messages, system)?;
+    if !enable_thinking {
+        // Detrás del primer mensaje de sistema, si lo hay.
+        let first = usize::from(items.first().is_some_and(|(role, _)| role == "system"));
+        items.insert(first, ("system".to_string(), SEED_NO_THINKING.to_string()));
+    }
+    let mut segments = Vec::new();
+    for (role, content) in &items {
+        segments.push(Seg::Id(start));
+        if role != "assistant" {
+            segments.extend([text(format!("{role}\n{content}")), Seg::Id(end)]);
+            continue;
+        }
+        let answer = content.rsplit("</seed:think>").next().unwrap_or(content);
+        match py_strip(answer) {
+            "" => segments.push(text("assistant")),
+            answer => segments.extend([text(format!("assistant\n{answer}")), Seg::Id(end)]),
+        }
+    }
+    segments.extend([Seg::Id(start), text("assistant\n")]);
+    if !enable_thinking {
+        // El modelo escribe siempre esto: ya escrito, solo queda la respuesta.
+        segments.extend([
+            Seg::Id(added_id(tokenizer, "<seed:think>")?),
+            Seg::Id(added_id(tokenizer, "<seed:cot_budget_reflect>")?),
+            text("The current thinking budget is 0, so I will directly start answering the question."),
+            Seg::Id(added_id(tokenizer, "</seed:cot_budget_reflect>")?),
+            text("\n"),
+            Seg::Id(added_id(tokenizer, "</seed:think>")?),
+        ]);
+    }
     encode_template(tokenizer, segments)
 }
 
@@ -3549,6 +3599,7 @@ impl GraphModel {
             "chatml" => encode_chatml(tokenizer, messages, system)?,
             "phi3" => encode_phi3(tokenizer, messages, system)?,
             "deepseek" => encode_deepseek(tokenizer, messages, system, enable_thinking)?,
+            "seed-oss" => return encode_seed(tokenizer, messages, system, enable_thinking),
             t if MISTRAL_TEMPLATES.contains(&t) => encode_mistral(tokenizer, messages, system, t)?,
             "gemma" => return encode_gemma(tokenizer, messages, system, bos),
             _ => return encode_llama3(tokenizer, messages, system, self.bos_token_id),

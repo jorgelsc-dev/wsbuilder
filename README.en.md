@@ -530,7 +530,7 @@ lm.fit(&["hello world"], &LmFitOptions::default())?;
 let text = lm.generate("hello", &GenerateOptions { seed: Some(1), ..GenerateOptions::default() })?;
 ```
 
-- **Byte-level BPE** (`bpe.rs`): GPT-2, Qwen2/Qwen3, Llama 3 and Tekken.
+- **Byte-level BPE** (`bpe.rs`): GPT-2, Qwen2/Qwen3, Llama 3, Tekken and Seed.
   The split regexes (`\p{L}`, `\p{N}`, lookahead) are hand-written parsers that
   follow the regex's backtracking; added tokens with
   `lstrip`/`rstrip`/`single_word`, NFC/NFKC... normalizers, reading of
@@ -576,8 +576,8 @@ install_llm(&mut app, Some(store.into()), LlmRoutes::default())?;  // /api/llm/*
   of operations (RMSNorm/LayerNorm, fused linears, normal/NeoX/YaRN/Llama 3
   RoPE, GQA attention with sliding window and *softcapping*, SwiGLU/GeGLU, MoE
   with shared experts), with a KV cache reusable across calls, batched
-  *prefill* and the chat templates of Qwen, Llama 3, Gemma, Phi-3, DeepSeek and
-  Mistral (v1/v3/v7/Tekken).
+  *prefill* and the chat templates of Qwen, Llama 3, Gemma, Phi-3, DeepSeek, Seed-OSS
+  and Mistral (v1/v3/v7/Tekken).
 - **Algebra** (`accel.rs`): F32/F16/BF16 matrices and ggml blocks
   (`Q4_0`…`Q8_0`, `Q2_K`…`Q6_K` and `IQ1` to `IQ4`) without dequantizing, multiplied by rows in a
   thread pool with a fixed summation order: the result is the same with any
@@ -646,8 +646,8 @@ install_llm(&mut app, Some(store.into()), LlmRoutes::default())?;  // /api/llm/*
 | HTTP/3 + QUIC | `quic/`, `qpack.rs`, `http3.rs`, `http3_server.rs`, `http3_client.rs` | RFC 9001/9204 vectors, Retry, loss and PTO, RFC 9220 WebSocket, client |
 | SQLite ORM | `orm.rs`, `sqlite.rs` | models with `model!`, `QuerySet`, nested transactions, `mode=ro` replicas |
 | Basic AI | `ia.rs`, `predicts.rs`, `ia_text.rs`, `ia_audio.rs`, `ndjson_model.rs`, `pyrandom.rs`, `unicode.rs`, `blake2.rs` | dense networks, statistics with uncertainty, `Predictor`, text and audio features, NDJSON models; bit-for-bit reproducible results |
-| Tokenizers and weights | `bpe.rs`, `spm.rs`, `weights.rs`, `ia_lm.rs` | BPE (GPT-2/Qwen/Llama 3/Tekken) and SentencePiece, safetensors/GGUF through mmap, byte language model |
-| LLM | `llm.rs`, `graph.rs`, `accel.rs`, `graph_convert.rs`, `models.rs` | Qwen2/3 (+MoE), Llama, Mistral, Gemma 1-3, Phi-3, DeepSeek-R1, Mixtral; GGUF as is or converted; store, downloads, OpenAI-compatible API |
+| Tokenizers and weights | `bpe.rs`, `spm.rs`, `weights.rs`, `ia_lm.rs` | BPE (GPT-2/Qwen/Llama 3/Tekken/Seed) and SentencePiece, safetensors/GGUF through mmap, byte language model |
+| LLM | `llm.rs`, `graph.rs`, `accel.rs`, `graph_convert.rs`, `models.rs` | Qwen2/3 (+MoE), Llama, Mistral, Gemma 1-3, Phi-3, DeepSeek-R1, Mixtral, Seed-OSS; GGUF as is or converted; store, downloads, OpenAI-compatible API |
 
 ## Development
 

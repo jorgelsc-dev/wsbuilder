@@ -2,8 +2,8 @@
 //! `tests/data/bpe` (pre-tokenizadores, encode/decode, errores y chat).
 
 use wsbuilder::bpe::{
-    format_qwen3_chat, pretokenize_gpt2, pretokenize_llama3, pretokenize_qwen2, pretokenize_tekken, BPETokenizer,
-    BpeOptions, BpeOverrides, ChatOptions, EncodeOptions, Pretokenizer, TokenizerError,
+    format_qwen3_chat, pretokenize_gpt2, pretokenize_llama3, pretokenize_qwen2, pretokenize_seed, pretokenize_tekken,
+    BPETokenizer, BpeOptions, BpeOverrides, ChatOptions, EncodeOptions, Pretokenizer, TokenizerError,
 };
 use wsbuilder::json::Json;
 
@@ -316,4 +316,38 @@ fn tokenizers_match_reference_results() {
         tok.encode_with("hola", &opts).unwrap(),
         ids(pretrained.get("ids").unwrap())
     );
+}
+
+/// La división de Seed, con lo que da su regex en la biblioteca `tokenizers`: los saltos
+/// de línea van aparte de los signos.
+#[test]
+fn seed_splits_like_its_regex() {
+    let cases: [(&str, &[&str]); 5] = [
+        (
+            "Hola, ¿qué tal?\n\n¡Bien!\r\n",
+            &["Hola", ",", " ¿", "qué", " tal", "?", "\n\n", "¡Bien", "!", "\r\n"],
+        ),
+        (
+            "I'LL pay 2024!!\n",
+            &["I", "'LL", " pay", " ", "2", "0", "2", "4", "!!", "\n"],
+        ),
+        (
+            "fn f() {\n    x;\n}\n",
+            &["fn", " f", "()", " {", "\n", "   ", " x", ";", "\n", "}", "\n"],
+        ),
+        (" ...\n\n  a  ", &[" ...", "\n\n", " ", " a", "  "]),
+        ("中文。\n日本", &["中文", "。", "\n", "日本"]),
+    ];
+    for (text, pieces) in cases {
+        assert_eq!(pretokenize_seed(text), pieces, "{text:?}");
+    }
+    // Su `tokenizer.json` se escribe y se vuelve a leer.
+    let options = BpeOptions {
+        pretokenizer: Pretokenizer::Seed,
+        ..BpeOptions::default()
+    };
+    let tokenizer = BPETokenizer::new(vec![("a".into(), 0)], Vec::new(), options).unwrap();
+    let json = tokenizer.to_json().unwrap();
+    let read = BPETokenizer::from_json(&json, &BpeOverrides::default()).unwrap();
+    assert_eq!(read.to_json().unwrap().dump(), json.dump());
 }

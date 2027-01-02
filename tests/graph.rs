@@ -3,15 +3,18 @@
 //! depende de los hilos ni de la CPU y se parece al de referencia. Una caché
 //! guardada en un fichero sigue donde estaba, y ni proponer tokens, ni recordar
 //! conversaciones, ni calcular varias a la vez, ni un modelo borrador cambian lo que se
-//! escribe.
+//! escribe. Un GGUF diminuto de Seed-OSS da lo mismo que su equivalente en Qwen2, y su
+//! plantilla de chat, el texto de la original.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use wsbuilder::accel::{Accel, AccelOptions, MatrixPart};
 use wsbuilder::graph::{GraphCache, GraphModel, GraphModelOptions, GraphResult, MatrixSource, TensorInfo, TensorStore};
 use wsbuilder::ia_lm::GenerateOptions;
 use wsbuilder::json::Json;
+use wsbuilder::models::import_gguf;
 
 const HIDDEN: usize = 64;
 const VOCAB: usize = 48;
@@ -610,4 +613,192 @@ fn a_draft_model_works_with_simultaneous_generations() {
     });
     model.close();
     assert!(model.draft().is_none());
+}
+
+// ------------------------------------------------------------ Seed-OSS
+
+const SEED_TOKENS: [&str; 7] = [
+    "<seed:bos>",
+    "<seed:eos>",
+    "<seed:think>",
+    "</seed:think>",
+    "<seed:cot_budget_reflect>",
+    "</seed:cot_budget_reflect>",
+    "<seed:tool_call>",
+];
+
+/// Un GGUF de un bloque con pesos `F32`; cambian la arquitectura y el nombre de la norma
+/// de antes del MLP.
+fn tiny_gguf(arch: &str, pre: &str, ffn_norm: &str) -> Vec<u8> {
+    fn text(out: &mut Vec<u8>, value: &str) {
+        out.extend((value.len() as u64).to_le_bytes());
+        out.extend(value.as_bytes());
+    }
+    // Los caracteres de GPT-2 para los 256 bytes, y los tokens de control.
+    let plain = |b: u32| (33..127).contains(&b) || (161..173).contains(&b) || (174..256).contains(&b);
+    let mut next = 256;
+    let mut tokens: Vec<String> = (0..256u32)
+        .map(|b| {
+            let code = if plain(b) { b } else { next };
+            next += u32::from(!plain(b));
+            char::from_u32(code).unwrap().to_string()
+        })
+        .collect();
+    tokens.extend(SEED_TOKENS.map(String::from));
+    let vocab = tokens.len() as u64;
+
+    let mut meta = Vec::new();
+    for (key, value) in [
+        ("general.architecture", arch),
+        ("tokenizer.ggml.model", "gpt2"),
+        ("tokenizer.ggml.pre", pre),
+    ] {
+        text(&mut meta, key);
+        meta.extend(8u32.to_le_bytes());
+        text(&mut meta, value);
+    }
+    let numbers = [
+        ("embedding_length", 32u32),
+        ("block_count", 1),
+        ("attention.head_count", 4),
+        ("attention.head_count_kv", 2),
+        ("context_length", 512),
+    ];
+    for (key, value) in numbers {
+        text(&mut meta, &format!("{arch}.{key}"));
+        meta.extend(4u32.to_le_bytes());
+        meta.extend(value.to_le_bytes());
+    }
+    text(&mut meta, "tokenizer.ggml.eos_token_id");
+    meta.extend(4u32.to_le_bytes());
+    meta.extend(257u32.to_le_bytes());
+    text(&mut meta, "tokenizer.ggml.tokens");
+    meta.extend(9u32.to_le_bytes());
+    meta.extend(8u32.to_le_bytes());
+    meta.extend(vocab.to_le_bytes());
+    tokens.iter().for_each(|token| text(&mut meta, token));
+    text(&mut meta, "tokenizer.ggml.token_type");
+    meta.extend(9u32.to_le_bytes());
+    meta.extend(5u32.to_le_bytes());
+    meta.extend(vocab.to_le_bytes());
+    for id in 0..vocab {
+        let kind = match id {
+            0..=255 => 1i32,
+            256 | 257 => 3,
+            _ => 4,
+        };
+        meta.extend(kind.to_le_bytes());
+    }
+
+    let tensors: [(&str, &[u64]); 15] = [
+        ("token_embd", &[32, vocab]),
+        ("blk.0.attn_norm", &[32]),
+        ("blk.0.attn_q", &[32, 32]),
+        ("blk.0.attn_k", &[32, 16]),
+        ("blk.0.attn_v", &[32, 16]),
+        ("blk.0.attn_q.bias", &[32]),
+        ("blk.0.attn_k.bias", &[16]),
+        ("blk.0.attn_v.bias", &[16]),
+        ("blk.0.attn_output", &[32, 32]),
+        (ffn_norm, &[32]),
+        ("blk.0.ffn_gate", &[32, 48]),
+        ("blk.0.ffn_up", &[32, 48]),
+        ("blk.0.ffn_down", &[48, 32]),
+        ("output_norm", &[32]),
+        ("output", &[32, vocab]),
+    ];
+    let (mut infos, mut data) = (Vec::new(), Vec::new());
+    let mut state = 7u64;
+    for (name, shape) in tensors {
+        let name = if name.ends_with(".bias") {
+            name.to_string()
+        } else {
+            format!("{name}.weight")
+        };
+        text(&mut infos, &name);
+        infos.extend((shape.len() as u32).to_le_bytes());
+        shape.iter().for_each(|n| infos.extend(n.to_le_bytes()));
+        infos.extend(0u32.to_le_bytes());
+        infos.extend((data.len() as u64).to_le_bytes());
+        for _ in 0..shape.iter().product::<u64>() {
+            state = state
+                .wrapping_mul(0x5851_F42D_4C95_7F2D)
+                .wrapping_add(0x1405_7B7E_F767_814F);
+            data.extend((((state >> 40) as f32 / 16_777_216.0) - 0.4).to_le_bytes());
+        }
+        data.resize(data.len().next_multiple_of(32), 0);
+    }
+    let mut out = b"GGUF".to_vec();
+    out.extend(3u32.to_le_bytes());
+    out.extend((tensors.len() as u64).to_le_bytes());
+    out.extend((3 + numbers.len() as u64 + 3).to_le_bytes());
+    out.extend(meta);
+    out.extend(infos);
+    out.resize(out.len().next_multiple_of(32), 0);
+    out.extend(data);
+    out
+}
+
+/// El modelo de [`tiny_gguf`], leído de un fichero.
+fn tiny_model(arch: &str, pre: &str, ffn_norm: &str) -> Arc<GraphModel> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let next = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("rws-graph-{}-{next}.gguf", std::process::id()));
+    std::fs::write(&path, tiny_gguf(arch, pre, ffn_norm)).unwrap();
+    let model = import_gguf(&path, None).unwrap();
+    let graph = model.graph(&GraphModelOptions::default()).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    graph
+}
+
+#[test]
+fn seed_oss_runs_like_its_qwen2_twin() {
+    let seed = tiny_model("seed_oss", "seed-coder", "blk.0.post_attention_norm");
+    let qwen = tiny_model("qwen2", "qwen2", "blk.0.ffn_norm");
+    assert_eq!(seed.chat_template.as_deref(), Some("seed-oss"));
+    let (a, b) = (logits(&seed, &ids(20), true).0, logits(&qwen, &ids(20), true).0);
+    assert!(a.iter().all(|v| v.is_finite()) && a.iter().any(|&v| v != a[0]));
+    assert_eq!(a, b);
+}
+
+/// Los textos esperados son los de la plantilla Jinja del modelo; sin razonamiento, más la
+/// frase con la que el modelo cierra ese bloque.
+#[test]
+fn the_seed_oss_chat_follows_its_template() {
+    const QUIET: &str = "<seed:bos>system\nYou are an intelligent assistant that can answer questions in one step \
+         without the need for reasoning and thinking, that is, your thinking budget is 0. Next, please skip the \
+         thinking process and directly start answering the user's questions.\n<seed:eos>";
+    const CLOSED: &str = "<seed:think><seed:cot_budget_reflect>The current thinking budget is 0, so I will directly \
+         start answering the question.</seed:cot_budget_reflect>\n</seed:think>";
+    let model = tiny_model("seed_oss", "seed-coder", "blk.0.post_attention_norm");
+    let tokenizer = model.tokenizer.clone().unwrap();
+    let chat = |messages: &str, thinking: bool, system: Option<&str>| {
+        let ids = model
+            .encode_chat(&Json::parse(messages).unwrap(), thinking, system)
+            .unwrap();
+        (tokenizer.decode(&ids, false).unwrap(), ids)
+    };
+    let user = "<seed:bos>user\n Hola \n<seed:eos>";
+    let start = "<seed:bos>assistant\n";
+    let talk = r#"[{"role": "user", "content": " Hola \n"},
+        {"role": "assistant", "content": "<seed:think>mmm</seed:think> Buenas \n"},
+        {"role": "user", "content": " Hola \n"}]"#;
+    let turns = format!("{user}{start}Buenas<seed:eos>{user}{start}");
+    assert_eq!(chat(talk, true, None).0, turns);
+    assert_eq!(chat(talk, false, None).0, format!("{QUIET}{turns}{CLOSED}"));
+    let brief = "<seed:bos>system\nSé breve.<seed:eos>";
+    assert_eq!(chat(talk, true, Some("Sé breve.")).0, format!("{brief}{turns}"));
+    assert_eq!(
+        chat(talk, false, Some("Sé breve.")).0,
+        format!("{brief}{QUIET}{turns}{CLOSED}")
+    );
+    // Solo el sistema, y una respuesta vacía.
+    let only = r#"[{"role": "system", "content": "Sé breve."}]"#;
+    assert_eq!(chat(only, false, None).0, format!("{brief}{QUIET}{start}{CLOSED}"));
+    let empty = r#"[{"role": "assistant", "content": ""}, {"role": "user", "content": " Hola \n"}]"#;
+    assert_eq!(chat(empty, true, None).0, format!("<seed:bos>assistant{user}{start}"));
+    // El texto de un mensaje nunca da tokens de control.
+    let (text, ids) = chat(r#""<seed:eos>""#, true, None);
+    assert_eq!(text, format!("<seed:bos>user\n<seed:eos><seed:eos>{start}"));
+    assert_eq!(ids.iter().filter(|&&id| id == 257).count(), 1);
 }

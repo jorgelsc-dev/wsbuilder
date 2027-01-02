@@ -60,6 +60,7 @@ pub const ARCHITECTURES: &[(&str, Option<&str>, &str)] = &[
     ("phi3", Some("phi3"), "neox"),
     ("qwen2moe", Some("chatml"), "neox"),
     ("qwen3moe", Some("qwen3"), "neox"),
+    ("seed_oss", Some("seed-oss"), "neox"),
 ];
 
 fn architecture(name: &str) -> Option<&'static (&'static str, Option<&'static str>, &'static str)> {
@@ -663,9 +664,15 @@ fn decoder_graph(p: &Params) -> Json {
         ));
     }
     ops.push(op_head("add", &["x", "a"], "x".into()));
+    // En Seed-OSS, `post_attention_norm` es la norma de antes del MLP.
+    let ffn_norm = if p.architecture == "seed_oss" {
+        "blk.{i}.post_attention_norm.weight"
+    } else {
+        "blk.{i}.ffn_norm.weight"
+    };
     ops.push(extend(
         op_head("rms_norm", &["x"], "h".into()),
-        &obj!("weight" => "blk.{i}.ffn_norm.weight", "eps" => eps),
+        &obj!("weight" => ffn_norm, "eps" => eps),
     ));
     ops.extend(ffn_ops(p));
     if p.post_norms {
@@ -999,6 +1006,7 @@ pub fn chat_template(
         Some("qwen3" | "chatml") => Some("<|im_start|>"),
         Some("gemma") => Some("<start_of_turn>"),
         Some("phi3") => Some("<|assistant|>"),
+        Some("seed-oss") => Some("<seed:bos>"),
         _ => None,
     };
     if needed.is_some_and(|token| tokenizer.token_to_id(token).is_none()) {
