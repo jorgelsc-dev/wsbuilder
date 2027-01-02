@@ -57,14 +57,49 @@ fn readers_match_reference_results() {
 /// Los valores de 64 bloques de bytes cualesquiera, contra los que da el paquete `gguf`
 /// de Python: los primeros y el FNV-1a de todos.
 #[test]
-fn iq4_blocks_match_the_reference_values() {
+fn iq_blocks_match_the_reference_values() {
     for (dtype, size, values, first, hash) in [
+        (
+            "IQ2_XXS",
+            66,
+            256,
+            [0.50634765625, 0.50634765625, 2.72161865234375],
+            0x2675_ecf2_5fd0_4615u64,
+        ),
+        (
+            "IQ2_XS",
+            74,
+            256,
+            [1.58233642578125, -0.50634765625, -1.58233642578125],
+            0x6465_2e9e_6465_033f,
+        ),
+        (
+            "IQ2_S",
+            82,
+            256,
+            [29.93780517578125, 17.40570068359375, 29.93780517578125],
+            0x29ad_a6b4_26ea_1a68,
+        ),
+        (
+            "IQ3_XXS",
+            98,
+            256,
+            [-13.67138671875, -7.59521484375, -16.70947265625],
+            0x5fc8_d957_2509_746b,
+        ),
+        (
+            "IQ3_S",
+            110,
+            256,
+            [98.73779296875, -59.24267578125, 72.40771484375],
+            0x8c92_4030_d132_a221,
+        ),
         (
             "IQ4_NL",
             18,
             32,
             [-19.2412109375, 42.02685546875, -6.58251953125],
-            0xe908_7515_68d7_723bu64,
+            0xe908_7515_68d7_723b,
         ),
         (
             "IQ4_XS",

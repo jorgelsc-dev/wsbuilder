@@ -68,8 +68,9 @@ src/pyrandom.rs   PyRandom (MT19937 con semilla entera): random, uniform, gauss,
 src/unicode.rs    categorias, NFC/NFD/NFKC/NFKD, casefold, lower/upper, espacios, py_repr
 src/unicode_tables.rs  tablas de Unicode 15.1 (generadas, no editar a mano)
 src/blake2.rs     BLAKE2b con digest_size 1..64 y clave
-src/weights.rs    dtypes, f16/bf16, decuantizacion ggml (Q4_0..Q8_K, IQ4_NL, IQ4_XS) -> TensorArray; lectores
+src/weights.rs    dtypes, f16/bf16, decuantizacion ggml (Q4_0..Q8_K, IQ2, IQ3, IQ4) -> TensorArray; lectores
                   SafetensorsReader, ShardedSafetensors y GGUFReader (mmap por libc), open_weights
+src/weights/grids.rs  tablas de IQ2 e IQ3 (generadas, no editar a mano) y como se leen sus bloques
 src/bpe.rs        BPETokenizer (tokenizer.json, GGUF gpt2), pre-tokenizadores a mano, chat Qwen3,
                   Utf8StreamDecoder (decodificador UTF-8 incremental)
 src/spm.rs        SentencePieceTokenizer (GGUF llama), orden de fusion de llama.cpp
@@ -244,6 +245,11 @@ SECURITY.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, CHANGELOG.md (Keep a Changelog
   +-127, asi que dos productos llenan 16 bits. Con AVX2, SSE y NEON van con signo y sin
   acumular en 16 bits; con VNNI, sin signo sumando 128 (`241 * 1016 * 32 * 256` cabe en
   un i32) y restandolo con los minimos.
+- IQ2 e IQ3 (`grids::IQ2_XXS`... en lugar de los bits): un indice da los tamanos de 8 o 4
+  pesos y los signos van aparte; no pasan de +-62. Por filas, con signo; en los paneles
+  entrelazados, sin signo sumando 64. El octavo signo de IQ2_XXS, IQ2_XS e IQ3_XXS es la
+  paridad de los otros siete. Nada de `map` de arreglos en esos bucles: el compilador no
+  lo integra y va tres veces mas lento. Sin `vpgatherdd`, que es lento en muchas CPU.
 - Generaciones simultaneas: un lote no cambia los bits de nadie, y una cache solo la
   toca quien la tiene. Nada de esto puede fallar si otra generacion se cancela o entra
   en panico (ver las pruebas de `tests/graph.rs`).

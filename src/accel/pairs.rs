@@ -11,9 +11,12 @@
 
 use std::arch::aarch64::*;
 
-use super::int8::{k_row, pack_large, pack_small, prefetch_at, sdot, wide, Q8Activations, QBlock, GROUP, TABLE};
+use super::int8::{
+    factor, k_row, pack_large, pack_small, prefetch_at, sdot, signed, wide, Q8Activations, QBlock, GROUP, TABLE,
+};
 use super::narrow::load_half;
 use super::{read_u16, Matrix, MatrixDtype, Simd};
+use crate::weights::grids;
 
 /// Filas de un panel.
 pub(super) const ROWS: usize = 8;
@@ -78,7 +81,12 @@ impl Pair {
         let (large, count) = (size == 256, cols / size);
         let wide = matches!(
             matrix.dtype,
-            MatrixDtype::Q4_K | MatrixDtype::Q5_K | MatrixDtype::IQ4_XS
+            MatrixDtype::Q4_K
+                | MatrixDtype::Q5_K
+                | MatrixDtype::IQ2_XXS
+                | MatrixDtype::IQ3_XXS
+                | MatrixDtype::IQ3_S
+                | MatrixDtype::IQ4_XS
         );
         assert!(matches!(xs.len(), 1 | 2));
         let mut pair = Pair {
@@ -261,7 +269,7 @@ impl Scales {
             let (b, y) = (vld1q_s16(mn.as_ptr().add(8)), vld1q_s16(sums.as_ptr().add(8)));
             vmlal_high_s16(vmlal_s16(sum, vget_low_s16(b), vget_low_s16(y)), b, y)
         }
-        if BITS == TABLE {
+        if signed(BITS) {
             return vdupq_n_s32(0);
         }
         let first = vpaddq_s32(one::<BITS>(&self.mn[0], &sums[0]), one::<BITS>(&self.mn[1], &sums[0]));
@@ -403,6 +411,11 @@ impl<'a> Panel<'a> {
             MatrixDtype::Q4_K => self.add_large::<MM, 4>(&rows),
             MatrixDtype::Q5_K => self.add_large::<MM, 5>(&rows),
             MatrixDtype::Q6_K => self.add_large::<MM, 6>(&rows),
+            MatrixDtype::IQ2_XXS => self.add_large::<MM, { grids::IQ2_XXS }>(&rows),
+            MatrixDtype::IQ2_XS => self.add_large::<MM, { grids::IQ2_XS }>(&rows),
+            MatrixDtype::IQ2_S => self.add_large::<MM, { grids::IQ2_S }>(&rows),
+            MatrixDtype::IQ3_XXS => self.add_large::<MM, { grids::IQ3_XXS }>(&rows),
+            MatrixDtype::IQ3_S => self.add_large::<MM, { grids::IQ3_S }>(&rows),
             MatrixDtype::IQ4_XS => self.add_large::<MM, TABLE>(&rows),
             MatrixDtype::Q4_0 => self.add_small::<MM, 4, false>(&rows),
             MatrixDtype::Q4_1 => self.add_small::<MM, 4, true>(&rows),
@@ -451,7 +464,10 @@ impl<'a> Panel<'a> {
                     }
                     self.next[v] += 1;
                 }
-                let dx = [vdupq_n_f64(x.d[b][0]), vdupq_n_f64(x.d[b][1])];
+                let dx = [
+                    vdupq_n_f64(x.d[b][0] * factor(BITS)),
+                    vdupq_n_f64(x.d[b][1] * factor(BITS)),
+                ];
                 for p in 0..PAIRS {
                     let minimums = scales[p].minimums::<BITS>(&x.sums[b]);
                     for side in 0..2 {

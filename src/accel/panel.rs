@@ -21,10 +21,11 @@ use std::arch::asm;
 use std::arch::x86_64::*;
 
 use super::int8::{
-    each_group, k_fields, k_group, prefetch_at, small_bytes, table_at, wide, Q8Activations, GROUP, TABLE,
+    each_group, factor, grid, k_fields, k_group, large_bytes, prefetch_at, small_bytes, table_at, wide, Avx2,
+    Q8Activations, GROUP, TABLE,
 };
 use super::{Matrix, MatrixDtype, Simd};
-use crate::weights::IQ4_VALUES;
+use crate::weights::{grids, IQ4_VALUES};
 
 /// Filas de un panel.
 pub(super) const ROWS: usize = 16;
@@ -173,6 +174,11 @@ impl<'a> Panel<'a> {
                 MatrixDtype::Q3_K => self.add_rows::<3>(&rows, xs),
                 MatrixDtype::Q4_K => self.add_rows::<4>(&rows, xs),
                 MatrixDtype::Q5_K => self.add_rows::<5>(&rows, xs),
+                MatrixDtype::IQ2_XXS => self.add_rows::<{ grids::IQ2_XXS }>(&rows, xs),
+                MatrixDtype::IQ2_XS => self.add_rows::<{ grids::IQ2_XS }>(&rows, xs),
+                MatrixDtype::IQ2_S => self.add_rows::<{ grids::IQ2_S }>(&rows, xs),
+                MatrixDtype::IQ3_XXS => self.add_rows::<{ grids::IQ3_XXS }>(&rows, xs),
+                MatrixDtype::IQ3_S => self.add_rows::<{ grids::IQ3_S }>(&rows, xs),
                 MatrixDtype::IQ4_XS => self.add_rows::<TABLE>(&rows, xs),
                 _ => self.add_rows::<6>(&rows, xs),
             }
@@ -198,7 +204,11 @@ impl<'a> Panel<'a> {
                 // Las filas siguientes: las de ahora ya están llegando.
                 prefetch_at(row, ROWS * self.matrix.row_bytes);
             }
-            weave::<BITS>(&rows, &mut self.packed, &mut self.block);
+            if grid(BITS) {
+                weave_grid::<BITS>(&rows, &mut self.block);
+            } else {
+                weave::<BITS>(&rows, &mut self.packed, &mut self.block);
+            }
             if BITS == TABLE {
                 // Con VNNI los pesos pasan a no tener signo sumándoles 128, que se resta
                 // con los mínimos. Con AVX2 dos productos no cabrían en 16 bits.
@@ -206,25 +216,35 @@ impl<'a> Panel<'a> {
                 table_weights(&self.packed, bias, &mut self.block);
             }
             match wide(BITS) {
-                _ if BITS == TABLE && self.simd == Simd::Avx2 => self.add_block::<true, true>(b, xs),
-                true => self.add_block::<true, false>(b, xs),
-                false => self.add_block::<false, false>(b, xs),
+                // Cuántas sumas de dos productos caben en 16 bits: ocho de 31 * 127, dos de
+                // 63 * 127 o una de 127 * 127, con los pesos de ahora.
+                _ if BITS == TABLE && self.simd == Simd::Avx2 => self.add_block::<true, true, 1>(b, xs, 1.0),
+                true if grid(BITS) => self.add_block::<true, false, 1>(b, xs, factor(BITS)),
+                false if grid(BITS) => self.add_block::<false, false, 1>(b, xs, factor(BITS)),
+                true => self.add_block::<true, false, 4>(b, xs, 1.0),
+                false => self.add_block::<false, false, 2>(b, xs, 1.0),
             }
         }
     }
 
     /// Suma el bloque `b` por cada vector. `WIDE`: cada escala vale para 32
-    /// pesos (Q4_K, Q5_K e IQ4_XS), no para 16. `SIGNED`: los pesos tienen signo.
+    /// pesos (ver [`wide`]), no para 16. `SIGNED`: los pesos tienen signo. `RUN`: los grupos
+    /// que se pueden sumar en 16 bits. `factor` multiplica a las escalas.
     ///
     /// # Safety
     /// La CPU debe tener las instrucciones de `simd`, y cada vector, más de `b` bloques.
     #[target_feature(enable = "avx2")]
-    unsafe fn add_block<const WIDE: bool, const SIGNED: bool>(&mut self, b: usize, xs: &[Q8Activations]) {
+    unsafe fn add_block<const WIDE: bool, const SIGNED: bool, const RUN: usize>(
+        &mut self,
+        b: usize,
+        xs: &[Q8Activations],
+        factor: f64,
+    ) {
         let block = &*self.block;
         // No tienen mínimos: son lo que se ha sumado a los pesos.
-        let fold = matches!(
+        let fold = !matches!(
             self.matrix.dtype,
-            MatrixDtype::Q3_K | MatrixDtype::Q6_K | MatrixDtype::IQ4_XS
+            MatrixDtype::Q2_K | MatrixDtype::Q4_K | MatrixDtype::Q5_K
         );
         for (x, sums) in xs.iter().zip(&mut self.sums) {
             let (q, bsum) = (x.q.as_ptr().add(256 * b), x.bsum.as_ptr().add(16 * b));
@@ -232,7 +252,7 @@ impl<'a> Panel<'a> {
             match self.simd {
                 Simd::Avx512 => sums_avx512::<WIDE>(block, q, times, bsum, sums),
                 Simd::AvxVnni => sums_avxvnni::<WIDE>(block, q, times, bsum, sums),
-                _ => sums_avx2::<WIDE, SIGNED>(block, q, times, bsum, sums),
+                _ => sums_avx2::<WIDE, SIGNED, RUN>(block, q, times, bsum, sums),
             }
         }
         // La segunda parte de todos los vectores seguida: un solo bucle, en vez de un
@@ -246,7 +266,7 @@ impl<'a> Panel<'a> {
             }
         }
         for ((x, sums), acc) in xs.iter().zip(&self.sums).zip(&mut self.acc) {
-            let dx = _mm256_set1_pd(x.d[b]);
+            let dx = _mm256_set1_pd(x.d[b] * factor);
             for (k, slot) in acc[b & 3].chunks_exact_mut(4).enumerate() {
                 // SAFETY: cuatro valores de cada vector de `ROWS`.
                 let products = _mm_loadu_si128(sums.products.as_ptr().add(4 * k).cast());
@@ -347,6 +367,58 @@ unsafe fn weave<const BITS: usize>(rows: &[&[u8]; ROWS], packed: &mut Packed, bl
     }
     halves_to_f64(&d, &mut block.d);
     halves_to_f64(&m, &mut block.m);
+}
+
+/// Un bloque de IQ2 o IQ3 de cada fila, entrelazado. A los pesos, que no pasan de 62, se
+/// les suma 64 para que no tengan signo: dos productos siguen cabiendo en 16 bits. En los
+/// mínimos, las escalas por 64.
+///
+/// # Safety
+/// La CPU debe tener AVX2 y F16C, y cada fila, un bloque entero.
+#[inline]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn weave_grid<const BITS: usize>(rows: &[&[u8]; ROWS], block: &mut Block) {
+    assert!(rows.iter().all(|row| row.len() == large_bytes(BITS)));
+    let mut w = [[0u8; 32]; ROWS];
+    let mut signs = [[0; 8]; ROWS];
+    for (signs, row) in signs.iter_mut().zip(rows) {
+        // SAFETY: un bloque entero.
+        *signs = Avx2::signs::<BITS>(row.as_ptr());
+    }
+    for (s, groups) in block.w.chunks_exact_mut(8).enumerate() {
+        for ((w, row), signs) in w.iter_mut().zip(rows).zip(&signs) {
+            // SAFETY: un bloque entero y 32 bytes.
+            let (sizes, sign) = Avx2::sizes::<BITS>(row.as_ptr(), s, signs[s]);
+            let value = _mm256_add_epi8(_mm256_sign_epi8(sizes, sign), _mm256_set1_epi8(64));
+            _mm256_storeu_si256(w.as_mut_ptr().cast(), value);
+        }
+        for half in 0..2 {
+            for (k, groups) in groups.chunks_exact_mut(4).enumerate() {
+                // SAFETY: 16 bytes de cada fila y cuatro grupos de `ROWS` valores.
+                transpose(
+                    std::array::from_fn(|r| w[8 * half + r].as_ptr().add(16 * k)),
+                    groups.as_mut_ptr().cast::<u8>().add(32 * half),
+                );
+            }
+        }
+    }
+    let mut d = [0u16; ROWS];
+    for (r, (d, row)) in d.iter_mut().zip(rows).enumerate() {
+        *d = u16::from_le_bytes([row[0], row[1]]);
+        let [low, high] = grids::scales::<BITS>(row);
+        for j in 0..8 {
+            // Dos escalas de 16 bits en uno de 32.
+            let scale = if wide(BITS) {
+                (low >> (8 * j)) as u32 & 0xff
+            } else {
+                let both = if j < 4 { low } else { high } >> (16 * (j % 4));
+                (both as u32 & 0xff) | (both as u32 & 0xff00) << 8
+            };
+            let scale = if wide(BITS) { scale | scale << 16 } else { scale };
+            (block.sc[j][r], block.mn[j][r]) = (scale, scale << 6);
+        }
+    }
+    halves_to_f64(&d, &mut block.d);
 }
 
 /// Los valores de los `f16` de `halves`.
@@ -595,7 +667,7 @@ unsafe fn add_low_avx512<const WIDE: bool>(block: &Block, j: usize, low: *const 
 /// # Safety
 /// La CPU debe tener AVX2, `q` 256 valores, y `times` y `bsum`, 16.
 #[target_feature(enable = "avx2")]
-unsafe fn sums_avx2<const WIDE: bool, const SIGNED: bool>(
+unsafe fn sums_avx2<const WIDE: bool, const SIGNED: bool, const RUN: usize>(
     block: &Block,
     q: *const i8,
     times: *const i16,
@@ -616,16 +688,9 @@ unsafe fn sums_avx2<const WIDE: bool, const SIGNED: bool>(
             };
             let scale = if WIDE { pair } else { one_of_two(pair, s % 2 == 1) };
             let scale = _mm256_mullo_epi16(scale, _mm256_set1_epi16(*times.add(s * groups / 4)));
-            // Sin desbordar 16 bits: ocho sumas de dos productos de 31 * 127, o
-            // dos de 63 * 127. Con signo los pesos llegan a 127 y solo cabe una.
-            let run = match (SIGNED, WIDE) {
-                (true, _) => 1,
-                (_, true) => 4,
-                (_, false) => 2,
-            };
-            for start in (0..groups).step_by(run) {
+            for start in (0..groups).step_by(RUN) {
                 let mut sum = _mm256_setzero_si256();
-                for g in start..start + run {
+                for g in start..start + RUN {
                     let (w, x) = group(g);
                     let (w, x) = if SIGNED {
                         (_mm256_abs_epi8(w), _mm256_sign_epi8(x, w))

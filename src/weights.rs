@@ -9,6 +9,8 @@ use std::fmt;
 
 use crate::json::Json;
 
+pub(crate) mod grids;
+
 /// Error de formato o de conversión de pesos (`WeightsFormatError`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WeightsError(pub String);
@@ -76,7 +78,8 @@ pub const GGML_TYPES: &[(u32, &str, usize, usize)] = &[
 
 /// Bloques de ggml que se decuantizan.
 pub const DEQUANTIZED_TYPES: &[&str] = &[
-    "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_K", "IQ4_NL", "IQ4_XS",
+    "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_K", "IQ2_XXS", "IQ2_XS",
+    "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_NL", "IQ4_XS",
 ];
 
 /// Tipo de ggml por id.
@@ -317,6 +320,22 @@ fn k4_scale_min(j: usize, q: &[u8]) -> (u8, u8) {
 /// hay más.
 pub(crate) const IQ4_VALUES: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
 
+/// Añade a `out` los valores de un bloque de IQ2 o IQ3. `wide`: cada escala vale para 32
+/// pesos, no para 16.
+fn grid_values<const FORMAT: usize>(b: &[u8], wide: bool, out: &mut Vec<f32>) {
+    let d = half(b, 0) * grids::factor(FORMAT);
+    let scales = grids::scales::<FORMAT>(b);
+    let scales = (scales[0] as u128 | (scales[1] as u128) << 64).to_le_bytes();
+    for (s, signs) in grids::signs::<FORMAT>(b).into_iter().enumerate() {
+        let eights = grids::sizes::<FORMAT>(b, s).into_iter().zip(signs.to_le_bytes());
+        let weights = eights.flat_map(|(sizes, signs)| grids::with_signs(sizes, signs).to_le_bytes());
+        for (k, weight) in weights.enumerate() {
+            let scale = scales[if wide { s } else { 2 * s + k / 16 }];
+            out.push((f64::from(weight as i8) * (d * f64::from(scale))) as f32);
+        }
+    }
+}
+
 fn dequantize(dtype: &str, data: &[u8], count: usize) -> Option<Vec<f32>> {
     let (block, _) = dequantized_block(dtype)?;
     let mut out = Vec::with_capacity(count);
@@ -439,6 +458,11 @@ pub(crate) fn dequantize_into(dtype: &str, data: &[u8], blocks: usize, out: &mut
                     out.push(value as f32);
                 }
             }
+            "IQ2_XXS" => grid_values::<{ grids::IQ2_XXS }>(b, true, out),
+            "IQ2_XS" => grid_values::<{ grids::IQ2_XS }>(b, false, out),
+            "IQ2_S" => grid_values::<{ grids::IQ2_S }>(b, false, out),
+            "IQ3_XXS" => grid_values::<{ grids::IQ3_XXS }>(b, true, out),
+            "IQ3_S" => grid_values::<{ grids::IQ3_S }>(b, true, out),
             "IQ4_NL" | "IQ4_XS" => {
                 let d = half(b, 0);
                 // IQ4_XS lleva ocho escalas de seis bits, una por cada 32 pesos: los dos
@@ -1629,7 +1653,7 @@ mod tests {
         };
         assert_eq!(values[0], -8.0);
         assert_eq!(values[31], 7.5);
-        assert!(convert("IQ2_XS", &[0; 74], 256)
+        assert!(convert("IQ1_S", &[0; 50], 256)
             .unwrap_err()
             .0
             .contains("not supported yet"));

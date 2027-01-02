@@ -18,7 +18,7 @@
 //! Con AVX2 o más y varios vectores, los productos van por [`super::panel`].
 
 use super::{half_to_f32, read_u16, MatrixDtype, Simd};
-use crate::weights::IQ4_VALUES;
+use crate::weights::{grids, IQ4_VALUES};
 use std::mem::MaybeUninit;
 
 // ------------------------------------------------------------ entrada
@@ -262,7 +262,7 @@ unsafe fn k_scales<I: Int8, const BITS: usize>(data: &[u8], p: &mut QBlock) {
         0x0101_0101_0101_0101 * byte as u64
     }
     (p.d, p.m, p.fold) = match BITS {
-        TABLE => (read_u16(data, 0), read_u16(data, 0), true),
+        _ if signed(BITS) => (read_u16(data, 0), read_u16(data, 0), true),
         2 => (read_u16(data, 80), read_u16(data, 82), false),
         3 => (read_u16(data, 108), read_u16(data, 108), true),
         4 | 5 => (read_u16(data, 0), read_u16(data, 2), false),
@@ -270,6 +270,14 @@ unsafe fn k_scales<I: Int8, const BITS: usize>(data: &[u8], p: &mut QBlock) {
     };
     match BITS {
         TABLE => I::twice::<32>(table_scales(read_u32(data, 4), read_u16(data, 2)), &mut p.sc),
+        _ if grid(BITS) => {
+            let scales = grids::scales::<BITS>(data);
+            if wide(BITS) {
+                I::twice::<0>(scales[0], &mut p.sc);
+            } else {
+                I::widen::<0>(scales, &mut p.sc);
+            }
+        }
         2 => {
             // Cuatro bits para la escala y cuatro para el mínimo.
             let (a, b) = (read_u64(data, 0), read_u64(data, 8));
@@ -315,6 +323,27 @@ unsafe fn k_scales<I: Int8, const BITS: usize>(data: &[u8], p: &mut QBlock) {
 /// lugar en [`IQ4_VALUES`]. Los pesos tienen signo, y no hay mínimos.
 pub(super) const TABLE: usize = 0;
 
+/// `true` en IQ2 e IQ3, que también van en lugar de los bits por peso: un índice da los
+/// tamaños de varios pesos, y los signos van aparte (ver [`grids`]). Los pesos no pasan
+/// de 62.
+pub(super) const fn grid(bits: usize) -> bool {
+    bits >= grids::IQ2_XXS
+}
+
+/// `true` si los pesos salen con signo, y el bloque no lleva mínimos.
+pub(super) const fn signed(bits: usize) -> bool {
+    bits == TABLE || grid(bits)
+}
+
+/// Lo que multiplica a la escala de un bloque de 256.
+pub(super) const fn factor(bits: usize) -> f64 {
+    if grid(bits) {
+        grids::factor(bits)
+    } else {
+        1.0
+    }
+}
+
 /// Las ocho escalas de un bloque de IQ4_XS, en un byte cada una y sin restarles 32, con
 /// los cuatro bits bajos de todas en `low` y los dos altos en `high`.
 #[inline(always)]
@@ -344,6 +373,33 @@ fn table_weights(data: &[u8; 16], out: &mut [u8; 32]) {
     for ((low, high), &byte) in low.iter_mut().zip(high).zip(data) {
         *low = IQ4_VALUES[(byte & 0x0f) as usize] as u8;
         *high = IQ4_VALUES[(byte >> 4) as usize] as u8;
+    }
+}
+
+/// Los signos de un bloque de IQ2 o IQ3 (ver [`grids::signs`]); nada en los demás.
+///
+/// # Safety
+/// `data` debe ser un bloque entero.
+#[inline(always)]
+pub(super) unsafe fn block_signs<const BITS: usize>(data: *const u8) -> [u32; 8] {
+    if grid(BITS) {
+        // SAFETY: quien llama da un bloque entero.
+        grids::signs::<BITS>(std::slice::from_raw_parts(data, large_bytes(BITS)))
+    } else {
+        [0; 8]
+    }
+}
+
+/// Los 32 pesos `s` de un bloque de IQ4_XS, IQ2 o IQ3, con signo. `signs`, de
+/// [`block_signs`].
+#[inline(always)]
+fn signed_weights<const BITS: usize>(data: &[u8], s: usize, signs: &[u32; 8], out: &mut [u8; 32]) {
+    if BITS == TABLE {
+        return table_weights(data[table_at(s)..][..16].try_into().unwrap(), out);
+    }
+    let eights = grids::sizes::<BITS>(data, s).into_iter().zip(signs[s].to_le_bytes());
+    for (out, (sizes, signs)) in out.chunks_exact_mut(8).zip(eights) {
+        out.copy_from_slice(&grids::with_signs(sizes, signs).to_le_bytes());
     }
 }
 
@@ -382,7 +438,7 @@ pub(super) const fn k_fields(bits: usize, s: usize) -> (Field, Field) {
 
 /// `true` si cada escala vale para 32 pesos seguidos y no para 16.
 pub(super) const fn wide(bits: usize) -> bool {
-    bits == 4 || bits == 5 || bits == TABLE
+    matches!(bits, 4 | 5 | TABLE | grids::IQ2_XXS | grids::IQ3_XXS | grids::IQ3_S)
 }
 
 /// Ejecuta `$body` ocho veces con la constante `$s` de 0 a 7. Con los
@@ -638,6 +694,11 @@ impl Row<'_> {
             MatrixDtype::Q4_K => self.large::<I, 4>(x),
             MatrixDtype::Q5_K => self.large::<I, 5>(x),
             MatrixDtype::Q6_K => self.large::<I, 6>(x),
+            MatrixDtype::IQ2_XXS => self.large::<I, { grids::IQ2_XXS }>(x),
+            MatrixDtype::IQ2_XS => self.large::<I, { grids::IQ2_XS }>(x),
+            MatrixDtype::IQ2_S => self.large::<I, { grids::IQ2_S }>(x),
+            MatrixDtype::IQ3_XXS => self.large::<I, { grids::IQ3_XXS }>(x),
+            MatrixDtype::IQ3_S => self.large::<I, { grids::IQ3_S }>(x),
             MatrixDtype::IQ4_XS => self.large::<I, TABLE>(x),
             MatrixDtype::Q4_0 => self.small::<I, 4, false>(x),
             MatrixDtype::Q4_1 => self.small::<I, 4, true>(x),
@@ -659,7 +720,9 @@ impl Row<'_> {
         for first in (0..count).step_by(RUN) {
             let run = first..count.min(first + RUN);
             let (mut d, mut m, mut dx) = ([0u16; RUN], [0u16; RUN], [0.0f64; RUN]);
-            dx[..run.len()].copy_from_slice(&x.d[run.clone()]);
+            for (slot, d) in dx.iter_mut().zip(&x.d[run.clone()]) {
+                *slot = d * factor(BITS);
+            }
             let mut fold = false;
             // Los bloques que faltan suman ceros.
             let (mut products, mut minimums) = ([I::zero(); RUN], [I::zero(); RUN]);
@@ -680,7 +743,7 @@ impl Row<'_> {
                 } else {
                     I::large::<BITS>(data.as_ptr(), q, &scales.sc, None)
                 };
-                if BITS != TABLE {
+                if !signed(BITS) {
                     minimums[k] = I::minimums(&scales.mn, x.bsum[16 * b..16 * b + 16].try_into().unwrap());
                 }
                 (d[k], m[k], fold) = (scales.d, scales.m, scales.fold);
@@ -806,7 +869,24 @@ unsafe fn add_run<I: Int8, const BITS: usize, const MIN: bool>(
 }
 
 /// Los bytes de un bloque de 256 por bits de los pesos.
-const LARGE_BYTES: [usize; 7] = [136, 0, 84, 110, 144, 176, 210];
+pub(super) const fn large_bytes(bits: usize) -> usize {
+    match bits {
+        TABLE => 136,
+        2 => 84,
+        3 => 110,
+        4 => 144,
+        5 => 176,
+        6 => 210,
+        grids::IQ2_XXS => 66,
+        grids::IQ2_XS => 74,
+        grids::IQ2_S => 82,
+        grids::IQ3_XXS => 98,
+        _ => 110,
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) use x86::Avx2;
 
 /// Las sumas en Rust, para cualquier CPU.
 struct Portable;
@@ -832,12 +912,15 @@ fn products(w: &[u8; 32], q: &[i8; 32]) -> [i32; 2] {
 #[inline(never)]
 unsafe fn weights_portable<const BITS: usize>(data: *const u8, w: &mut MaybeUninit<[[u8; 32]; 8]>) -> &[[u8; 32]; 8] {
     // SAFETY: lo garantiza quien llama.
-    let data = std::slice::from_raw_parts(data, LARGE_BYTES[BITS]);
+    let (signs, data) = (
+        block_signs::<BITS>(data),
+        std::slice::from_raw_parts(data, large_bytes(BITS)),
+    );
     let out = w.as_mut_ptr().cast::<[u8; 32]>();
     each_group!(S => {
         let mut group = [0; 32];
-        if BITS == TABLE {
-            table_weights(data[table_at(S)..][..16].try_into().unwrap(), &mut group);
+        if signed(BITS) {
+            signed_weights::<BITS>(data, S, &signs, &mut group);
         } else {
             k_group(k_fields(BITS, S), data, &mut group);
         }
@@ -880,7 +963,7 @@ unsafe fn whole_portable<const BITS: usize>(data: *const u8, values: &[i16; 256]
     for (s, w) in weights_portable::<BITS>(data, &mut w).iter().enumerate() {
         // SAFETY: `s < 8`.
         let values = &*values.as_ptr().add(32 * s).cast::<[i16; 32]>();
-        let weight = |k: usize| if BITS == TABLE { w[k] as i8 as i32 } else { w[k] as i32 };
+        let weight = |k: usize| if signed(BITS) { w[k] as i8 as i32 } else { w[k] as i32 };
         let sum = |at: usize| (at..at + 16).map(|k| weight(k) * values[k] as i32).sum::<i32>();
         total += scales[2 * s] as i32 * sum(0) + scales[2 * s + 1] as i32 * sum(16);
     }
@@ -925,16 +1008,17 @@ impl Int8 for Portable {
 
     #[inline(always)]
     unsafe fn large<const BITS: usize>(data: *const u8, q: *const i8, scales: &[i16; 16], _: Option<Low<'_>>) -> i32 {
-        if !wide(BITS) {
+        if !wide(BITS) && !signed(BITS) {
             return plain_portable::<BITS>(data, q, scales);
         }
         // Los pesos salen con pocas operaciones: se suman sin guardarlos.
         // SAFETY: quien llama da un bloque entero.
-        let data = std::slice::from_raw_parts(data, LARGE_BYTES[BITS]);
+        let signs = block_signs::<BITS>(data);
+        let data = std::slice::from_raw_parts(data, large_bytes(BITS));
         let (mut total, mut w) = (0, [0u8; 32]);
         each_group!(S => {
-            if BITS == TABLE {
-                table_weights(data[table_at(S)..][..16].try_into().unwrap(), &mut w);
+            if signed(BITS) {
+                signed_weights::<BITS>(data, S, &signs, &mut w);
             } else {
                 k_group(k_fields(BITS, S), data, &mut w);
             }
@@ -1004,7 +1088,7 @@ mod x86 {
         };
     }
 
-    pub(super) struct Avx2;
+    pub(in crate::accel) struct Avx2;
 
     impl Avx2 {
         /// Los 32 pesos de 16 bytes de IQ4_NL o IQ4_XS.
@@ -1015,6 +1099,86 @@ mod x86 {
             let packed = _mm_loadu_si128(data.cast());
             let places = _mm256_set_m128i(_mm_srli_epi16::<4>(packed), packed);
             _mm256_shuffle_epi8(values, _mm256_and_si256(places, _mm256_set1_epi8(15)))
+        }
+
+        /// [`block_signs`], con los de los ocho grupos a la vez.
+        ///
+        /// # Safety
+        /// La CPU debe tener AVX2, y `data`, el bloque entero.
+        #[inline(always)]
+        pub(in crate::accel) unsafe fn signs<const BITS: usize>(data: *const u8) -> [u32; 8] {
+            if !matches!(BITS, grids::IQ2_XXS | grids::IQ2_XS | grids::IQ3_XXS) {
+                return block_signs::<BITS>(data);
+            }
+            let field = |v: __m256i, mask: i32| _mm256_and_si256(v, _mm256_set1_epi32(mask));
+            let or = |a: __m256i, b: __m256i| _mm256_or_si256(a, b);
+            // SAFETY: los tres bloques llegan a los bytes que se leen.
+            let load = |at: usize| _mm256_loadu_si256(data.add(at).cast());
+            let (x, y) = if BITS == grids::IQ3_XXS {
+                (load(66), load(66))
+            } else {
+                // De cada ocho bytes, los cuatro bajos y los cuatro altos.
+                let (x, y) = (_mm256_castsi256_ps(load(2)), _mm256_castsi256_ps(load(34)));
+                let low = _mm256_castps_si256(_mm256_shuffle_ps::<0b10_00_10_00>(x, y));
+                let high = _mm256_castps_si256(_mm256_shuffle_ps::<0b11_01_11_01>(x, y));
+                let order = |v: __m256i| _mm256_permute4x64_epi64::<0b11_01_10_00>(v);
+                (order(low), order(high))
+            };
+            // Siete signos en cada byte.
+            let sevens = if BITS == grids::IQ2_XS {
+                // Los altos de cada 16 bits: los de `x`, a los dos bytes bajos.
+                let (x, y) = (_mm256_srli_epi16::<9>(x), _mm256_srli_epi16::<9>(y));
+                let bytes = _mm256_packus_epi16(x, y);
+                // Dentro de cada mitad quedan los cuatro pares de `x` y los de `y`.
+                _mm256_unpacklo_epi16(bytes, _mm256_unpackhi_epi64(bytes, bytes))
+            } else {
+                let low = or(field(y, 0x7f), field(_mm256_slli_epi32::<1>(y), 0x7f00));
+                let high = or(
+                    field(_mm256_slli_epi32::<2>(y), 0x7f_0000),
+                    field(_mm256_slli_epi32::<3>(y), 0x7f00_0000),
+                );
+                or(low, high)
+            };
+            // El octavo es su paridad: la de los cuatro bits altos y la de los bajos.
+            let parity = _mm256_broadcastsi128_si256(_mm_set_epi64x(
+                0x0080_8000_8000_0080u64 as i64,
+                0x8000_0080_0080_8000u64 as i64,
+            ));
+            let nibble = |v: __m256i| _mm256_and_si256(v, _mm256_set1_epi8(15));
+            let odd = _mm256_xor_si256(nibble(sevens), nibble(_mm256_srli_epi16::<4>(sevens)));
+            let signs = or(sevens, _mm256_shuffle_epi8(parity, odd));
+            let mut out = [0; 8];
+            _mm256_storeu_si256(out.as_mut_ptr().cast(), signs);
+            out
+        }
+
+        /// Los tamaños de los 32 pesos `s` de un bloque con pesos con signo, y el signo:
+        /// un byte negativo o no.
+        ///
+        /// # Safety
+        /// La CPU debe tener AVX2, y `data`, el bloque entero. `signs`, de [`block_signs`].
+        #[inline(always)]
+        pub(in crate::accel) unsafe fn sizes<const BITS: usize>(
+            data: *const u8,
+            s: usize,
+            signs: u32,
+        ) -> (__m256i, __m256i) {
+            if BITS == TABLE {
+                let w = Self::table(data.add(table_at(s)));
+                return (_mm256_abs_epi8(w), w);
+            }
+            let data = std::slice::from_raw_parts(data, large_bytes(BITS));
+            let sizes = grids::sizes::<BITS>(data, s);
+            let [a, b, c, d] = sizes.map(|v| v as i64);
+            // Cada bit, a todos los de su byte.
+            let bytes = _mm256_set_epi64x(0x0303_0303_0303_0303, 0x0202_0202_0202_0202, 0x0101_0101_0101_0101, 0);
+            let bit = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+            let bits = _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(signs as i32), bytes), bit);
+            let negative = _mm256_cmpeq_epi8(bits, bit);
+            (
+                _mm256_set_epi64x(d, c, b, a),
+                _mm256_or_si256(negative, _mm256_set1_epi8(1)),
+            )
         }
 
         weights!(
@@ -1153,13 +1317,14 @@ mod x86 {
             let spread = _mm256_broadcastsi128_si256(_mm_set1_epi16(0x0100));
             let spread = _mm256_add_epi8(spread, _mm256_set_m128i(_mm_set1_epi8(2), _mm_setzero_si128()));
             let mut sum = _mm256_setzero_si256();
+            let signs = Self::signs::<BITS>(data);
             each_group!(S => {
-                let w = if BITS == TABLE {
-                    Self::table(data.add(table_at(S)))
+                let (size, sign) = if signed(BITS) {
+                    Self::sizes::<BITS>(data, S, signs[S])
                 } else {
-                    Self::weights(k_fields(BITS, S), data, 0)
+                    let w = Self::weights(k_fields(BITS, S), data, 0);
+                    (w, w)
                 };
-                let size = if BITS == TABLE { _mm256_abs_epi8(w) } else { w };
                 macro_rules! add {
                     ($q:expr, $scales:expr) => {{
                     // SAFETY: `$q` tiene 256 valores y `$scales`, 16.
@@ -1167,7 +1332,7 @@ mod x86 {
                     let scale = _mm256_set1_epi32($scales.as_ptr().add(2 * S).cast::<i32>().read_unaligned());
                     let scale = if wide(BITS) { scale } else { _mm256_shuffle_epi8(scale, spread) };
                     // El signo de los pesos, a los valores.
-                    let values = if BITS == TABLE { _mm256_sign_epi8(values, w) } else { values };
+                    let values = if signed(BITS) { _mm256_sign_epi8(values, sign) } else { values };
                     sum = _mm256_add_epi32(sum, _mm256_madd_epi16(_mm256_maddubs_epi16(size, values), scale));
                     }};
                 }
@@ -1233,6 +1398,24 @@ mod x86 {
                 _mm_shuffle_epi8(values, _mm_and_si128(low, nibble)),
                 _mm_shuffle_epi8(values, _mm_and_si128(high, nibble)),
             )
+        }
+
+        /// Los tamaños de los 32 pesos `s` de un bloque con pesos con signo, y los signos:
+        /// un byte negativo o no.
+        #[inline(always)]
+        unsafe fn sizes<const BITS: usize>(data: *const u8, s: usize, signs: u32) -> ([__m128i; 2], [__m128i; 2]) {
+            if BITS == TABLE {
+                let (w, v) = Self::table(data.add(table_at(s)));
+                return ([_mm_abs_epi8(w), _mm_abs_epi8(v)], [w, v]);
+            }
+            // SAFETY: quien llama da un bloque entero.
+            let data = std::slice::from_raw_parts(data, large_bytes(BITS));
+            let sizes = grids::sizes::<BITS>(data, s);
+            let [a, b, c, d] = sizes.map(|v| v as i64);
+            let signs = _mm_cvtsi32_si128(signs as i32);
+            // `spread` da 16 donde es negativo.
+            let sign = |from: i8| _mm_sub_epi8(_mm_set1_epi8(8), spread(signs, from));
+            ([_mm_set_epi64x(b, a), _mm_set_epi64x(d, c)], [sign(0), sign(2)])
         }
 
         weights!(
@@ -1330,24 +1513,25 @@ mod x86 {
             low: Option<Low<'_>>,
         ) -> __m128i {
             let mut sum = _mm_setzero_si128();
+            let signs = block_signs::<BITS>(data);
             each_group!(S => {
-                let (w, v) = if BITS == TABLE {
-                    Self::table(data.add(table_at(S)))
+                let (sizes, sign) = if signed(BITS) {
+                    Self::sizes::<BITS>(data, S, signs[S])
                 } else {
                     let fields = k_fields(BITS, S);
-                    (Self::weights(fields, data, 0), Self::weights(fields, data, 16))
+                    let w = [Self::weights(fields, data, 0), Self::weights(fields, data, 16)];
+                    (w, w)
                 };
-                let sizes = if BITS == TABLE { (_mm_abs_epi8(w), _mm_abs_epi8(v)) } else { (w, v) };
                 macro_rules! add {
                     ($q:expr, $scales:expr) => {{
                     // SAFETY: `$q` tiene 256 valores.
                     let (x, y) = (_mm_loadu_si128($q.add(32 * S).cast()), _mm_loadu_si128($q.add(32 * S + 16).cast()));
                     // El signo de los pesos, a los valores.
-                    let (x, y) = if BITS == TABLE { (_mm_sign_epi8(x, w), _mm_sign_epi8(y, v)) } else { (x, y) };
-                    let (low, high) = (_mm_maddubs_epi16(sizes.0, x), _mm_maddubs_epi16(sizes.1, y));
+                    let (x, y) = if signed(BITS) { (_mm_sign_epi8(x, sign[0]), _mm_sign_epi8(y, sign[1])) } else { (x, y) };
+                    let (low, high) = (_mm_maddubs_epi16(sizes[0], x), _mm_maddubs_epi16(sizes[1], y));
                     let (a, b) = (_mm_set1_epi16($scales[2 * S]), _mm_set1_epi16($scales[2 * S + 1]));
                     if wide(BITS) && BITS != TABLE {
-                        // Cuatro productos de 31 * 127 caben en 16 bits.
+                        // Cuatro productos de 62 * 127 caben en 16 bits.
                         sum = _mm_add_epi32(sum, _mm_madd_epi16(_mm_add_epi16(low, high), a));
                     } else {
                         sum = _mm_add_epi32(sum, _mm_madd_epi16(low, a));
@@ -1445,11 +1629,25 @@ mod arm {
             vreinterpretq_s8_u8(vorrq_u8(value, bits))
         }
 
-        /// Los 32 pesos `s` de un bloque de 256.
+        /// Los 32 pesos `s` de un bloque de 256. `signs`, de [`block_signs`].
         #[inline(always)]
-        unsafe fn group<const BITS: usize>(data: *const u8, s: usize) -> (int8x16_t, int8x16_t) {
+        unsafe fn group<const BITS: usize>(data: *const u8, s: usize, signs: &[u32; 8]) -> (int8x16_t, int8x16_t) {
             if BITS == TABLE {
                 return table(data.add(table_at(s)));
+            }
+            if grid(BITS) {
+                // SAFETY: quien llama da un bloque entero.
+                let data = std::slice::from_raw_parts(data, large_bytes(BITS));
+                let sizes = grids::sizes::<BITS>(data, s);
+                let signs = signs[s].to_le_bytes();
+                let half = |k: usize| {
+                    let sizes = vcombine_s8(vcreate_s8(sizes[k]), vcreate_s8(sizes[k + 1]));
+                    let bit = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
+                    let bits = vcombine_u8(vdup_n_u8(signs[k]), vdup_n_u8(signs[k + 1]));
+                    let negative = vreinterpretq_s8_u8(vtstq_u8(bits, bit));
+                    vsubq_s8(veorq_s8(sizes, negative), negative)
+                };
+                return (half(0), half(2));
             }
             let fields = k_fields(BITS, s);
             (Self::weights(fields, data, 0), Self::weights(fields, data, 16))
@@ -1528,10 +1726,11 @@ mod arm {
     /// `a` y `b` deben ser bloques enteros de `BITS` bits por peso, y `out`, 512 bytes.
     #[inline(always)]
     pub(in crate::accel) unsafe fn pack_large<const BITS: usize>(a: *const u8, b: *const u8, out: *mut u8) {
+        let signs = [block_signs::<BITS>(a), block_signs::<BITS>(b)];
         each_group!(S => {
             store_pair(
-                Neon::<true>::group::<BITS>(a, S),
-                Neon::<true>::group::<BITS>(b, S),
+                Neon::<true>::group::<BITS>(a, S, &signs[0]),
+                Neon::<true>::group::<BITS>(b, S, &signs[1]),
                 out.add(64 * S),
             );
         });
@@ -1702,8 +1901,9 @@ mod arm {
         ) -> int32x4_t {
             let empty = [[vdupq_n_s32(0); 4]; 4];
             let (mut groups, mut lows) = (empty, empty);
+            let signs = block_signs::<BITS>(data);
             each_group!(S => {
-                let (w, v) = Self::group::<BITS>(data, S);
+                let (w, v) = Self::group::<BITS>(data, S, &signs);
                 macro_rules! add {
                     ($q:expr, $groups:ident) => {{
                     // SAFETY: `$q` tiene 256 valores.

@@ -19,8 +19,8 @@
 //! mismas para los dos núcleos.
 //!
 //! Las matrices guardan los bytes de su fichero (F32, F64, F16, BF16, Q8_0,
-//! Q4_0, Q4_1, Q5_0, Q5_1, Q2_K..Q6_K, IQ4_NL, IQ4_XS) o, para un GGUF proyectado en memoria,
-//! los usan donde están (sin copia: [`Matrix::mapped_bytes`]). Un producto se
+//! Q4_0, Q4_1, Q5_0, Q5_1, Q2_K..Q6_K y los IQ2, IQ3 e IQ4) o, para un GGUF
+//! proyectado en memoria, los usan donde están (sin copia: [`Matrix::mapped_bytes`]). Un producto se
 //! reparte en bloques de filas que el hilo que llama y los del pool toman de
 //! un contador atómico: el resultado no depende del número de hilos.
 
@@ -113,6 +113,7 @@ fn value_err<T>(message: impl Into<String>) -> AccelResult<T> {
 /// Tipo de los bytes de una matriz.
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum MatrixDtype {
     F32,
     F64,
@@ -128,12 +129,17 @@ pub enum MatrixDtype {
     Q4_K,
     Q5_K,
     Q6_K,
+    IQ2_XXS,
+    IQ2_XS,
+    IQ2_S,
+    IQ3_XXS,
+    IQ3_S,
     IQ4_NL,
     IQ4_XS,
 }
 
 impl MatrixDtype {
-    const ALL: [MatrixDtype; 16] = [
+    const ALL: [MatrixDtype; 21] = [
         MatrixDtype::F32,
         MatrixDtype::F64,
         MatrixDtype::F16,
@@ -148,6 +154,11 @@ impl MatrixDtype {
         MatrixDtype::Q4_K,
         MatrixDtype::Q5_K,
         MatrixDtype::Q6_K,
+        MatrixDtype::IQ2_XXS,
+        MatrixDtype::IQ2_XS,
+        MatrixDtype::IQ2_S,
+        MatrixDtype::IQ3_XXS,
+        MatrixDtype::IQ3_S,
         MatrixDtype::IQ4_NL,
         MatrixDtype::IQ4_XS,
     ];
@@ -174,6 +185,11 @@ impl MatrixDtype {
             MatrixDtype::Q4_K => "Q4_K",
             MatrixDtype::Q5_K => "Q5_K",
             MatrixDtype::Q6_K => "Q6_K",
+            MatrixDtype::IQ2_XXS => "IQ2_XXS",
+            MatrixDtype::IQ2_XS => "IQ2_XS",
+            MatrixDtype::IQ2_S => "IQ2_S",
+            MatrixDtype::IQ3_XXS => "IQ3_XXS",
+            MatrixDtype::IQ3_S => "IQ3_S",
             MatrixDtype::IQ4_NL => "IQ4_NL",
             MatrixDtype::IQ4_XS => "IQ4_XS",
         }
@@ -195,6 +211,11 @@ impl MatrixDtype {
             MatrixDtype::Q4_K => (256, 144),
             MatrixDtype::Q5_K => (256, 176),
             MatrixDtype::Q6_K => (256, 210),
+            MatrixDtype::IQ2_XXS => (256, 66),
+            MatrixDtype::IQ2_XS => (256, 74),
+            MatrixDtype::IQ2_S => (256, 82),
+            MatrixDtype::IQ3_XXS => (256, 98),
+            MatrixDtype::IQ3_S => (256, 110),
             MatrixDtype::IQ4_XS => (256, 136),
         }
     }
@@ -2066,6 +2087,11 @@ mod tests {
             ("Q4_K", &[0, 2]),
             ("Q5_K", &[0, 2]),
             ("Q6_K", &[208]),
+            ("IQ2_XXS", &[0]),
+            ("IQ2_XS", &[0]),
+            ("IQ2_S", &[0]),
+            ("IQ3_XXS", &[0]),
+            ("IQ3_S", &[0]),
             ("IQ4_NL", &[0]),
             ("IQ4_XS", &[0]),
         ] {

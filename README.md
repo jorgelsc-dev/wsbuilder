@@ -504,7 +504,7 @@ let rasgos = HashingTextVectorizer::default().transform("Hola mundo")?;
   pérdidas y el mismo fichero `.ndjson` byte a byte (`tests/ia.rs` lo
   comprueba con los datos de referencia de `tests/data/ia`).
 - **Modelos NDJSON** (`ndjson_model.rs`): F64/F32/F16/BF16/I32/I64 en JSON o
-  base64, y los bloques ggml `Q8_0`, `Q4_0`…`Q6_K`, `IQ4_NL`, `IQ4_XS` con su decuantización
+  base64, y los bloques ggml `Q8_0`, `Q4_0`…`Q6_K` y los IQ2, IQ3 e IQ4 con su decuantización
   (`weights.rs`). El lector indexa el fichero y lee cada tensor (o una
   sola fila) bajo demanda.
 - **Texto, audio y regresión lineal:** `ByteTokenizer`,
@@ -578,7 +578,7 @@ install_llm(&mut app, Some(almacen.into()), LlmRoutes::default())?;  // /api/llm
   reutilizable entre llamadas, *prefill* por lotes y las plantillas de chat
   de Qwen, Llama 3, Gemma, Phi-3, DeepSeek y Mistral (v1/v3/v7/Tekken).
 - **Álgebra** (`accel.rs`): matrices F32/F16/BF16 y bloques ggml
-  (`Q4_0`…`Q8_0`, `Q2_K`…`Q6_K`, `IQ4_NL`, `IQ4_XS`) sin decuantizar, multiplicadas por filas en
+  (`Q4_0`…`Q8_0`, `Q2_K`…`Q6_K` y los IQ2, IQ3 e IQ4) sin decuantizar, multiplicadas por filas en
   un pool de hilos con un orden de sumas fijo: el resultado es el mismo con
   cualquier número de hilos y en cualquier CPU. Hay núcleos para x86-64
   (AVX-512 VNNI, AVX-VNNI, AVX2 y SSE4.1), para ARM de 64 bits (`i8mm`, `dotprod` y NEON) y otro
